@@ -3956,7 +3956,10 @@ class AnalisisSintetico(unittest.TestCase):
                                         {"denuncia": [self.T0 + 40.0]})
         self.assertTrue(any("descartes en la BASE" in f["motivo"] for f in fallos))
 
-    def analizar_l2(self, desfase_login=0.0, dur_carga=30):
+    def analizar_l2(self, desfase_login=0.0, dur_carga=30, sonda_aplica=True, lineas=None):
+        # Tanda 3: log_api_completo y sonda_aplica son obligatorios. Sin log ni
+        # sonda en la carpeta, L2 publica H14 y la sonda como "sin dato"; los
+        # veredictos y comun no cambian. `lineas` recoge lo que imprime.
         fases = L.fases_de("l2")
         filas = self.filas_victimas(fases, dur_carga=dur_carga)
         for i in range(300):
@@ -3964,8 +3967,11 @@ class AnalisisSintetico(unittest.TestCase):
         datos = {"descartes": {}, "checks": [], "retry": []}
         k6 = {"inicio_vm": self.T0 - 30, "fin_vm": self.T0 + 400}
         vig = {"etiquetados": {"api": ([], None)}}
-        with tempfile.TemporaryDirectory() as d:
-            return L.analizar_l2(filas, datos, self.T0, fases, set(), pathlib.Path(d), vig, k6, True, self.T0 + 500, [])
+        with tempfile.TemporaryDirectory() as d, contextlib.ExitStack() as pila:
+            if lineas is not None:
+                pila.enter_context(mock.patch.object(L, "p", lineas.append))
+            return L.analizar_l2(filas, datos, self.T0, fases, set(), pathlib.Path(d), vig, k6, True, self.T0 + 500, [],
+                                 log_api_completo=True, sonda_aplica=sonda_aplica)
 
     def test_analizar_l2_sano_y_con_victimas_degradadas(self):
         partes, comun = self.analizar_l2()
@@ -3983,16 +3989,51 @@ class AnalisisSintetico(unittest.TestCase):
         self.assertEqual(len(comun), 1)
         self.assertIn("reloj de fases", comun[0]["motivo"])
 
-    def analizar_l3b(self, previos=(), dur_base=30):
+    def analizar_l3b(self, previos=(), dur_base=30, log=None, lineas=None):
+        # Tanda 3 (QA-M6): arranques_redis y log_api_completo, sin valor por
+        # defecto. `log` es el contenido de log_api.txt (None: sin fichero) y
+        # `lineas` recoge lo que imprime.
         fases = L.fases_de("l3b")
         filas = self.filas_victimas(fases, dur_base=dur_base)
         ips = ["198.18.0.1", "198.18.0.2"]
         for i in range(18):
             filas.append(self.fila(self.T0 + 150 + i * 0.5, 100, "login_email", 401, "login_ataque", "carga", ips[i % 2]))
         datos = {"descartes": {}, "checks": [], "retry": []}
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory() as d, contextlib.ExitStack() as pila:
+            if log is not None:
+                (pathlib.Path(d) / "log_api.txt").write_text(log, encoding="utf-8", newline="\n")
+            if lineas is not None:
+                pila.enter_context(mock.patch.object(L, "p", lineas.append))
             return L.analizar_l3b(filas, datos, self.T0, self.T0 + 150, fases, set(), list(previos), pathlib.Path(d),
-                                  {"ataque": ips})
+                                  {"ataque": ips}, arranques_redis=[], log_api_completo=True)
+
+    def test_l3b_publica_senales_y_cotas_por_fase(self):
+        # QA-M6: una admisión en la RECUPERACIÓN de L3b. T0 = 1795342200 =
+        # 2026-11-22T10:10:00Z; la admisión, en T0 + 500 = 10:18:20, cae en la
+        # ventana [T0 + 480, T0 + 540), entera dentro de la RECUPERACIÓN
+        # [T0 + 449, T0 + 571]. Sin resumen: n = 1 y cota inferior.
+        log = "2026-11-22T10:18:20.000000000Z WARNING canario.personal: EVENTO hashes_saturados etapa=admision\n"
+        lineas = []
+        self.analizar_l3b(log=log, lineas=lineas)
+        self.assertIn("   saturacion del hash en recup: n en [1; 1 o mas]", lineas)
+        self.assertTrue(any(x.startswith("   senales del log en recup:") and "hashes_saturados=1" in x for x in lineas),
+                        lineas)
+        # Control: sin el log, la línea de cotas dice ausente (no un n = 0).
+        sin = []
+        self.analizar_l3b(lineas=sin)
+        self.assertIn("   saturacion del hash por fase: log_api.txt ausente: sin dato", sin)
+        self.assertFalse(any("saturacion del hash en recup" in x for x in sin))
+
+    def test_d2_la_sonda_del_login_de_b_no_aplica(self):
+        # PY-20: con sonda_aplica False (D2), "no aplica", nunca un "ausente".
+        lineas = []
+        self.analizar_l2(sonda_aplica=False, lineas=lineas)
+        self.assertIn("   sonda del login de B: no aplica (D2)", lineas)
+        self.assertFalse(any("sonda del login de B" in x and "ausente" in x for x in lineas))
+        # Control: con sonda_aplica True y la carpeta vacía, la sonda sí dice ausente.
+        con = []
+        self.analizar_l2(sonda_aplica=True, lineas=con)
+        self.assertIn("   sonda del login de B: SIN CONCLUSION (sin dato: sonda_login_b.jsonl ausente)", con)
 
     def test_l3b_no_mezcla_la_validez_de_a_y_de_b(self):
         previo = {"motivo": "J5 de prueba"}
@@ -4083,15 +4124,19 @@ class EventosPorRepeticion(unittest.TestCase):
             L.guardar_eventos(pathlib.Path(d) / "e.json", [self.evento(1005.0)])
             self.assertFalse(L.estado["sin_conclusion"])
 
-    def ej_fases(self, d, eventos):
+    def ej_fases(self, d, eventos, d2=False):
+        # Tanda 3 (PY-6): d2 explícito e imagen (la usa la sonda del login de B).
         return types.SimpleNamespace(salida=pathlib.Path(d), eventos=types.SimpleNamespace(copia=lambda: list(eventos)),
                                      tasas=L.tasas_de(0.0196), contrasena="Estres-xxxxxxxxxxxxxxxx", texto_humo="Humo",
                                      ids_empresas=[], ids={"caddy": "c" * 64}, datos=pathlib.Path(d), cpus_k6="2,3",
-                                     plan_ips={}, id_a=None, id_b=None)
+                                     plan_ips={}, id_a=None, id_b=None, d2=d2, imagen="sha256:" + "0" * 64)
 
-    def parches_fases(self, pila, llamadas, preparar):
+    def parches_fases(self, pila, llamadas, preparar, sonda=None, k6=None, dormir=None):
         """Todo lo de Docker de ejecutar_repeticion_fases (L2, repetición 1) sustituido.
-        guardar_eventos se envuelve para contar sus llamadas."""
+        guardar_eventos se envuelve para contar sus llamadas. La sonda del login
+        de B TIENE que estar sustituida: si no, L2 la lanzaría con Docker de
+        verdad. sonda, k6 y dormir permiten sustituir la clase de la sonda,
+        ejecutar_k6 y time.sleep por falsos que anotan."""
         original = L.guardar_eventos
         falso = types.SimpleNamespace(parar=lambda: None, copia_ticks=lambda: [])
 
@@ -4105,9 +4150,10 @@ class EventosPorRepeticion(unittest.TestCase):
                        mock.patch.object(L, "Registro", lambda *a: falso),
                        mock.patch.object(L, "iniciar_lector", lambda *a: falso),
                        mock.patch.object(L, "Estadisticas", lambda *a: falso),
+                       mock.patch.object(L, "SondaLoginB", sonda or (lambda *a: falso)),
                        mock.patch.object(L, "escribir_datos_k6", lambda *a: None),
-                       mock.patch.object(L, "ejecutar_k6", lambda *a: {"registro": ""}),
-                       mock.patch.object(L.time, "sleep", lambda s: None),
+                       mock.patch.object(L, "ejecutar_k6", k6 or (lambda *a: {"registro": ""})),
+                       mock.patch.object(L.time, "sleep", dormir or (lambda s: None)),
                        mock.patch.object(L, "comprobar_vida", lambda *a: []),
                        mock.patch.object(L, "streamer_vivo", lambda s: True),
                        mock.patch.object(L, "registrar_reinicios", lambda ej: None),
@@ -4140,6 +4186,47 @@ class EventosPorRepeticion(unittest.TestCase):
             destino = pathlib.Path(d) / "rep1" / "eventos_docker.json"
             self.assertEqual(llamadas, [destino])
             self.assertEqual(json.loads(destino.read_text(encoding="utf-8")), eventos)
+
+    def orden_sonda_l2(self, d2):
+        """El orden de la sonda del login de B en ejecutar_repeticion_fases (L2):
+        un falso de la clase, de ejecutar_k6 y de time.sleep anotan en `orden`.
+        El registro de k6 es una cadena que anota cada vez que se mira si
+        contiene CONTROL_421 o CONTROL_SETUP."""
+        orden = []
+
+        class RegistroQueAnota(str):
+            def __contains__(self, x):
+                orden.append("control_421")
+                return False
+
+        class SondaFalsa:
+            def __init__(self, ej, rep, salida_rep, tope_s):
+                orden.append("crear")
+
+            def parar(self):
+                orden.append("parar")
+
+        def k6(*a):
+            orden.append("k6")
+            return {"registro": RegistroQueAnota("")}
+        with tempfile.TemporaryDirectory() as d, contextlib.ExitStack() as pila:
+            self.parches_fases(pila, [], lambda ej, rep: None, sonda=SondaFalsa, k6=k6,
+                               dormir=lambda s: orden.append(("sleep", s)))
+            L.ejecutar_repeticion_fases(self.ej_fases(d, [], d2=d2), "l2", 1, 1)
+        return orden
+
+    def test_orden_de_la_sonda_del_login_de_b_en_l2(self):
+        orden = self.orden_sonda_l2(False)
+        # Creación antes de k6; parar después de k6 y antes del control de setup()
+        # (CONTROL_421) y del primer time.sleep (el reposo de REPOSO_S va después).
+        primer_sueno = next(i for i, x in enumerate(orden) if isinstance(x, tuple))
+        self.assertLess(orden.index("crear"), orden.index("k6"))
+        self.assertLess(orden.index("k6"), orden.index("parar"))
+        self.assertLess(orden.index("parar"), orden.index("control_421"))
+        self.assertLess(orden.index("parar"), primer_sueno)
+        self.assertIn(("sleep", 30), orden)
+        # Control: con ej.d2 = True la sonda no se crea (D2 no cambia su λ).
+        self.assertNotIn("crear", self.orden_sonda_l2(True))
 
     # --- La misma pareja para L1 (ejecutar_repeticion) -------------------------
     DATOS_REP_L1 = {"max_memoria": None, "muertes": 0, "muerte_en_login": False}
@@ -5245,7 +5332,8 @@ class EvaluarL6(unittest.TestCase):
         self.assertEqual(ev["h5"][0], "REFUTADA")
         lineas = []
         with mock.patch.object(L, "p", lineas.append), mock.patch.dict(L.estado, {"falla": False, "sin_conclusion": False}):
-            L.emitir_l6({"ev": ev}, [], False)
+            # P-L6: emitir_l6 recibe la lista de repeticiones.
+            L.emitir_l6([{"ev": ev}], [], False)
             self.assertTrue(L.estado["falla"] or L.estado["sin_conclusion"])
         self.assertTrue(any("NO SE LLENO" in x for x in lineas))
 
@@ -5306,15 +5394,33 @@ class EvaluarL6(unittest.TestCase):
         self.assertIn("/salud 200 en 61 de 61 sondas", veredicto(datos_l6())[1]["salud_l6"])
 
     def test_u_l6_22_una_repeticion_nunca_da_ok(self):
-        self.assertIn("1 de 3 repeticiones", L.linea_l6("PASA", []))
+        # Reescrita en la tanda 3: documentaba D-L6-2 (una sola repetición), que
+        # P-L6 sustituye por decisión de Eduardo. Con 1 de 3, nunca OK global.
+        # El oráculo es la regla 5 de P-L6 (plan v4 l.216: "3 PASA válidos:
+        # PASA; con menos de 3, SIN CONCLUSION"), no el código: una repetición
+        # con PASA da SIN CONCLUSION.
+        self.assertIn("1 de 3 repeticiones", L.linea_l6("PASA", [], 1))
         (_, _), ev = veredicto(datos_l6())
         lineas = []
         with mock.patch.object(L, "p", lineas.append), mock.patch.dict(L.estado, {"falla": False, "sin_conclusion": False}):
-            v, _ = L.emitir_l6({"ev": ev}, [], False)
+            v, _ = L.emitir_l6([{"ev": ev}], [], False)
             no_ok = L.estado["falla"] or L.estado["sin_conclusion"]
-        self.assertEqual(v, "PASA")
+        self.assertEqual(v, "SIN CONCLUSION")
         self.assertTrue(no_ok)
-        self.assertTrue(any(x.startswith("PASA") and "1 de 3 repeticiones" in x for x in lineas))
+        self.assertTrue(any(x.startswith("SIN CONCLUSION l6: SIN CONCLUSION")
+                            and "solo 1 repeticiones con PASA de 3 (J1)" in x
+                            and x.endswith("(1 de 3 repeticiones; J1 exige 3)") for x in lineas), lineas)
+        self.assertIn("NO OK GLOBAL: l6 se mide con 1 de 3 repeticiones; J1 exige 3", lineas)
+        # Control (QA-B2): con 3 x PASA, PASA con "3 de 3", sin NO OK GLOBAL y con
+        # el estado todavía limpio: el OK es alcanzable.
+        lineas = []
+        with mock.patch.object(L, "p", lineas.append), mock.patch.dict(L.estado, {"falla": False, "sin_conclusion": False}):
+            v, _ = L.emitir_l6([{"ev": ev}] * 3, [], False)
+            estado_final = dict(L.estado)
+        self.assertEqual(v, "PASA")
+        self.assertTrue(any(x.startswith("PASA") and "(3 de 3 repeticiones, J1)" in x for x in lineas))
+        self.assertFalse(any(x.startswith("NO OK GLOBAL") for x in lineas))
+        self.assertEqual(estado_final, {"falla": False, "sin_conclusion": False})
 
     def test_u_l6_23_patron_oom(self):
         self.assertIsNotNone(L.PATRON_OOM.search(
@@ -5347,9 +5453,11 @@ class FaseDosYPlazos(unittest.TestCase):
         self.assertEqual(L.fin_fase2(0, 4100), 4400)
         self.assertEqual(L.estimar_repeticion_s("l6"), 6000)
 
-    def flujo_l6(self, padre, espera):
+    def flujo_l6(self, padre, espera, rep=1):
+        # Tanda 3 (PY-7): recibe rep y plan_ips tiene las repeticiones 1 y 2.
         ej = types.SimpleNamespace(eventos=types.SimpleNamespace(copia=lambda: []), salida=None,
-                                   plan_ips={1: {"legitimo_l6": ["198.18.0.1"], "strict_falsas": []}},
+                                   plan_ips={1: {"legitimo_l6": ["198.18.0.1"], "strict_falsas": []},
+                                             2: {"legitimo_l6": ["198.18.0.2"], "strict_falsas": []}},
                                    ids={}, ids_empresas=[], mantenimientos=[])
 
         class Corte(Exception):
@@ -5374,7 +5482,7 @@ class FaseDosYPlazos(unittest.TestCase):
                     mock.patch.object(L, "guardar_eventos", padre.guardar), \
                     mock.patch.object(L, "p", lambda *a: None):
                 try:
-                    L.ejecutar_repeticion_l6(ej, 1)
+                    L.ejecutar_repeticion_l6(ej, rep)
                 except Corte:
                     return "corte"
                 except L.Parada:
@@ -5398,6 +5506,18 @@ class FaseDosYPlazos(unittest.TestCase):
         padre = mock.Mock()
         self.assertEqual(self.flujo_l6(padre, L.Parada("cruza")), "parada")
         padre.controles.assert_not_called()
+
+    def test_regresion_l6_repeticion_2_con_pila_nueva_y_medianoche(self):
+        # P-L6 (QA-A4a, regresión): ya pasa con el código de antes (preparar_repeticion
+        # vale para cualquier rep); vigila que no se rompa. Con rep = 2, la
+        # medianoche y preparar_repeticion(ej, 2) van antes de los controles.
+        padre = mock.Mock()
+        self.assertEqual(self.flujo_l6(padre, 0.0, rep=2), "corte")
+        padre.espera.assert_called_once_with(1795546367.0, 6000)
+        self.assertEqual(padre.preparar.call_args[0][1], 2)
+        nombres = [c[0] for c in padre.mock_calls]
+        self.assertLess(nombres.index("espera"), nombres.index("preparar"))
+        self.assertLess(nombres.index("preparar"), nombres.index("controles"))
 
     def test_u_n4_1_la_fase_2_no_llama_a_los_controles(self):
         ids = {"api": "a" * 64}
@@ -5776,9 +5896,12 @@ class EscenariosYArranqueDeL6(unittest.TestCase):
         self.assertIn("PARADA: --humo solo vale con --l6", lineas)
 
     def test_l6_con_mas_de_una_repeticion_es_parada(self):
+        # Tanda 3 (P-L6): con 3 repeticiones L6 ya no es PARADA (sería una medida
+        # real); 4 sigue siendo "más de una" y sigue siendo PARADA, ahora por P-L6.
         with tempfile.TemporaryDirectory() as d:
-            with mock.patch.object(L, "p", lambda *a: None), self.assertRaises(L.Parada):
-                L.ejecutar_modo("l6", None, pathlib.Path(d), pathlib.Path(d), [0], [1], 3)
+            with mock.patch.object(L, "p", lambda *a: None), self.assertRaises(L.Parada) as ctx:
+                L.ejecutar_modo("l6", None, pathlib.Path(d), pathlib.Path(d), [0], [1], 4)
+        self.assertEqual(str(ctx.exception), "L6 se mide con 3 repeticiones (P-L6): --repeticiones 3")
 
     def test_override_de_redis_compara_con_lo_que_resuelve_compose(self):
         original = ["redis-server", "--save", "", "--maxmemory", "64mb", "--maxmemory-policy", "noeviction"]
@@ -6098,9 +6221,10 @@ class EtiquetasDeComposeVacias(unittest.TestCase):
         for nombre in ("lanzar.py", "sonda_descartes.py"):
             arbol = ast.parse((directorio / nombre).read_text(encoding="utf-8"))
             resultados[nombre] = sitios_docker_api(arbol)
-        # Control positivo: la guarda ve los sitios (Lector, control y cliente_control en
-        # lanzar.py; el servidor lento en sonda_descartes.py). Si no, no prueba nada.
-        if (resultados["lanzar.py"][0], resultados["sonda_descartes.py"][0]) != (3, 1):
+        # Control positivo: la guarda ve los sitios (Lector, control, cliente_control y,
+        # desde la tanda 3, la sonda del login de B en lanzar.py; el servidor lento en
+        # sonda_descartes.py). Si no, no prueba nada.
+        if (resultados["lanzar.py"][0], resultados["sonda_descartes.py"][0]) != (4, 1):
             self.fail(f"SIN CONCLUSION: la guarda no ve los sitios ({resultados})")
         self.assertEqual(resultados["lanzar.py"][1], [])
         self.assertEqual(resultados["sonda_descartes.py"][1], [])
@@ -6111,6 +6235,1224 @@ class EtiquetasDeComposeVacias(unittest.TestCase):
         self.assertEqual(sitios_docker_api(sin), (1, [1]))
         con = ast.parse('ejecutar(["docker", "run", *SIN_ETIQUETAS_COMPOSE, "--name", n, imagen])')
         self.assertEqual(sitios_docker_api(con), (1, []))
+
+
+# =============================================================================
+# Tanda 3 del bloque 1: conciliación con n, L6 x 3, sonda del login de B y
+# franja de L7. Oráculos literales, escritos aquí; cada negativa con su control.
+# =============================================================================
+import datetime  # noqa: E402
+import http.client  # noqa: E402
+import re  # noqa: E402
+import signal  # noqa: E402
+
+# 2026-11-30 00:00:00 UTC (su control con datetime está en test_constante_w).
+W = 1795996800
+D = W
+ADM = "WARNING canario.personal: EVENTO hashes_saturados etapa=admision"
+INTERNO = "ERROR canario.personal: EVENTO hashes_saturados_interno etapa=interna"
+EJECUTOR = "ERROR canario.personal: EVENTO ejecutor_no_disponible: motivo=cerrado"
+SIN_CLAVE_PERSONAL = ("ERROR canario.rutas_personal: EVENTO empresa_sin_clave: una empresa activa no tiene clave de "
+                      "cifrado")
+SIN_CLAVE_DENUNCIAS = ("ERROR canario.rutas_denuncias: EVENTO empresa_sin_clave: una empresa activa no tiene clave de "
+                       "cifrado")
+# El PATRON_EVENTO_503 de antes de la tanda 3, copiado como literal (control).
+PATRON_EVENTO_503_ANTERIOR = re.compile(
+    r"EVENTO (?:limitador_no_disponible|hashes_saturados|limitador_cliente_invalido)")
+SIN_E0 = {"k6": [], "sonda": None, "abandonadas": None}
+
+
+def resumen(n, inicio, fin=None, extra=""):
+    """Línea de resumen de saturación (entrada de la prueba, no oráculo)."""
+    return (f"WARNING canario.personal: EVENTO hashes_saturados_resumen etapa=admision n={n} inicio={inicio} "
+            f"fin={inicio + 60 if fin is None else fin}{extra}")
+
+
+def ventanas_n(n_por_ventana, cotas=()):
+    """{w: {"n", "cota_inferior"}} para conciliar_n."""
+    return {w: {"n": n, "cota_inferior": w in cotas} for w, n in n_por_ventana.items()}
+
+
+def seguros_en(w, cuantos):
+    """`cuantos` 503 de hash seguros en la ventana w: (w + 10, w + 12,5),
+    anotación [w + 12; w + 12,5]."""
+    return [(w + 10.0, w + 12.5, "k6")] * cuantos
+
+
+class GuardaSinProcesos:
+    """Guarda contra Docker y git (PY-7, QA-N4): sustituye L.ejecutar y
+    L.subprocess.Popen (las únicas puertas a procesos de lanzar.py) por una
+    función que ANOTA la llamada y después lanza AssertionError. La excepción
+    sola la podría tragar un except Exception del código probado (el anti-fuga
+    de ejecutar_modo o el de main) y la prueba pasaría habiendo intentado tocar
+    Docker; la lista no depende de que nadie capture nada, y el cleanup falla si
+    no está vacía. Las pruebas que sustituyen ejecutar a propósito lo hacen
+    después del setUp, por encima de la guarda."""
+
+    def setUp(self):
+        super().setUp()
+        self.llamadas_reales = []
+
+        def bloquear(*args, **kwargs):
+            orden = args[0] if args else kwargs.get("args")
+            self.llamadas_reales.append(list(orden)[:2] if isinstance(orden, (list, tuple)) else [orden])
+            raise AssertionError("llamada real a Docker o git desde una prueba unitaria")
+        for parche in (mock.patch.object(L, "ejecutar", bloquear), mock.patch.object(L.subprocess, "Popen", bloquear)):
+            parche.start()
+            self.addCleanup(parche.stop)
+        self.addCleanup(self.comprobar_sin_llamadas_reales)
+
+    def comprobar_sin_llamadas_reales(self):
+        if self.llamadas_reales:
+            self.fail(f"SIN CONCLUSION: llamada real a Docker o git: {self.llamadas_reales}")
+
+
+class ConciliacionConN(GuardaSinProcesos, unittest.TestCase):
+    """Conciliación con n (apartados 1 y 2 del brief de la tanda 3)."""
+
+    def test_control_de_la_guarda(self):
+        # La llamada se traga con un except Exception y aun así la lista la ve.
+        try:
+            L.ejecutar(["docker", "ps"])
+        except Exception:  # noqa: BLE001 - es justo lo que la guarda debe ver a través
+            pass
+        vistas = list(self.llamadas_reales)
+        self.llamadas_reales.clear()
+        if len(vistas) != 1:
+            self.fail(f"SIN CONCLUSION: la guarda no ve las llamadas tragadas ({vistas})")
+        self.assertEqual(vistas, [["docker", "ps"]])
+
+    def test_constante_w(self):
+        if datetime.datetime(2026, 11, 30, tzinfo=datetime.UTC).timestamp() != W:
+            self.fail("SIN CONCLUSION: W no es 2026-11-30 00:00:00 UTC")
+        self.assertEqual(W % 60, 0)
+
+    def test_patron_de_admision_y_su_cola(self):
+        encaje = L.PATRON_ADMISION.search(ADM)
+        self.assertIsNotNone(encaje)
+        self.assertEqual(encaje.group(1), "")
+        self.assertEqual(L.parsear_saturacion(ADM), ("admision", None))
+        # Con texto de más casa, pero es anómala (no desaparece en silencio).
+        con_cola = ADM + " basura"
+        self.assertEqual(L.PATRON_ADMISION.search(con_cola).group(1), " basura")
+        self.assertEqual(L.parsear_saturacion(con_cola), ("anomala", None))
+
+    def test_patron_de_resumen(self):
+        texto = ("WARNING canario.personal: EVENTO hashes_saturados_resumen etapa=admision n=17 inicio=1795996860 "
+                 "fin=1795996920")
+        self.assertEqual(L.parsear_saturacion(texto), ("resumen", (17, 1795996860, 1795996920, False)))
+        self.assertEqual(L.parsear_saturacion(texto + " parcial=1"), ("resumen", (17, 1795996860, 1795996920, True)))
+        # inicio no alineado al minuto, y fin a 61 s: anómalas.
+        self.assertEqual(L.parsear_saturacion(texto.replace("inicio=1795996860", "inicio=1795996861")
+                                              .replace("fin=1795996920", "fin=1795996921")), ("anomala", None))
+        self.assertEqual(L.parsear_saturacion(texto.replace("fin=1795996920", "fin=1795996921")), ("anomala", None))
+
+    def test_prefijo_laxo_las_tres_son_anomalas(self):
+        raras = ["WARNING canario.personal: EVENTO hashes_saturados_resumen etapa=admision n=-1 inicio=1795996860 "
+                 "fin=1795996920",
+                 "WARNING canario.personal: EVENTO hashes_saturados etapa=otra",
+                 "WARNING canario.personal: EVENTO hashes_saturados_otra x"]
+        # Control: las tres casan el prefijo laxo y ningún estricto (si no, la prueba no ve nada).
+        for texto in raras:
+            if L.PATRON_SATURACION_LAXO.search(texto) is None or any(
+                    patron.search(texto) for patron in (L.PATRON_ADMISION, L.PATRON_RESUMEN, L.PATRON_INTERNO)):
+                self.fail(f"SIN CONCLUSION: la línea no ejercita el prefijo laxo: {texto!r}")
+        v = L.ventanas_saturacion([(W + 1.0, texto) for texto in raras])
+        self.assertEqual(len(v["anomalas"]), 3)
+        self.assertEqual(v["ventanas"], {})
+
+    def test_separacion_de_los_patrones(self):
+        self.assertIsNone(L.PATRON_ADMISION.search(resumen(5, W)))
+        self.assertIsNone(L.PATRON_ADMISION.search(INTERNO))
+        self.assertIsNone(L.PATRON_RESUMEN.search(ADM))
+        # Control: cada uno casa la suya.
+        self.assertIsNotNone(L.PATRON_ADMISION.search(ADM))
+        self.assertIsNotNone(L.PATRON_RESUMEN.search(resumen(5, W)))
+        self.assertIsNotNone(L.PATRON_INTERNO.search(INTERNO))
+
+    def test_patron_uno_a_uno_y_sus_clases(self):
+        # Control: el patrón de antes SÍ casaba la admisión (si no, no se distingue el cambio).
+        if PATRON_EVENTO_503_ANTERIOR.search(ADM) is None:
+            self.fail("SIN CONCLUSION: el patrón anterior no casa la admisión")
+        for texto in (INTERNO, EJECUTOR, SIN_CLAVE_PERSONAL):
+            self.assertIsNotNone(L.PATRON_503_UNO_A_UNO.search(texto), texto)
+        self.assertIsNone(L.PATRON_503_UNO_A_UNO.search(ADM))
+        self.assertIsNone(L.PATRON_503_UNO_A_UNO.search(resumen(5, W)))
+        self.assertIn(L.clase_503(INTERNO), L.CLASES_SOLO_HASH)
+        self.assertIn(L.clase_503(EJECUTOR), L.CLASES_SOLO_HASH)
+        self.assertEqual(L.clase_503(SIN_CLAVE_PERSONAL), "empresa_sin_clave")
+        self.assertNotIn("empresa_sin_clave", L.CLASES_SOLO_HASH)
+        self.assertEqual(L.RUTAS_HASH, ("login_email",))
+
+    def test_senales_fija_el_limite_de_palabra(self):
+        # Pin de H1 (P2: H1 no cambia): SENALES solo casa la admisión.
+        patron = dict(L.SENALES)["hashes_saturados"]
+        self.assertIsNotNone(patron.search(ADM))
+        self.assertIsNone(patron.search(resumen(5, W)))
+        self.assertIsNone(patron.search(INTERNO))
+        # Control: sin \b, el patrón sí casa el resumen.
+        if re.compile(r"EVENTO hashes_saturados").search(resumen(5, W)) is None:
+            self.fail("SIN CONCLUSION: el patrón sin \\b no casa el resumen")
+
+    def test_h2_primera_s_es_la_de_la_admision(self):
+        # QA-A4b y QA-N1: a = W - 1 y primera_s = primera - a - 1, así que una
+        # admisión en W + 50 da 50,0 aunque el resumen esté antes, en W + 30.
+        def primera(senales=None):
+            res = {"principal": {"ventana_ms": [W * 1000, (W + 120) * 1000]}}
+            with contextlib.ExitStack() as pila:
+                if senales is not None:
+                    pila.enter_context(mock.patch.object(L, "SENALES", senales))
+                L.senales_escalon([(W + 30.0, resumen(5, W)), (W + 50.0, ADM)], {}, res, [])
+            return res["senales"]["hashes_saturados"]["primera_s"]
+        self.assertEqual(primera(), 50.0)
+        sin_b = tuple((n, re.compile(r"EVENTO hashes_saturados") if n == "hashes_saturados" else pt)
+                      for n, pt in L.SENALES)
+        if primera(sin_b) != 30.0:
+            self.fail("SIN CONCLUSION: sin \\b la prueba no ve el resumen")
+
+    def test_ventanas_una_admision_y_su_resumen(self):
+        v = L.ventanas_saturacion([(W + 61.0, ADM), (W + 120.5, resumen(100, W + 60))])
+        self.assertEqual(list(v["ventanas"]), [W + 60])
+        self.assertEqual(v["ventanas"][W + 60]["n"], 100)
+        self.assertFalse(v["ventanas"][W + 60]["cota_inferior"])
+
+    def test_ventanas_resumenes_del_mismo_inicio_se_suman(self):
+        v = L.ventanas_saturacion([(W + 5.0, ADM), (W + 6.0, ADM), (W + 60.1, resumen(3, W)),
+                                   (W + 60.2, resumen(4, W))])
+        self.assertEqual(v["ventanas"][W]["n"], 7)
+        # Control: un resumen n=4 y una admisión dan 4.
+        self.assertEqual(L.ventanas_saturacion([(W + 5.0, ADM), (W + 60.2, resumen(4, W))])["ventanas"][W]["n"], 4)
+
+    def test_ventanas_perdidos_y_cota_inferior(self):
+        v = L.ventanas_saturacion([(W + 5.0, ADM)])
+        self.assertEqual((v["ventanas"][W]["n"], v["perdidos"], v["ventanas"][W]["cota_inferior"]), (1, 1, True))
+        v = L.ventanas_saturacion([(W + 5.0, ADM), (W + 6.0, ADM), (W + 60.1, resumen(5, W))])
+        self.assertEqual((v["ventanas"][W]["n"], v["perdidos"], v["ventanas"][W]["cota_inferior"]), (6, 1, True))
+        # Control: una admisión y un resumen n=5 no son cota inferior.
+        v = L.ventanas_saturacion([(W + 5.0, ADM), (W + 60.1, resumen(5, W))])
+        self.assertEqual((v["ventanas"][W]["n"], v["perdidos"], v["ventanas"][W]["cota_inferior"]), (5, 0, False))
+
+    def test_ventanas_una_anomala_no_suma(self):
+        v = L.ventanas_saturacion([(W + 5.0, ADM), (W + 60.1, resumen(5, W)), (W + 121.0, resumen(9, W + 61))])
+        self.assertEqual((v["ventanas"][W]["n"], len(v["anomalas"])), (5, 1))
+        # Control: con el segundo resumen bien formado (inicio=W), n = 14.
+        v = L.ventanas_saturacion([(W + 5.0, ADM), (W + 60.1, resumen(5, W)), (W + 60.2, resumen(9, W))])
+        self.assertEqual((v["ventanas"][W]["n"], len(v["anomalas"])), (14, 0))
+
+    def test_ventanas_heuristica_de_la_latencia_del_log(self):
+        # Admisión a 0,4 s del minuto W + 120, sin resumen propio, y W + 60 con un
+        # resumen y ninguna admisión: se atribuye a W + 60.
+        v = L.ventanas_saturacion([(W + 120.4, ADM), (W + 120.5, resumen(5, W + 60))])
+        self.assertEqual(v["ventanas"][W + 60]["admisiones"], 1)
+        self.assertNotIn(W + 120, v["ventanas"])
+        # Control: a 1,5 s se queda en W + 120.
+        v = L.ventanas_saturacion([(W + 121.5, ADM), (W + 120.5, resumen(5, W + 60))])
+        self.assertEqual((v["ventanas"][W + 120]["admisiones"], v["ventanas"][W + 60]["admisiones"]), (1, 0))
+        # QA-A4c: con resumen propio en W + 120, se queda.
+        v = L.ventanas_saturacion([(W + 120.4, ADM), (W + 120.5, resumen(5, W + 60)), (W + 180.5, resumen(3, W + 120))])
+        self.assertEqual((v["ventanas"][W + 120]["admisiones"], v["ventanas"][W + 60]["admisiones"]), (1, 0))
+        # QA-N7, tercera condición: W + 60 ya tiene su admisión (los resúmenes no
+        # superan a las admisiones): se queda en W + 120.
+        v = L.ventanas_saturacion([(W + 61.0, ADM), (W + 120.4, ADM), (W + 120.5, resumen(5, W + 60))])
+        self.assertEqual((v["ventanas"][W + 120]["admisiones"], v["ventanas"][W + 60]["admisiones"]), (1, 1))
+
+    def test_emparejar_503_devuelve_los_indices_de_la_entrada(self):
+        desordenada = L.emparejar_503([(200.0, 200.4), (100.0, 100.5)], [100.2])
+        ordenada = L.emparejar_503([(100.0, 100.5), (200.0, 200.4)], [100.2])
+        # Control: si las dos dieran lo mismo, la prueba no distinguiría el índice de la lista ordenada.
+        if desordenada == ordenada:
+            self.fail("SIN CONCLUSION: la entrada desordenada y la ordenada dan los mismos índices")
+        self.assertEqual(desordenada, ({1}, {0}))
+        self.assertEqual(ordenada, ({0}, {0}))
+        # Dos 503 iguales: gana el primero de la entrada (sorted es estable).
+        self.assertEqual(L.emparejar_503([(100.0, 100.5), (100.0, 100.5)], [100.2]), ({0}, {0}))
+
+    def test_dos_pasos_evitan_el_robo(self):
+        # QA-A3: víctima seguimiento (W+18,0; W+28,1), login sin línea (W+17,0;
+        # W+26,5) y una línea SIN CONEXION: PoolTimeout en W+28,05.
+        victima, login = (W + 18.0, W + 28.1, "k6"), (W + 17.0, W + 26.5, "k6")
+        linea = W + 28.05
+        # Control: el voraz único de antes (emparejar_503 reproduce el de
+        # conciliar_503, :4390-4396, y tiene su prueba propia) empareja la línea
+        # con el login. Si no, el caso no ejercita el robo.
+        if L.emparejar_503([victima, login], [linea])[0] != {1}:
+            self.fail("SIN CONCLUSION: el voraz único no roba en este caso")
+        c = L.conciliar_uno_a_uno([victima], [login], [(linea, L.clase_503("SIN CONEXION: PoolTimeout"))])
+        self.assertEqual((c["e1"], c["k"], c["u"], c["hash_libres"]), (1, 0, 0, [0]))
+
+    def test_empresa_sin_clave_de_una_victima_va_al_paso_1(self):
+        # QA-N2: denuncia (W+30,0; W+30,4), login (W+29,0; W+31,5), línea en W+30,35.
+        denuncia, login = (W + 30.0, W + 30.4, "k6"), (W + 29.0, W + 31.5, "k6")
+        lineas = [(W + 30.35, L.clase_503(SIN_CLAVE_DENUNCIAS))]
+        c = L.conciliar_uno_a_uno([denuncia], [login], lineas)
+        self.assertEqual((c["e1"], c["k"], c["hash_libres"]), (1, 0, [0]))
+        # Control: con la clase marcada solo_hash, la línea va al login (k = 1).
+        with mock.patch.object(L, "CLASES_SOLO_HASH", L.CLASES_SOLO_HASH | {"empresa_sin_clave"}):
+            marcada = L.conciliar_uno_a_uno([denuncia], [login], lineas)
+        if marcada["k"] != 1:
+            self.fail("SIN CONCLUSION: la prueba no ve la clasificación solo_hash")
+        self.assertEqual((marcada["e1"], marcada["hash_libres"]), (0, []))
+
+    def test_conciliar_n_seguro_y_ambiguo(self):
+        # Control coherente del anexo: (W+10; W+12,5) seguro en W; (W+58,5; W+61)
+        # con anotación [W+60,5; W+61] seguro en W+60; (W+57,5; W+60,5) ambiguo.
+        c = L.conciliar_n([(W + 10.0, W + 12.5, "k6")], SIN_E0, {}, 0, 0)
+        self.assertEqual((c["seguros"], c["ambiguos"], c["ventanas_no_cuadran"]), (1, 0, [(W, 1, 0, 0, False)]))
+        c = L.conciliar_n([(W + 58.5, W + 61.0, "k6")], SIN_E0, {}, 0, 0)
+        self.assertEqual((c["seguros"], c["ambiguos"], c["ventanas_no_cuadran"]), (1, 0, [(W + 60, 1, 0, 0, False)]))
+        c = L.conciliar_n([(W + 57.5, W + 60.5, "k6")], SIN_E0, {}, 0, 0)
+        self.assertEqual((c["seguros"], c["ambiguos"]), (0, 1))
+
+    def test_conciliar_n_cuadra_y_no_cuadra(self):
+        self.assertEqual(L.conciliar_n(seguros_en(W, 3), SIN_E0, ventanas_n({W: 3}), 0, 0)["resultado"], "cuadra")
+        self.assertEqual(L.conciliar_n(seguros_en(W, 3), SIN_E0, ventanas_n({W: 2}), 0, 0)["resultado"], "NO CUADRA")
+        # Control: {W: 4} con 3 seguros y un ambiguo que toca W cuadra; sin el ambiguo, no.
+        ambiguo = [(W + 57.5, W + 60.5, "k6")]
+        self.assertEqual(L.conciliar_n(seguros_en(W, 3) + ambiguo, SIN_E0, ventanas_n({W: 4}), 0, 0)["resultado"],
+                         "cuadra")
+        self.assertEqual(L.conciliar_n(seguros_en(W, 3), SIN_E0, ventanas_n({W: 4}), 0, 0)["resultado"], "NO CUADRA")
+
+    def test_conciliar_n_cota_inferior(self):
+        # QA-M3: W con 1 admisión y sin resumen (n = 1, cota inferior) y 3 seguros.
+        cota = L.ventanas_saturacion([(W + 5.0, ADM)])["ventanas"]
+        c = L.conciliar_n(seguros_en(W, 3), SIN_E0, cota, 0, 0)
+        self.assertEqual(c["ventanas_no_cuadran"], [])
+        self.assertEqual(c["resultado"], "cuadra")
+        # Control: con un resumen n=1 de W ya no es cota inferior: NO CUADRA.
+        sin_cota = L.ventanas_saturacion([(W + 5.0, ADM), (W + 60.2, resumen(1, W))])["ventanas"]
+        self.assertEqual(L.conciliar_n(seguros_en(W, 3), SIN_E0, sin_cota, 0, 0)["resultado"], "NO CUADRA")
+
+    def test_conciliar_n_incertidumbre_del_uno_a_uno(self):
+        c = L.conciliar_n(seguros_en(W, 3), SIN_E0, ventanas_n({W: 2}), 0, 1)
+        self.assertEqual(c["resultado"], "cuadra solo con la incertidumbre del uno a uno (k 0, u 1, z 0 = k6 0)")
+        # Control: con u = 0, NO CUADRA.
+        self.assertEqual(L.conciliar_n(seguros_en(W, 3), SIN_E0, ventanas_n({W: 2}), 0, 0)["resultado"], "NO CUADRA")
+
+    def test_conciliar_n_estados_0_de_k6(self):
+        fila_0 = {"inicio": W + 30.0, "fin": W + 45.0, "estado": 0, "nombre": "login_email"}
+        c = L.conciliar_n(seguros_en(W, 2), {"k6": [fila_0], "sonda": None, "abandonadas": None},
+                          ventanas_n({W: 3}), 0, 0)
+        self.assertEqual(c["resultado"], "cuadra solo con la incertidumbre del uno a uno (k 0, u 0, z 1 = k6 1)")
+        self.assertEqual((c["z"]["total"], c["z"]["k6"]), (1, 1))
+        # Control: sin esa fila, NO CUADRA.
+        self.assertEqual(L.conciliar_n(seguros_en(W, 2), SIN_E0, ventanas_n({W: 3}), 0, 0)["resultado"], "NO CUADRA")
+
+    def test_conciliar_n_estados_0_y_abandonadas_de_la_sonda(self):
+        # PY-16 y QA-N8.
+        respuesta_0 = {"estado": 0, "inicio": W + 30.0, "fin": W + 45.0, "retry_after": None,
+                       "error": "TimeoutError"}
+        c = L.conciliar_n(seguros_en(W, 2), {"k6": [], "sonda": [respuesta_0], "abandonadas": 0}, ventanas_n({W: 3}),
+                          0, 0)
+        self.assertEqual(c["resultado"], "cuadra solo con la incertidumbre del uno a uno (k 0, u 0, z 1 = k6 0 + "
+                                         "sonda 1 + abandonadas 0)")
+        c = L.conciliar_n(seguros_en(W, 2), {"k6": [], "sonda": [], "abandonadas": 1}, ventanas_n({W: 3}), 0, 0)
+        self.assertEqual(c["resultado"], "cuadra solo con la incertidumbre del uno a uno (k 0, u 0, z 1 = k6 0 + "
+                                         "sonda 0 + abandonadas 1)")
+        # Control: sin ninguna de las dos, NO CUADRA.
+        c = L.conciliar_n(seguros_en(W, 2), {"k6": [], "sonda": [], "abandonadas": 0}, ventanas_n({W: 3}), 0, 0)
+        self.assertEqual(c["resultado"], "NO CUADRA")
+
+    def test_conciliar_n_precedencia(self):
+        # QA-N3: {W: 2, W+60: 2} con 3 seguros en W y 1 en W+60 (total 4 <= 4 <= 4).
+        seguro_60 = [(W + 58.5, W + 61.0, "k6")]
+        c = L.conciliar_n(seguros_en(W, 3) + seguro_60, SIN_E0, ventanas_n({W: 2, W + 60: 2}), 0, 0)
+        self.assertEqual(c["resultado"], "cuadra en el total, no en 2 ventanas")
+        self.assertEqual([x[0] for x in c["ventanas_no_cuadran"]], [W, W + 60])
+        # Control: 2 seguros en W y 2 en W+60 cuadran del todo.
+        c = L.conciliar_n(seguros_en(W, 2) + seguro_60 * 2, SIN_E0, ventanas_n({W: 2, W + 60: 2}), 0, 0)
+        self.assertEqual(c["resultado"], "cuadra")
+        # Y {W: 2}, 3 seguros y u = 1 sigue en el resultado 3 (el 2 nunca sale peor que el 3).
+        c = L.conciliar_n(seguros_en(W, 3), SIN_E0, ventanas_n({W: 2}), 0, 1)
+        self.assertTrue(c["resultado"].startswith("cuadra solo con la incertidumbre del uno a uno"))
+
+    def test_conciliar_n_fuera_de_la_carga(self):
+        # W + 180 ([W+180; W+240)) con n = 3 no toca la carga [W+10; W+40]: n fuera 3.
+        ventanas = ventanas_n({W: 2, W + 180: 3})
+        self.assertEqual(L.conciliar_n(seguros_en(W, 2), SIN_E0, ventanas, 0, 0, (W + 10.0, W + 40.0))["fuera"], 3)
+        # Control: con la carga hasta W + 200 la ventana la toca y no hay nada fuera.
+        self.assertEqual(L.conciliar_n(seguros_en(W, 2), SIN_E0, ventanas, 0, 0, (W + 10.0, W + 200.0))["fuera"], 0)
+
+    def test_conciliar_n_rapidos(self):
+        c = L.conciliar_n([(W + 10.0, W + 11.5, "k6")], SIN_E0, {}, 0, 0)
+        self.assertEqual((c["rapidos"], c["seguros"], c["ambiguos"]), (1, 0, 0))
+        # Control: con fin = inicio + 2,0 ya no es rápido (frontera literal).
+        c = L.conciliar_n([(W + 10.0, W + 12.0, "k6")], SIN_E0, {}, 0, 0)
+        self.assertEqual((c["rapidos"], c["seguros"]), (0, 1))
+
+    # --- informar_503 de extremo a extremo (QA-A4f) ------------------------------
+    LOG_E2E = ("2026-11-30T00:00:12.010000000Z WARNING canario.personal: EVENTO hashes_saturados etapa=admision\n"
+               "2026-11-30T00:00:28.050000000Z WARNING canario.frontera_http: SIN CONEXION: PoolTimeout\n"
+               "2026-11-30T00:00:32.450000000Z WARNING canario.frontera_http: SIN CONEXION: PoolTimeout\n"
+               "2026-11-30T00:01:00.020000000Z WARNING canario.personal: EVENTO hashes_saturados_resumen "
+               "etapa=admision n=2 inicio=1795996800 fin=1795996860\n")
+
+    @staticmethod
+    def filas_e2e():
+        return [{"inicio": W + 10.000, "fin": W + 12.050, "estado": 503, "nombre": "login_email"},     # r0
+                {"inicio": W + 15.000, "fin": W + 17.030, "estado": 503, "nombre": "login_email"},     # r1
+                {"inicio": W + 18.000, "fin": W + 28.100, "estado": 503, "nombre": "seguimiento"},     # r2
+                {"inicio": W + 20.000, "fin": W + 32.500, "estado": 503, "nombre": "login_email"},     # r3
+                {"inicio": W + 40.0, "fin": W + 40.3, "estado": 401, "nombre": "login_email"}]         # r4
+
+    def informar(self, log, filas, log_api_completo=True, sonda=None):
+        lineas = []
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(L, "p", lineas.append):
+            if log is not None:
+                (pathlib.Path(d) / "log_api.txt").write_text(log, encoding="utf-8", newline="\n")
+            L.informar_503(filas, pathlib.Path(d), log_api_completo, sonda=sonda)
+        return lineas
+
+    def test_informar_503_de_extremo_a_extremo(self):
+        # Oráculo a mano: paso 1, la línea de 28,05 va a r2; paso 2, la de 32,45
+        # va a r3 (k = 1). r0 y r1 quedan sin línea y son seguros en W; n = 2.
+        lineas = self.informar(self.LOG_E2E, self.filas_e2e())
+        self.assertEqual(len(lineas), 2, lineas)
+        for trozo in ("4 respuestas 503", "2 lineas uno a uno", "1 emparejadas con rutas sin hash, 1 con rutas de hash",
+                      "2 503 sin linea", "0 lineas sin 503"):
+            self.assertIn(trozo, lineas[0])
+        self.assertIn("seguros 2, ambiguos 0, n 2", lineas[1])
+        self.assertIn("2 <= 2 <= 2 cuadra;", lineas[1])
+        # Control: sin la línea de 32,45, r3 (anotación [W+22; W+32,5]) es seguro
+        # en W: seguros 3 y NO CUADRA (u = 0, k = 0).
+        log = "".join(x + "\n" for x in self.LOG_E2E.splitlines() if "00:00:32" not in x)
+        lineas = self.informar(log, self.filas_e2e())
+        self.assertIn("seguros 3, ambiguos 0, n 2", lineas[1])
+        self.assertIn("NO CUADRA", lineas[1])
+
+    def test_ausencias_y_log_incompleto(self):
+        filas = self.filas_e2e()
+        ausente = self.informar(None, filas)
+        self.assertEqual(ausente, ["   informacion (H14): log_api.txt ausente: sin dato"])
+        self.assertFalse(any("n 0" in x for x in ausente))
+        # Control: con un log_api.txt vacío sí hay medida, n 0.
+        vacio = self.informar("", filas)
+        self.assertIn("n 0 (", vacio[1])
+        # Con log_api_completo=False y un log con datos: incompleto, sin dato.
+        self.assertEqual(self.informar(self.LOG_E2E, filas, log_api_completo=False),
+                         ["   informacion (H14): log_api.txt incompleto: sin dato"])
+
+    def test_informar_503_sin_rutas_de_hash(self):
+        # L3: sin rutas de hash, la línea de hash solo da n.
+        filas = [{"inicio": W + 18.0, "fin": W + 28.1, "estado": 503, "nombre": "seguimiento"}]
+        lineas = self.informar(self.LOG_E2E, filas)
+        self.assertEqual(lineas[1], "   informacion (H14, hash): sin rutas de hash en esta prueba; n 2")
+        # Control: con una fila del login, la línea de hash concilia.
+        self.assertIn("seguros", self.informar(self.LOG_E2E, self.filas_e2e())[1])
+
+    def test_leer_log_api(self):
+        with tempfile.TemporaryDirectory() as d:
+            carpeta = pathlib.Path(d)
+            self.assertIsNone(L.leer_log_api(carpeta))
+            ruta = carpeta / "log_api.txt"
+            ruta.write_text("2026-11-30T00:00:12.010000000Z WARNING x: y\nsin marca\n", encoding="utf-8", newline="\n")
+            with mock.patch.object(pathlib.Path, "read_text", side_effect=OSError("simulado")):
+                self.assertIsNone(L.leer_log_api(ruta))
+            # Control: el fichero se lee, con la línea sin marca contada.
+            leido = L.leer_log_api(ruta)
+        self.assertEqual(len(leido["lineas"]), 1)
+        self.assertEqual(leido["lineas"][0][1], "WARNING x: y")
+        self.assertEqual(leido["sin_marca"], 1)
+
+    def test_cotas_por_fase_del_anexo(self):
+        # t0 = W + 30; INUNDACION [0, 120) y RECUPERACION [120, 240): ventanas de
+        # fase [W+29; W+151] y [W+149; W+271]. Ventanas: W+60 con n=50 y admisión
+        # en W+61; W+120 con n=8 y admisión en W+125. A mano:
+        #   INUNDACION: W+60 entera dentro, cierta 50; W+120 solapa con su
+        #   admisión dentro, cierta 1 y posible 7: [51; 58].
+        #   RECUPERACION: W+120 solapa con su admisión fuera: [0; 8].
+        fases = [{"nombre": "carga", "desde_s": 0, "hasta_s": 120}, {"nombre": "recup", "desde_s": 120, "hasta_s": 240}]
+
+        def cotas(admision_120):
+            v = L.ventanas_saturacion([(W + 61.0, ADM), (W + 120.5, resumen(50, W + 60)), (admision_120, ADM),
+                                       (W + 180.5, resumen(8, W + 120))])
+            return L.cotas_saturacion_por_fase(v["ventanas"], fases, W + 30)
+        c = cotas(W + 125.0)
+        self.assertEqual(c["carga"], {"cierta": 51, "posible": 7, "o_mas": False})
+        self.assertEqual(c["recup"], {"cierta": 0, "posible": 8, "o_mas": False})
+        # Control: con la admisión en W+150 (dentro de las dos), la RECUPERACION
+        # pasa a [1; 8]; si no cambia, la regla de la admisión no se ejercita.
+        control = cotas(W + 150.0)
+        if control["recup"] == c["recup"]:
+            self.fail("SIN CONCLUSION: la regla de la admisión no se ejercita")
+        self.assertEqual(control["recup"], {"cierta": 1, "posible": 7, "o_mas": False})
+
+    def test_sonda_incompleta_en_h14(self):
+        # QA-N8: con la sonda completa, su 503 (W+20; W+22,5) es un tercer seguro
+        # en W frente a n = 2: NO CUADRA. Incompleta, la línea de hash es "sin dato".
+        log = "".join(x + "\n" for x in self.LOG_E2E.splitlines() if "SIN CONEXION" not in x)
+        filas = self.filas_e2e()[:2]
+        respuesta = {"estado": 503, "inicio": W + 20.0, "fin": W + 22.5, "retry_after": "5"}
+        completa = {"respuestas": [respuesta], "z_sonda": [], "abandonadas": 0, "completa": True, "motivo": None,
+                    "rm_confirmado": True}
+        incompleta = {**completa, "completa": False, "motivo": "codigo 137"}
+        self.assertEqual(self.informar(log, filas, sonda=incompleta)[1],
+                         "   informacion (H14, hash): sin dato (sonda del login de B incompleta: codigo 137)")
+        # Control: la misma sonda completa da su resultado.
+        self.assertIn("NO CUADRA", self.informar(log, filas, sonda=completa)[1])
+        # Sin confirmar el borrado tras un run fallido: posible tráfico fuera de registro.
+        self.assertEqual(self.informar(log, filas, sonda={**incompleta, "rm_confirmado": False})[1],
+                         "   informacion (H14, hash): sin dato (posible trafico de la sonda fuera de registro)")
+        # D2 (sonda=None, QA-B9): {W: 2} y 2 seguros, cuadra, sin la palabra sonda.
+        sin_sonda = self.informar(log, filas, sonda=None)[1]
+        self.assertIn("2 <= 2 <= 2 cuadra;", sin_sonda)
+        self.assertNotIn("sonda", sin_sonda)
+
+
+def combinar(*evs, globales=()):
+    return L.combinar_l6(list(evs), list(globales))
+
+
+class L6TresRepeticiones(GuardaSinProcesos, unittest.TestCase):
+    """L6 x 3 (P-L6, P3 y P-B; apartado 3 del brief de la tanda 3)."""
+
+    def setUp(self):
+        super().setUp()
+        self.pasa = veredicto(datos_l6())[1]
+        self.falla = veredicto(datos_l6(conciliacion={"falla": ["C1 sin pareja"], "sin_conclusion": []}))[1]
+        self.no_lleno = veredicto(datos_l6(lineas_oom=[], t_rp=None, i2=None, legitimo=legitimo_con(desde=100.0)))[1]
+        self.q3 = veredicto(datos_l6(lineas_oom=[]))[1]
+        # Control positivo del bloque: 3 x PASA tiene que dar PASA.
+        if combinar(self.pasa, self.pasa, self.pasa) != ("PASA", []):
+            self.fail("SIN CONCLUSION: el combinador no da PASA con 3 PASA")
+
+    def test_tres_pasa_es_pasa(self):
+        self.assertEqual(combinar(self.pasa, self.pasa, self.pasa), ("PASA", []))
+
+    def test_una_falla_del_oraculo_es_falla_con_su_repeticion(self):
+        v, motivos = combinar(self.pasa, self.pasa, self.falla)
+        self.assertEqual(v, "FALLA")
+        self.assertEqual(motivos, ["repeticion 3: C1 sin pareja"])
+
+    def test_no_se_lleno_impide_el_ok(self):
+        self.assertEqual(combinar(self.pasa, self.pasa, self.no_lleno)[0], "NO SE LLENO (H5 refutada)")
+
+    def test_la_falla_va_antes_que_no_se_lleno(self):
+        self.assertEqual(combinar(self.falla, self.no_lleno, self.pasa)[0], "FALLA")
+
+    def test_no_se_lleno_con_sin_conclusion_nombra_las_dos(self):
+        # P-B: NO_SE_LLENO gana, y la línea nombra las dos causas con su repetición.
+        v, motivos = combinar(self.pasa, self.no_lleno, self.q3)
+        self.assertEqual(v, "NO SE LLENO (H5 refutada)")
+        texto = "; ".join(motivos)
+        self.assertIn("repeticion 2: NO SE LLENO (H5 refutada)", texto)
+        self.assertIn("ademas repeticion 3: SIN CONCLUSION del oraculo", texto)
+        lineas = []
+        with mock.patch.object(L, "p", lineas.append), \
+                mock.patch.dict(L.estado, {"falla": False, "sin_conclusion": False}):
+            L.emitir_l6([{"ev": self.pasa}, {"ev": self.no_lleno}, {"ev": self.q3}], [], False)
+            self.assertTrue(L.estado["sin_conclusion"])
+        final = [x for x in lineas if x.startswith("l6: ")]
+        self.assertEqual(len(final), 1)
+        self.assertIn("repeticion 2: NO SE LLENO (H5 refutada)", final[0])
+        self.assertIn("ademas repeticion 3: SIN CONCLUSION del oraculo", final[0])
+        self.assertTrue(final[0].endswith("(3 de 3 repeticiones, J1)"))
+        # Control: PASA, NO_SE_LLENO, PASA no lleva "ademas".
+        self.assertNotIn("ademas", "; ".join(combinar(self.pasa, self.no_lleno, self.pasa)[1]))
+
+    def test_una_sin_conclusion_del_oraculo_es_sin_conclusion(self):
+        v, motivos = combinar(self.pasa, self.pasa, self.q3)
+        self.assertEqual(v, "SIN CONCLUSION")
+        self.assertEqual(motivos[0], "solo 2 repeticiones con PASA de 3 (J1)")
+        self.assertTrue(any(m.startswith("repeticion 3: ") and "Q3" in m for m in motivos), motivos)
+
+    def test_la_validez_gana_a_pasa_y_a_falla(self):
+        con_fallo = veredicto(datos_l6(validez=[L.fallo("fallo de validez de prueba")]))[1]
+        self.assertEqual(combinar(self.pasa, con_fallo, self.pasa)[0], "SIN CONCLUSION")
+        self.assertEqual(combinar(self.pasa, con_fallo, self.falla)[0], "SIN CONCLUSION")
+        self.assertEqual(combinar(self.pasa, self.pasa, self.pasa, globales=[L.fallo("anti-fuga")])[0],
+                         "SIN CONCLUSION")
+
+    def test_la_muerte_gana_a_todo(self):
+        muerte = veredicto(datos_l6(muertes=["FALLA"]))[1]
+        oom_vm = veredicto(datos_l6(muertes=["SIN CONCLUSION"]))[1]
+        self.assertEqual(combinar(self.pasa, muerte, self.pasa)[0], "FALLA")
+        self.assertEqual(combinar(self.pasa, oom_vm, self.pasa)[0], "SIN CONCLUSION")
+
+    def test_con_menos_de_tres(self):
+        self.assertEqual(combinar(self.pasa, self.pasa)[0], "SIN CONCLUSION")
+        self.assertEqual(combinar(self.pasa, self.pasa)[1][0], "solo 2 repeticiones con PASA de 3 (J1)")
+        # "Con menos de 3" está por debajo de la FALLA del oráculo: con 2 y una FALLA, FALLA.
+        self.assertEqual(combinar(self.pasa, self.falla)[0], "FALLA")
+
+    def emitir(self, hechas):
+        lineas = []
+        with mock.patch.object(L, "p", lineas.append), \
+                mock.patch.dict(L.estado, {"falla": False, "sin_conclusion": False}):
+            L.emitir_l6(hechas, [], False)
+        return lineas
+
+    def test_ventana_utc_por_repeticion(self):
+        # QA-B6: inicio_vm = W + 9 h y fin_vm = W + 10 h 30 min.
+        lineas = self.emitir([{"ev": self.pasa, "inicio_vm": W + 9 * 3600, "fin_vm": W + 10 * 3600 + 1800}])
+        self.assertIn("   repeticion 1, ventana UTC: 09:00:00 a 10:30:00", lineas)
+        # Control: sin inicio_vm, sin medir.
+        lineas = self.emitir([{"ev": self.pasa, "inicio_vm": None, "fin_vm": W + 10 * 3600 + 1800}])
+        self.assertIn("   repeticion 1, ventana UTC: sin medir", lineas)
+
+    def test_repeticiones_l6(self):
+        self.assertEqual(L.repeticiones_l6(False, None), (3, None))
+        self.assertEqual(L.repeticiones_l6(False, 3), (3, None))
+        # El 4 está para que un mutante "pedidas < 3" no pase.
+        for pedidas in (1, 2, 4):
+            self.assertEqual(L.repeticiones_l6(False, pedidas)[1],
+                             "L6 se mide con 3 repeticiones (P-L6): --repeticiones 3")
+        self.assertEqual(L.repeticiones_l6(True, None), (1, None))
+        self.assertEqual(L.repeticiones_l6(True, 3), (3, None))
+        self.assertEqual(L.repeticiones_l6(True, 1), (1, None))
+        for pedidas in (2, 4):
+            self.assertEqual(L.repeticiones_l6(True, pedidas)[1], "el humo de L6 admite 1 o 3 repeticiones")
+
+    class Fin(Exception):
+        pass
+
+    class Propia(Exception):
+        pass
+
+    def main_con(self, argv, estado_git=None, repeticiones_l6=None, lineas=None):
+        """main hasta la PARADA o hasta estado_git (el primer paso con git): más
+        allá, main toca git, docker info, tres mkdtemp, BASE (global) y
+        terminar(), que escribe en %TEMP%. `lineas` recoge lo impreso también
+        si main sale con una excepción."""
+        lineas = [] if lineas is None else lineas
+
+        def fin():
+            raise self.Fin()
+
+        def git_no():
+            self.fail("main ha llegado a estado_git: la PARADA no va antes de git")
+        with contextlib.ExitStack() as pila:
+            for parche in (mock.patch.object(sys, "argv", argv), mock.patch.object(L, "p", lineas.append),
+                           mock.patch.object(L, "terminar_con_parada", fin),
+                           mock.patch.object(L, "estado_git", estado_git or git_no)):
+                pila.enter_context(parche)
+            if repeticiones_l6 is not None:
+                pila.enter_context(mock.patch.object(L, "repeticiones_l6", repeticiones_l6))
+            try:
+                L.main()
+            except self.Fin:
+                pass
+        return lineas
+
+    def test_main_paradas_de_l6(self):
+        self.assertIn("PARADA: L6 se mide con 3 repeticiones (P-L6): --repeticiones 3",
+                      self.main_con(["lanzar.py", "--l6", "--repeticiones", "1"]))
+        self.assertIn("PARADA: el humo de L6 admite 1 o 3 repeticiones",
+                      self.main_con(["lanzar.py", "--l6", "--humo", "--repeticiones", "2"]))
+        # Control de que main usa la función.
+        self.assertIn("PARADA: motivo de prueba",
+                      self.main_con(["lanzar.py", "--l6", "--repeticiones", "3"],
+                                    repeticiones_l6=lambda humo, pedidas: (3, "motivo de prueba")))
+
+    def test_main_l6_sin_parada_llega_a_git_con_el_valor_crudo(self):
+        # QA-N9: si alguno diera PARADA, la llamada estaría después del valor por defecto.
+        original = L.repeticiones_l6
+
+        def git_propio():
+            raise self.Propia()
+        for argv, esperado in ((["lanzar.py", "--l6"], (False, None)),
+                               (["lanzar.py", "--l6", "--humo", "--repeticiones", "3"], (True, 3))):
+            with self.subTest(argv=argv):
+                vistas = []
+
+                def anotar(humo, pedidas):
+                    vistas.append((humo, pedidas))
+                    return original(humo, pedidas)
+                lineas = []
+                with self.assertRaises(self.Propia):
+                    self.main_con(argv, estado_git=git_propio, repeticiones_l6=anotar, lineas=lineas)
+                self.assertFalse(any(x.startswith("PARADA") for x in lineas), lineas)
+                self.assertEqual(vistas, [esperado])
+
+    def test_ejecutar_modo_l6_con_tres_repeticiones(self):
+        # QA-A4a: ejecutar_repeticion_l6 con rep 1, 2 y 3 y emitir_l6 con la lista de 3.
+        reps, emitidas = [], []
+        eventos = types.SimpleNamespace(parar=lambda: None, ilegibles=0, proceso=None)
+
+        def repeticion(ej, rep, humo):
+            reps.append(rep)
+            return {"rep": rep}
+
+        def emitir(hechas, globales, humo):
+            emitidas.append(list(hechas))
+        with tempfile.TemporaryDirectory() as d, contextlib.ExitStack() as pila:
+            for parche in (mock.patch.object(L, "p", lambda *a: None),
+                           mock.patch.object(L, "ejecutar_repeticion_l6", repeticion),
+                           mock.patch.object(L, "EventosDocker", lambda desde, ruta: eventos),
+                           mock.patch.object(L, "streamer_vivo", lambda s: True),
+                           mock.patch.object(L, "hora_motor_ahora", lambda: 1000.0),
+                           mock.patch.object(L, "comprobar_origen_produccion", lambda: None),
+                           mock.patch.object(L, "ejecutar_control", lambda ej, etapa: True),
+                           mock.patch.object(L, "escanear_salida", lambda ej: ("PASA", "sin hallazgos")),
+                           mock.patch.object(L, "guardar_resultados", lambda salida, hechas: None),
+                           mock.patch.object(L, "limpiar_efimeros", lambda: None),
+                           mock.patch.object(L, "emitir_l6", emitir),
+                           mock.patch.dict(L.estado, {"falla": False, "sin_conclusion": False}),
+                           mock.patch.dict(L.ACTUAL, {"ej": None})):
+                pila.enter_context(parche)
+            L.ejecutar_modo("l6", None, pathlib.Path(d), pathlib.Path(d), [0], [1], 3)
+        self.assertEqual(reps, [1, 2, 3])
+        self.assertEqual(emitidas, [[{"rep": 1}, {"rep": 2}, {"rep": 3}]])
+
+    def test_ejecutar_modo_l6_con_una_repeticion_sin_humo_es_parada(self):
+        def no_crear(*a, **k):
+            raise AssertionError("se ha creado Ejecucion: la PARADA no va antes")
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(L, "p", lambda *a: None), \
+                mock.patch.object(L, "Ejecucion", no_crear):
+            with self.assertRaises(L.Parada) as ctx:
+                L.ejecutar_modo("l6", None, pathlib.Path(d), pathlib.Path(d), [0], [1], 1)
+        self.assertEqual(str(ctx.exception), "L6 se mide con 3 repeticiones (P-L6): --repeticiones 3")
+
+
+# Los cuatro conjuntos de claves de una línea de la sonda, escritos aquí (PY-10).
+CONJUNTOS_SONDA = (frozenset({"estado", "inicio", "fin", "retry_after"}),
+                   frozenset({"estado", "inicio", "fin", "retry_after", "error"}),
+                   frozenset({"omitida"}),
+                   frozenset({"cierre", "llegadas", "omitidas", "abandonadas"}))
+NOMBRES_PROHIBIDOS_SONDA = {"cuerpo", "contrasena", "peticion", "datos"}
+NOMBRE_SONDA_R1 = "canario_estres_sonda_login_b_r1"
+CONTRASENA_SONDA = "Estres-" + "f" * 24
+CONFIG_SONDA = {"empresa": "b" * 32, "contrasena": CONTRASENA_SONDA, "periodo_s": 5, "tope_s": 600,
+                "en_vuelo_max": 10, "espera_al_parar_s": 15}
+INSPECT_OK = '{"ExitCode": 0, "OOMKilled": false, "FinishedAt": "2026-11-30T09:00:00Z"}'
+# El bloque que devuelve el hueco en el cuerpo del hilo (para la copia sin finally).
+BLOQUE_FINALLY_HILO = "    finally:\n        with cerrojo:\n            estado['en_vuelo'] -= 1\n"
+
+
+def problemas_prints(arbol):
+    """Lo que incumple, en un ast, la regla de las líneas de la sonda: todo print
+    con datos imprime json.dumps de un dict con claves literales que son
+    exactamente uno de los cuatro conjuntos, y ningún nombre prohibido aparece
+    dentro del print."""
+    problemas = []
+    for nodo in ast.walk(arbol):
+        if not (isinstance(nodo, ast.Call) and isinstance(nodo.func, ast.Name) and nodo.func.id == "print"):
+            continue
+        if not nodo.args:
+            continue
+        arg = nodo.args[0]
+        es_dumps = (isinstance(arg, ast.Call) and isinstance(arg.func, ast.Attribute) and arg.func.attr == "dumps"
+                    and len(arg.args) == 1 and isinstance(arg.args[0], ast.Dict))
+        if not es_dumps:
+            problemas.append(f"linea {nodo.lineno}: no imprime json.dumps de un dict literal")
+            continue
+        claves = arg.args[0].keys
+        if not all(isinstance(c, ast.Constant) and isinstance(c.value, str) for c in claves) \
+                or frozenset(c.value for c in claves) not in CONJUNTOS_SONDA:
+            problemas.append(f"linea {nodo.lineno}: claves fuera de los cuatro conjuntos")
+        nombres = {n.id for n in ast.walk(nodo) if isinstance(n, ast.Name)}
+        if nombres & NOMBRES_PROHIBIDOS_SONDA:
+            problemas.append(f"linea {nodo.lineno}: nombre prohibido {sorted(nombres & NOMBRES_PROHIBIDOS_SONDA)}")
+    return problemas
+
+
+class ConexionFalsa:
+    """Conexión HTTPS falsa para las funciones de la sonda."""
+
+    def __init__(self, estado=None, cabeceras=None, error=None):
+        self.estado, self.cabeceras, self.error = estado, cabeceras or {}, error
+        self.peticiones = []
+
+    def request(self, metodo, ruta, body=None, headers=None):
+        self.peticiones.append((metodo, ruta, body, headers))
+        if self.error is not None:
+            raise self.error
+
+    def getresponse(self):
+        return types.SimpleNamespace(status=self.estado, read=lambda: b"", getheader=self.cabeceras.get)
+
+    def close(self):
+        pass
+
+
+def ns_sonda(codigo=None):
+    """Las funciones de la sonda por exec, con un __name__ distinto de
+    '__main__' (no arranca nada)."""
+    ns = {"__name__": "sonda_prueba"}
+    exec(codigo or L.CODIGO_SONDA_LOGIN_B, ns)  # noqa: S102 - el código es una constante del propio lanzador
+    return ns
+
+
+class SondaDelLoginDeB(GuardaSinProcesos, unittest.TestCase):
+    """Sonda del login de B (apartado 4 del brief de la tanda 3)."""
+
+    def test_codigo_por_ast(self):
+        codigo = L.CODIGO_SONDA_LOGIN_B
+        compile(codigo, "<sonda_login_b>", "exec")
+        self.assertNotIn('"', codigo)
+        self.assertTrue(codigo.isascii())
+        arbol = ast.parse(codigo)
+        prints = [n for n in ast.walk(arbol) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                  and n.func.id == "print"]
+        self.assertEqual(len(prints), 4)
+        self.assertEqual(problemas_prints(arbol), [])
+        # Control: una copia que imprime el cuerpo se rechaza.
+        copia = codigo + "print(json.dumps({'estado': 1, 'inicio': 0, 'fin': 0, 'retry_after': cuerpo}))\n"
+        if not problemas_prints(ast.parse(copia)):
+            self.fail("SIN CONCLUSION: la regla no rechaza un print con el cuerpo")
+
+    def test_el_exec_no_arranca_la_sonda(self):
+        antes = signal.getsignal(signal.SIGTERM)
+        creadas = []
+        with mock.patch.object(http.client, "HTTPSConnection", lambda *a, **k: creadas.append(a)):
+            ns = ns_sonda()
+        if signal.getsignal(signal.SIGTERM) is not antes or creadas:
+            self.fail("SIN CONCLUSION: el exec arranca la sonda")
+        self.assertIn("una_peticion", ns)
+
+    def test_una_peticion(self):
+        ns = ns_sonda()
+        conexion = ConexionFalsa(estado=503, cabeceras={"Retry-After": "5"})
+        r = ns["una_peticion"](CONFIG_SONDA, lambda: conexion)
+        self.assertEqual(set(r), {"estado", "inicio", "fin", "retry_after"})
+        self.assertEqual((r["estado"], r["retry_after"]), (503, "5"))
+        r = ns["una_peticion"](CONFIG_SONDA, lambda: ConexionFalsa(error=TimeoutError()))
+        self.assertEqual((r["estado"], r["error"]), (0, "TimeoutError"))
+        # Control: con un 401, estado 401.
+        self.assertEqual(ns["una_peticion"](CONFIG_SONDA, lambda: ConexionFalsa(estado=401))["estado"], 401)
+        # Content-Type y emails distintos por petición, con el dominio .invalid.
+        otra = ConexionFalsa(estado=401)
+        ns["una_peticion"](CONFIG_SONDA, lambda: otra)
+        (metodo, ruta, cuerpo_1, cabeceras), (_, _, cuerpo_2, _) = conexion.peticiones[0], otra.peticiones[0]
+        self.assertEqual((metodo, ruta, cabeceras), ("POST", "/v1/personal/sesiones",
+                                                      {"Content-Type": "application/json"}))
+        email_1, email_2 = json.loads(cuerpo_1)["email"], json.loads(cuerpo_2)["email"]
+        self.assertNotEqual(email_1, email_2)
+        self.assertTrue(email_1.startswith("sonda-b-") and email_1.endswith("@estres.invalid"))
+
+    def hilo_y_segunda_llegada(self, ns):
+        """El cuerpo del hilo con una conexión que lanza ValueError y después una
+        llegada con el tope en 1 (sin arrancar hilos). Devuelve (líneas del hilo,
+        salida de la segunda llegada)."""
+        ns["estado"]["en_vuelo"] = 1
+        salida = io.StringIO()
+        with contextlib.redirect_stdout(salida):
+            ns["cuerpo_hilo"](CONFIG_SONDA, lambda: ConexionFalsa(error=ValueError("simulado")))
+        ns["threading"] = types.SimpleNamespace(Thread=lambda target, args, daemon: types.SimpleNamespace(
+            start=lambda: None))
+        segunda = io.StringIO()
+        with contextlib.redirect_stdout(segunda):
+            ns["llegar"]({**CONFIG_SONDA, "en_vuelo_max": 1}, lambda: ConexionFalsa(estado=401), W)
+        return [json.loads(x) for x in salida.getvalue().splitlines()], segunda.getvalue()
+
+    def test_el_hilo_registra_el_error_y_devuelve_el_hueco(self):
+        # PY-13.
+        lineas, segunda = self.hilo_y_segunda_llegada(ns_sonda())
+        self.assertEqual([x.get("error") for x in lineas], ["ValueError"])
+        self.assertNotIn("omitida", segunda)
+        # Control: con el finally quitado en una copia, la segunda sí sale omitida.
+        codigo = L.CODIGO_SONDA_LOGIN_B
+        if BLOQUE_FINALLY_HILO not in codigo:
+            self.fail("SIN CONCLUSION: no se encuentra el finally del hilo para la copia")
+        inicio = codigo.index(BLOQUE_FINALLY_HILO)
+        copia = codigo[:inicio] + codigo[codigo.index("\ndef llegar("):]
+        _, segunda_copia = self.hilo_y_segunda_llegada(ns_sonda(copia))
+        if "omitida" not in segunda_copia:
+            self.fail("SIN CONCLUSION: sin el finally la prueba no ve el hueco")
+
+    def test_inicio_y_fin_con_el_reloj_de_pared(self):
+        # PY-18: time.time del espacio del exec, no time.monotonic.
+        ns = ns_sonda()
+        ns["time"] = types.SimpleNamespace(time=lambda: 1795996800.0, monotonic=lambda: 5.0)
+        r = ns["una_peticion"](CONFIG_SONDA, lambda: ConexionFalsa(estado=401))
+        self.assertEqual((r["inicio"], r["fin"]), (1795996800.0, 1795996800.0))
+
+    def test_cierre_atomico(self):
+        # PY-21: con cerrado a True el hilo no imprime y devuelve igual su hueco.
+        ns = ns_sonda()
+        ns["estado"].update({"cerrado": True, "en_vuelo": 1})
+        salida = io.StringIO()
+        with contextlib.redirect_stdout(salida):
+            ns["cuerpo_hilo"](CONFIG_SONDA, lambda: ConexionFalsa(estado=401))
+        self.assertEqual((salida.getvalue(), ns["estado"]["en_vuelo"]), ("", 0))
+        # Control: con cerrado a False imprime su línea.
+        ns["estado"].update({"cerrado": False, "en_vuelo": 1})
+        with contextlib.redirect_stdout(salida):
+            ns["cuerpo_hilo"](CONFIG_SONDA, lambda: ConexionFalsa(estado=401))
+        self.assertEqual(json.loads(salida.getvalue())["estado"], 401)
+
+    def esperas(self, codigo=None):
+        ns = ns_sonda(codigo)
+        reloj, recibidos = [0.0], []
+
+        class HiloFalso:
+            def join(self, plazo):
+                recibidos.append(plazo)
+                reloj[0] += plazo
+        ns["time"] = types.SimpleNamespace(monotonic=lambda: reloj[0], time=lambda: 0.0)
+        ns["esperar_hilos"]([HiloFalso() for _ in range(10)], 15)
+        return recibidos
+
+    def test_plazo_global_al_parar(self):
+        # PY-22: la suma de los plazos no pasa de 15 y el último recibe 0.
+        recibidos = self.esperas()
+        self.assertLessEqual(sum(recibidos), 15)
+        self.assertEqual(recibidos[-1], 0)
+        # Control: con join(15) por hilo la suma es 150.
+        original = "h.join(max(0, limite - time.monotonic()))"
+        if original not in L.CODIGO_SONDA_LOGIN_B:
+            self.fail("SIN CONCLUSION: no se encuentra el join de la espera para la copia")
+        if sum(self.esperas(L.CODIGO_SONDA_LOGIN_B.replace(original, "h.join(15)"))) != 150:
+            self.fail("SIN CONCLUSION: la prueba no distingue el plazo global del plazo por hilo")
+
+    # --- SondaLoginB con ejecutar sustituido --------------------------------------
+    def ej_sonda(self, d):
+        return types.SimpleNamespace(id_b="b" * 32, contrasena=CONTRASENA_SONDA, datos=pathlib.Path(d),
+                                     ids={"caddy": "c" * 64}, cpus_k6="2,3", imagen="sha256:" + "0" * 64)
+
+    def ejecutar_falso(self, llamadas, vence=None, salidas=None, lanza=None):
+        """ejecutar falso: anota cada orden; el paso `vence` lanza TimeoutExpired,
+        `lanza` es {paso: excepción} y `salidas` es {paso: R}."""
+        def falso(args, timeout=900):
+            llamadas.append(list(args))
+            paso = args[1]
+            if paso == vence:
+                raise subprocess.TimeoutExpired(args, timeout)
+            if lanza and paso in lanza:
+                raise lanza[paso]
+            if salidas and paso in salidas:
+                return salidas[paso]
+            return {"run": L.R(0, "e" * 64 + "\n", ""), "inspect": L.R(0, INSPECT_OK, ""),
+                    "logs": L.R(0, '{"cierre": "senal", "llegadas": 0, "omitidas": 0, "abandonadas": 0}\n', "")
+                    }.get(paso, L.R(0, "", ""))
+        return falso
+
+    def sonda(self, d, llamadas, parar=True, **opciones):
+        salida = pathlib.Path(d) / "rep1"
+        salida.mkdir(exist_ok=True)
+        with mock.patch.object(L, "ejecutar", self.ejecutar_falso(llamadas, **opciones)), \
+                mock.patch.object(L, "p", lambda *a: None):
+            s = L.SondaLoginB(self.ej_sonda(d), 1, salida, 600.0)
+            if parar:
+                s.parar()
+        estado = salida / "sonda_login_b_estado.json"
+        return s, (json.loads(estado.read_text(encoding="utf-8")) if estado.is_file() else None)
+
+    @staticmethod
+    def seguidos(lista, trozo):
+        return any(lista[i:i + len(trozo)] == list(trozo) for i in range(len(lista) - len(trozo) + 1))
+
+    def test_la_orden_del_run(self):
+        llamadas = []
+        with tempfile.TemporaryDirectory() as d:
+            self.sonda(d, llamadas, parar=False)
+            entrada = (pathlib.Path(d) / "sonda_login_b.json").read_text(encoding="utf-8")
+        run = llamadas[0]
+        self.assertEqual(run[:3], ["docker", "run", "-d"])
+        for trozo in (["--label", "canario.estres=control"], list(ETIQUETAS_COMPOSE_VACIAS),
+                      ["--network", "container:" + "c" * 64], ["--read-only"], ["--cap-drop", "ALL"],
+                      ["--name", NOMBRE_SONDA_R1]):
+            self.assertTrue(self.seguidos(run, trozo), trozo)
+        self.assertFalse(any(CONTRASENA_SONDA in x for x in run))
+        # Control: la entrada en /datos sí lleva la contraseña.
+        if CONTRASENA_SONDA not in entrada:
+            self.fail("SIN CONCLUSION: la contraseña no está en la entrada de la sonda")
+
+    def test_plazos_de_cada_paso(self):
+        # PY-1, QA-N7, PY-20: ninguna excepción, "supera N s" en el paso y el rm -f se intenta.
+        plazos = {"run": 60, "stop": 60, "wait": 30, "logs": 60, "inspect": 60, "rm": 120}
+        for paso, plazo in plazos.items():
+            with self.subTest(paso=paso), tempfile.TemporaryDirectory() as d:
+                llamadas = []
+                _, estado = self.sonda(d, llamadas, vence=paso)
+                self.assertEqual(estado["pasos"][paso], f"supera {plazo} s")
+                self.assertIn(["docker", "rm", "-f", NOMBRE_SONDA_R1], llamadas)
+        # Control: con todo en rc 0, todos los pasos ok.
+        with tempfile.TemporaryDirectory() as d:
+            _, estado = self.sonda(d, [])
+        self.assertEqual(estado["pasos"], {p: "ok" for p in plazos})
+        self.assertEqual((estado["codigo"], estado["oom"], estado["rm_confirmado"]), (0, False, True))
+
+    def test_run_vencido_borra_por_nombre(self):
+        # PY-11.
+        llamadas = []
+        with tempfile.TemporaryDirectory() as d:
+            s, estado = self.sonda(d, llamadas, vence="run")
+        self.assertEqual(llamadas[1], ["docker", "rm", "-f", NOMBRE_SONDA_R1])
+        self.assertFalse(s.lanzada)
+        self.assertFalse(estado["lanzada"])
+        self.assertIn(["docker", "stop", "-t", "20", NOMBRE_SONDA_R1], llamadas[2:])
+        self.assertIn(["docker", "rm", "-f", NOMBRE_SONDA_R1], llamadas[2:])
+
+    def test_rm_confirmado(self):
+        # PY-23: se decide con docker ps -a -q --filter name=^/?...$, no con el rc del rm
+        # (PY-24: barra inicial opcional, vale con cualquier versión del motor).
+        filtro = ["docker", "ps", "-a", "-q", "--filter", "name=^/?canario_estres_sonda_login_b_r1$"]
+        casos = (("listado", {"ps": L.R(0, "f" * 12 + "\n", "")}, None, False),
+                 ("vacio y rm con rc 1", {"ps": L.R(0, "", ""), "rm": L.R(1, "", "no such container")}, None, True),
+                 ("vacio y rm con rc 0", {"ps": L.R(0, "", "")}, None, True),
+                 ("ps vencido", None, "ps", False))
+        for nombre, salidas, vence, esperado in casos:
+            with self.subTest(nombre), tempfile.TemporaryDirectory() as d:
+                llamadas = []
+                _, estado = self.sonda(d, llamadas, salidas=salidas, vence=vence)
+                self.assertIn(filtro, llamadas)
+                self.assertIs(estado["rm_confirmado"], esperado)
+
+    def test_inspect_ilegible(self):
+        # PY-12.
+        for salida in ("", "[]"):
+            with self.subTest(salida=salida), tempfile.TemporaryDirectory() as d:
+                _, estado = self.sonda(d, [], salidas={"inspect": L.R(0, salida, "")})
+                self.assertEqual(estado["pasos"]["inspect"], "inspect ilegible")
+                self.assertIsNone(estado["codigo"])
+        # Control: el .State legible da ok y codigo 0.
+        with tempfile.TemporaryDirectory() as d:
+            _, estado = self.sonda(d, [], salidas={"inspect": L.R(0, INSPECT_OK, "")})
+        self.assertEqual((estado["pasos"]["inspect"], estado["codigo"]), ("ok", 0))
+        self.assertEqual(estado["fin"], 1795996800.0 + 9 * 3600)
+
+    def test_la_parada_original_sale_intacta(self):
+        # PY-12: con pila.callback(sonda.parar), la Parada de k6 sale tal cual y
+        # parar se ejecuta una vez.
+        llamadas = []
+        with tempfile.TemporaryDirectory() as d:
+            s, _ = self.sonda(d, llamadas, parar=False)
+            with mock.patch.object(L, "ejecutar", self.ejecutar_falso(llamadas)):
+                with self.assertRaises(L.Parada) as ctx, contextlib.ExitStack() as pila:
+                    pila.callback(s.parar)
+                    raise L.Parada("x")
+        self.assertEqual(str(ctx.exception), "x")
+        self.assertEqual(sum(1 for c in llamadas if c[1] == "stop"), 1)
+        # Control: si parar lanza en su primera llamada (inspect con RuntimeError,
+        # que no es de los capturados), la segunda no hace nada.
+        llamadas = []
+        with tempfile.TemporaryDirectory() as d:
+            s, _ = self.sonda(d, llamadas, parar=False)
+            with mock.patch.object(L, "ejecutar", self.ejecutar_falso(llamadas, lanza={"inspect": RuntimeError("x")})):
+                with self.assertRaises(RuntimeError):
+                    s.parar()
+                antes = len(llamadas)
+                s.parar()
+        self.assertEqual(len(llamadas), antes)
+
+    def test_orden_de_parar_e_idempotencia(self):
+        llamadas = []
+        with tempfile.TemporaryDirectory() as d:
+            s, _ = self.sonda(d, llamadas)
+            self.assertEqual([c[1] for c in llamadas[1:6]], ["stop", "wait", "logs", "inspect", "rm"])
+            antes = len(llamadas)
+            with mock.patch.object(L, "ejecutar", self.ejecutar_falso(llamadas)):
+                s.parar()
+        self.assertEqual(len(llamadas), antes)
+
+    # --- resumir_sonda_login_b ------------------------------------------------------
+    PASOS_OK = {p: "ok" for p in ("run", "stop", "wait", "logs", "inspect", "rm")}
+
+    def estado_ok(self, **cambios):
+        return {"lanzada": True, "id": "e" * 64, "pasos": dict(self.PASOS_OK), "codigo": 0, "oom": False,
+                "fin": W + 400.0, "rm_confirmado": True, **cambios}
+
+    @staticmethod
+    def respuesta(t, estado, error=None):
+        dato = {"estado": estado, "inicio": t, "fin": t + 0.5, "retry_after": "5" if estado == 503 else None}
+        if error is not None:
+            dato["error"] = error
+        return json.dumps(dato)
+
+    def lineas(self, base=None, carga=None, extra=(), llegadas=None, cierre="senal", omitidas=0, abandonadas=0):
+        """BASE en W + 30 + 5 i (24 x 401) e INUNDACION en W + 150 + 5 i (10 x 401 y
+        14 x 503) por defecto; el cierre con las llegadas que cuadran si no se dan."""
+        base = [401] * 24 if base is None else base
+        carga = [401] * 10 + [503] * 14 if carga is None else carga
+        filas = [self.respuesta(W + 30 + 5 * i, e) for i, e in enumerate(base)]
+        filas += [self.respuesta(W + 150 + 5 * i, e) for i, e in enumerate(carga)]
+        filas += list(extra)
+        n_respuestas = sum(1 for x in filas if '"estado"' in x)
+        if cierre is not None:
+            filas.append(json.dumps({"cierre": cierre, "llegadas": n_respuestas + omitidas + abandonadas
+                                     if llegadas is None else llegadas, "omitidas": omitidas,
+                                     "abandonadas": abandonadas}))
+        return filas
+
+    def resumir(self, lineas, estado=None, fin_vm_k6=None):
+        return L.resumir_sonda_login_b(lineas, estado or self.estado_ok(), W, L.fases_de("l2"), fin_vm_k6)
+
+    def test_resumir_sano(self):
+        res = self.resumir(self.lineas())
+        self.assertEqual((res["estado"], res["completa"], res["motivo"]), ("PASA", True, None))
+        self.assertEqual((res["inundacion"]["n401"], res["inundacion"]["n"]), (10, 24))
+        self.assertEqual(res["por_fase"], {"cal": 0, "base": 24, "carga": 24, "recup": 0})
+        texto = " ".join(L.lineas_sonda_login_b(res, []))
+        self.assertIn("admitidas (401) 10/24 = 0,42 frente a c/lambda = 66/153,06 = 0,43", texto)
+
+    def test_resumir_sin_conclusion_con_su_motivo(self):
+        casos = (
+            ("lanzada false", self.lineas(), self.estado_ok(lanzada=False), "no lanzada", False),
+            ("paso vencido", self.lineas(), self.estado_ok(pasos={**self.PASOS_OK, "stop": "supera 60 s"}),
+             "stop supera 60 s", False),
+            ("BASE con 22", self.lineas(base=[401] * 22), None, "control de la BASE: 22 respuestas", True),
+            ("BASE con un 503", self.lineas(base=[401] * 23 + [503]), None, "control de la BASE", True),
+            ("codigo 137", self.lineas(), self.estado_ok(codigo=137), "codigo 137", False),
+            ("oom", self.lineas(), self.estado_ok(oom=True), "oom", False),
+            ("no json", self.lineas(extra=["no json"]), None, "1 lineas ilegibles", False),
+            ("clave de mas", self.lineas(extra=[json.dumps({"omitida": W + 160, "x": 1})]), None,
+             "1 lineas ilegibles", False),
+            ("sin cierre", self.lineas(cierre=None), None, "sin cierre", False),
+            ("cierre por tope", self.lineas(cierre="tope"), None, "cierre por tope", False),
+            ("llegadas 49", self.lineas(llegadas=49), None, "lineas perdidas", False),
+            ("ValueError", self.lineas(extra=[self.respuesta(W + 200.5, 0, "ValueError")]), None,
+             "error no previsto: ValueError", False),
+            ("INUNDACION corta", self.lineas(carga=[401] * 22), None, "INUNDACION con 22 respuestas", True))
+        for nombre, lineas, estado, motivo, completa in casos:
+            with self.subTest(nombre):
+                res = self.resumir(lineas, estado)
+                self.assertEqual(res["estado"], "SIN CONCLUSION")
+                self.assertIn(motivo, res["motivo"])
+                self.assertIs(res["completa"], completa)
+        # Control: 23 x 401 en la BASE, cierre por señal, identidad cumplida y código
+        # 0 pasan; una línea con TimeoutError no lo impide y cuenta en z_sonda.
+        res = self.resumir(self.lineas(base=[401] * 23, extra=[self.respuesta(W + 200.5, 0, "TimeoutError")]))
+        self.assertEqual((res["estado"], res["completa"], len(res["z_sonda"])), ("PASA", True, 1))
+
+    def test_omitidas_por_fase(self):
+        # PY-10: la omitida va a su fase por su hora programada.
+        res = self.resumir(self.lineas(extra=[json.dumps({"omitida": W + 160})], omitidas=1))
+        self.assertIn("(por fase: carga 1)", " ".join(L.lineas_sonda_login_b(res, [])))
+        # Control: en W + 60, base.
+        res = self.resumir(self.lineas(extra=[json.dumps({"omitida": W + 60})], omitidas=1))
+        self.assertIn("(por fase: base 1)", " ".join(L.lineas_sonda_login_b(res, [])))
+
+    def test_respuestas_tras_el_fin_de_k6(self):
+        # PY-17: la INUNDACION por defecto tiene respuestas en W + 260 y W + 265.
+        self.assertEqual(self.resumir(self.lineas(), fin_vm_k6=W + 260.0)["tras_fin_k6"], 2)
+        # Control: con el fin de k6 después de todas, 0.
+        self.assertEqual(self.resumir(self.lineas(), fin_vm_k6=W + 1000.0)["tras_fin_k6"], 0)
+
+    @staticmethod
+    def repeticion_l2(n, sonda=True):
+        """Una repetición de L2 sana para agregar_fases, con (o sin) la sonda
+        completa de la INUNDACION: 24 respuestas, 10 x 401 y 14 x 503."""
+        detalle = {"victimas": {r: {"base": {"p95_ms": 50}, "carga": {"peticiones": 600, "p95_ms": 60,
+                                                                      "tasa_errores": 0.0},
+                                    "descartes_aviso": 0} for r in L.SLO_VICTIMAS_MS},
+                   "login": {"p95_ms": 2000, "tasa_errores": 0.0, "descartes_aviso": 0}}
+        if sonda:
+            detalle["sonda_login_b"] = {"n": 24, "n401": 10, "n503": 14}
+        return {"modo": "l2", "repeticion": n, "muertes": [], "reinicios": 0, "comun": [],
+                "partes": {"l2": {"resultado": "PASA", "validez": [], "control_ataque": True, "detalle": detalle}},
+                "veredictos": {"l2": ("PASA", [])}}
+
+    def test_suma_de_la_sonda_en_agregar_fases(self):
+        # QA: corre antes del veredicto final; un KeyError aquí dejaría L2 en
+        # "error inesperado". Dos repeticiones de {24, 10, 14}.
+        lineas = []
+        with mock.patch.object(L, "p", lineas.append):
+            con = L.agregar_fases("l2", [self.repeticion_l2(1), self.repeticion_l2(2)], 3)
+        self.assertTrue(any("n=48 503=28 admitidas (401) 20/48 = 0,42" in x for x in lineas), lineas)
+        # Control: sin sonda no sale la línea y los veredictos no cambian.
+        lineas = []
+        with mock.patch.object(L, "p", lineas.append):
+            sin = L.agregar_fases("l2", [self.repeticion_l2(1, False), self.repeticion_l2(2, False)], 3)
+        self.assertFalse(any("sonda del login de B" in x for x in lineas))
+        self.assertEqual(con, sin)
+
+    def test_usa_sonda_login_b(self):
+        self.assertTrue(L.usa_sonda_login_b("l2", False))
+        for modo, d2 in (("l2", True), ("pico", False), ("l3", False), ("l3b", False), ("l7", False)):
+            self.assertFalse(L.usa_sonda_login_b(modo, d2), (modo, d2))
+
+    def test_atribucion_de_muertes_con_el_id_de_la_sonda(self):
+        # PY-19: el id del _estado.json entra en el conjunto que se descuenta.
+        def vistos(estado):
+            conjuntos = []
+
+            def vigilar(ej, rep, ticks, t_ini, k6_ids, muertos, desde, hasta):
+                conjuntos.append(set(k6_ids))
+                return {"fallos": [], "muertes": [], "reinicios": 0, "etiquetados": {}, "eventos": []}
+            ej = types.SimpleNamespace(eventos=types.SimpleNamespace(copia=lambda: []), mantenimientos=[],
+                                       reinicios={}, d2=False)
+            k6 = {"registro": "", "codigo": 0, "oom": False, "sin_conclusion": [], "desfase": None,
+                  "motivo_desfase": "sin medir", "inicio_vm": None, "fin_vm": None, "k6_id": ID_K6}
+            with tempfile.TemporaryDirectory() as d, mock.patch.object(L, "p", lambda *a: None), \
+                    mock.patch.object(L, "evaluar_vigilancia", vigilar):
+                salida_rep = pathlib.Path(d)
+                if estado is not None:
+                    (salida_rep / "sonda_login_b_estado.json").write_text(json.dumps(estado), encoding="utf-8")
+                L.analizar_repeticion_fases(ej, "l2", 1, salida_rep, salida_rep / "no_existe", k6, L.fases_de("l2"),
+                                            None, [], salida_rep / "stats.txt", [], 1000.0, [], True, 1010.0, None)
+            return conjuntos
+        self.assertEqual(vistos({"id": "s" * 64}), [{ID_K6, "s" * 64}])
+        # Control: sin _estado.json, solo el de k6.
+        self.assertEqual(vistos(None), [{ID_K6}])
+
+
+class FranjaDeL7(GuardaSinProcesos, unittest.TestCase):
+    """Franja de L7 (P-L7; apartado 5 del brief de la tanda 3). D = 2026-11-30 00:00 UTC."""
+
+    def test_constante_d(self):
+        if datetime.datetime(2026, 11, 30, tzinfo=datetime.UTC).timestamp() != D:
+            self.fail("SIN CONCLUSION: D no es 2026-11-30 00:00:00 UTC")
+
+    def test_dentro_de_la_franja(self):
+        for inicio, fin in ((D + 13 * 3600, D + 17 * 3600 + 59 * 60 + 59), (D + 17 * 3600, D + 17 * 3600 + 40 * 60)):
+            if not L.evaluar_franja_l7(inicio, fin)[0]:
+                self.fail(f"SIN CONCLUSION: la franja no acepta un caso dentro ({inicio}, {fin})")
+        self.assertIn("empieza a las 13:00:00 UTC y termina a las 17:59:59 UTC",
+                      L.evaluar_franja_l7(D + 13 * 3600, D + 17 * 3600 + 59 * 60 + 59)[1])
+
+    def test_fuera_de_la_franja(self):
+        casos = ((D + 12 * 3600 + 59 * 60 + 59, D + 14 * 3600), (D + 17 * 3600 + 1, D + 17 * 3600 + 30 * 60),
+                 (D + 14 * 3600, D + 18 * 3600), (D + 16 * 3600, D + 86400 + 14 * 3600),
+                 (None, D + 14 * 3600), (D + 14 * 3600, None))
+        for inicio, fin in casos:
+            self.assertFalse(L.evaluar_franja_l7(inicio, fin)[0], (inicio, fin))
+        self.assertEqual(L.evaluar_franja_l7(None, D)[1], "franja de L7 sin medir")
+        # Control: el mismo inicio con un fin dentro sí entra.
+        self.assertTrue(L.evaluar_franja_l7(D + 14 * 3600, D + 17 * 3600 + 59 * 60)[0])
+
+    def ejecutar_l7(self, ahora):
+        class Origen(Exception):
+            pass
+
+        def origen():
+            raise Origen()
+
+        def no_crear(*a, **k):
+            raise AssertionError("se ha creado Ejecucion: la PARADA no va antes")
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(L, "p", lambda *a: None), \
+                mock.patch.object(L, "hora_motor_ahora", lambda: ahora), \
+                mock.patch.object(L, "comprobar_origen_produccion", origen), \
+                mock.patch.object(L, "Ejecucion", no_crear):
+            try:
+                L.ejecutar_modo("l7", 0.0196, pathlib.Path(d), pathlib.Path(d), [0], [1], 3)
+            except L.Parada as e:
+                return f"PARADA: {e}"
+            except Origen:
+                return "comprobar_origen_produccion"
+        return "sin excepcion"
+
+    def test_parada_previa_de_la_franja(self):
+        # A las 16:56, con el margen de 300 s, el inicio previsto pasa de las 17:00.
+        self.assertTrue(self.ejecutar_l7(D + 16 * 3600 + 56 * 60).startswith("PARADA: L7 fuera de su franja (P-L7): "))
+        # Controles: a las 14:00 llega a comprobar_origen_produccion (punto de corte
+        # nombrado) y a las 16:54 tampoco da la PARADA (si la diera, el margen no es el literal).
+        self.assertEqual(self.ejecutar_l7(D + 14 * 3600), "comprobar_origen_produccion")
+        self.assertEqual(self.ejecutar_l7(D + 16 * 3600 + 54 * 60), "comprobar_origen_produccion")
+
+    @staticmethod
+    def repeticion(n, ok=True):
+        """Copia del ayudante repeticion() de test_agregado_de_l7_con_el_control_de_la_inundacion."""
+        detalle = {"victimas": {r: {"base": {"p95_ms": 50}, "carga": {"peticiones": 600, "p95_ms": 60,
+                                                                      "tasa_errores": 0.0},
+                                    "descartes_aviso": 0} for r in L.SLO_VICTIMAS_MS},
+                   "inundacion_200": 18000 if ok else 100, "inundacion_ok": ok, "cpu_api": 95.0}
+        return {"modo": "l7", "repeticion": n, "muertes": [], "reinicios": 0, "comun": [],
+                "partes": {"l7": {"resultado": "PASA", "validez": [], "control_ataque": ok, "detalle": detalle}},
+                "veredictos": {"l7": ("PASA", [])}}
+
+    def test_la_franja_fuera_deja_l7_y_h4_sin_conclusion(self):
+        lineas = []
+        with mock.patch.object(L, "p", lineas.append):
+            finales = L.agregar_fases("l7", [self.repeticion(i) for i in (1, 2, 3)], 3,
+                                      [L.fallo("franja de L7 (P-L7): empieza a las 17:30:00 UTC")])
+        self.assertEqual(finales["l7"][0], "SIN CONCLUSION")
+        self.assertTrue(any(x.startswith("   h4 (informacion): SIN CONCLUSION") for x in lineas), lineas)
+        # Control: sin el fallo, las mismas repeticiones dan PASA y H4 REFUTA (CPU 95).
+        lineas = []
+        with mock.patch.object(L, "p", lineas.append):
+            finales = L.agregar_fases("l7", [self.repeticion(i) for i in (1, 2, 3)], 3)
+        self.assertEqual(finales["l7"], ("PASA", []))
+        self.assertTrue(any(x.startswith("   h4 (informacion): REFUTA") for x in lineas), lineas)
 
 
 if __name__ == "__main__":
