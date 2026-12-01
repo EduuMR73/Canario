@@ -10,9 +10,9 @@ Reglas que el script impone por sí mismo:
   (UTC), y el script se niega fuera de esa franja;
 * topes fijos dentro del script (TOPE_*): se niega a superarlos;
 * nunca ejecuta sudo ni abre ssh hacia el VPS. Lo que necesita sudo (P4, la
-  relectura de la API antes de P6 y Q-12) se hace en modo manual: el autor
+  relectura de la API y el bloque C4 antes de P6, y Q-12) se hace en modo manual: el autor
   pega en su propia sesión el comando fijo del README y entrega el bloque con
-  --p4-entrada o --q12-entrada. De "ssh -G ovh" (que solo lee la
+  --p4-entrada, --c4-entrada o --q12-entrada. De "ssh -G ovh" (que solo lee la
   configuración local, sin conectar) se leen solo user y hostname, para el
   anti-fuga, y no se imprimen nunca;
 * ninguna credencial: las peticiones son seguimiento con códigos inexistentes
@@ -199,8 +199,8 @@ REDES_XFF = (ipaddress.ip_network("192.0.2.0/24"), ipaddress.ip_network("198.51.
 # como literales: solo sirven para rechazar una línea fuera de formato.
 CAUSAS_EVENTO = ("pool_agotado", "permiso", "plazo", "conexion", "otra")
 ESPERAS_EVENTO = ("<0.25", "0.25-0.5", ">0.5")
-# Patrón de un código de seguimiento (tests/estres/lanzar.py:3322): el anti-fuga
-# lo busca en toda la salida.
+# Patrón de un código de seguimiento (PATRON_CODIGO de tests/estres/lanzar.py, igual
+# por ast: CopiasIgualesQueEstres): el anti-fuga lo busca en toda la salida.
 PATRON_CODIGO = re.compile(rb"(?i:[A-Z2-7]{4}(?:-[A-Z2-7]{4}){7})|[A-Z2-7]{32}")
 
 
@@ -209,17 +209,17 @@ PATRON_CODIGO = re.compile(rb"(?i:[A-Z2-7]{4}(?:-[A-Z2-7]{4}){7})|[A-Z2-7]{32}")
 # literales en las unitarias (plan §1).
 # ===========================================================================
 def ventana_de_peticion(inicio_s, fin_s, ventana_s):
-    """Copia de tests/estres/lanzar.py:3506-3513. (índice de ventana por la
-    hora de INICIO, ambigua). Una petición es ambigua si el intervalo
-    [inicio, fin] cruza una frontera de ventana: no se sabe en qué contador
-    cayó."""
+    """Copia de ventana_de_peticion de tests/estres/lanzar.py (igual por ast:
+    CopiasIgualesQueEstres). (índice de ventana por la hora de INICIO,
+    ambigua). Una petición es ambigua si el intervalo [inicio, fin] cruza una
+    frontera de ventana: no se sabe en qué contador cayó."""
     a, b = math.floor(inicio_s / ventana_s), math.floor(fin_s / ventana_s)
     return a, a != b
 
 
 def contar_por_ip_ventana(filas, ventana_s, aceptado):
-    """Copia de tests/estres/lanzar.py:3516-3554. Recuento por (IP, ventana).
-    filas: dicts con ip, inicio, fin (segundos desde 1970) y estado. Solo
+    """Copia de contar_por_ip_ventana de tests/estres/lanzar.py (igual por ast: CopiasIgualesQueEstres).
+    Recuento por (IP, ventana). filas: dicts con ip, inicio, fin (segundos desde 1970) y estado. Solo
     cuenta el estado ACEPTADO; los 503 van aparte y todo lo demás en "otros".
     Cada par lleva sus peticiones ordenadas por inicio, para el control
     positivo, y las ambiguas que cruzan su frontera inicial. "hasta_ambiguas"
@@ -257,15 +257,15 @@ def contar_por_ip_ventana(filas, ventana_s, aceptado):
 
 
 def retry_after_valido(valor, ventana_s):
-    """Copia de tests/estres/lanzar.py:3557-3561. Retry-After de un 429: un
-    entero entre 1 y la ventana. El -1 que se anota cuando falta no vale."""
+    """Copia de retry_after_valido de tests/estres/lanzar.py (igual por ast: CopiasIgualesQueEstres).
+    Retry-After de un 429: un entero entre 1 y la ventana. El -1 que se anota cuando falta no vale."""
     return (isinstance(valor, (int, float)) and not isinstance(valor, bool) and float(valor).is_integer()
             and 1 <= valor <= ventana_s)
 
 
 def asignacion_factible(no_ambiguas, ambiguas, limite):
-    """Copia de tests/estres/lanzar.py:3570-3611. B1(ii): None si las aceptadas
-    ambiguas ([(a, b)]) se pueden repartir entre los contadores de a a b sin
+    """Copia de asignacion_factible de tests/estres/lanzar.py (igual por ast: CopiasIgualesQueEstres).
+    B1(ii): None si las aceptadas ambiguas ([(a, b)]) se pueden repartir entre los contadores de a a b sin
     que ninguno pase de `limite` junto con las no ambiguas ({ventana: n}); si
     no, la ventana del primer conflicto. EDF con montón."""
     ventanas = set(no_ambiguas) | {a for a, _ in ambiguas}
@@ -298,8 +298,8 @@ def asignacion_factible(no_ambiguas, ambiguas, limite):
 
 
 def veredicto_l3(pares, limite, retry_invalidos=0):
-    """Copia de tests/estres/lanzar.py:3614-3650. Oráculo por IP y ventana, C1
-    en tres niveles (B1(ii)). FALLA: algún par con más de `limite` aceptadas
+    """Copia de veredicto_l3 de tests/estres/lanzar.py (igual por ast: CopiasIgualesQueEstres).
+    Oráculo por IP y ventana, C1 en tres niveles (B1(ii)). FALLA: algún par con más de `limite` aceptadas
     NO ambiguas, ninguna asignación factible de las ambiguas de una IP, o
     algún 429 sin Retry-After válido. SIN CONCLUSION: una aceptada ambigua
     cruza dos fronteras, o solo se pasa de `limite` contando las ambiguas.
@@ -330,8 +330,8 @@ def veredicto_l3(pares, limite, retry_invalidos=0):
 
 
 def control_l3(pares, limite):
-    """Copia de tests/estres/lanzar.py:3653-3670. Control positivo: en cada par
-    no son 429 las primeras (limite - ambiguas al inicio del par - peticiones
+    """Copia de control_l3 de tests/estres/lanzar.py (igual por ast: CopiasIgualesQueEstres).
+    Control positivo: en cada par no son 429 las primeras (limite - ambiguas al inicio del par - peticiones
     previas del par con estado 0 o 503) peticiones NO ambiguas. Devuelve
     (ok, motivos)."""
     motivos = []
@@ -351,8 +351,8 @@ def control_l3(pares, limite):
 
 
 def maximo_deslizante(inicios_por_ip, tramo_s=60):
-    """Copia de tests/estres/lanzar.py:3673-3686. Máximo de peticiones
-    aceptadas por una IP en cualquier tramo de tramo_s segundos (el defecto de
+    """Copia de maximo_deslizante de tests/estres/lanzar.py (igual por ast: CopiasIgualesQueEstres).
+    Máximo de peticiones aceptadas por una IP en cualquier tramo de tramo_s segundos (el defecto de
     la ventana fija). Devuelve (máximo, ip)."""
     mejor = (0, None)
     for ip, inicios in inicios_por_ip.items():
@@ -367,8 +367,8 @@ def maximo_deslizante(inicios_por_ip, tramo_s=60):
 
 
 def percentil(ordenados, q):
-    """Copia de tests/estres/lanzar.py:612-617. Percentil por rango más
-    cercano sobre una lista ya ordenada."""
+    """Copia de percentil de tests/estres/lanzar.py (igual por ast: CopiasIgualesQueEstres).
+    Percentil por rango más cercano sobre una lista ya ordenada."""
     if not ordenados:
         return None
     rango = max(1, math.ceil(q / 100 * len(ordenados)))
@@ -376,8 +376,8 @@ def percentil(ordenados, q):
 
 
 def formas_codificadas(valor):
-    """Copia de tests/estres/lanzar.py:4250-4256. Un literal tal cual y en sus
-    formas codificadas: URL y JSON escapado. Sin duplicados."""
+    """Copia de formas_codificadas de tests/estres/lanzar.py (igual por ast: CopiasIgualesQueEstres, salvo el import
+    local de urllib.parse). Un literal tal cual y en sus formas codificadas: URL y JSON escapado. Sin duplicados."""
     import urllib.parse
     formas = {valor, urllib.parse.quote(valor, safe=""), urllib.parse.quote_plus(valor),
               json.dumps(valor)[1:-1], json.dumps(valor, ensure_ascii=False)[1:-1]}
@@ -385,8 +385,8 @@ def formas_codificadas(valor):
 
 
 def buscar_en_bytes(contenido, literales, patrones=()):
-    """Copia de tests/estres/lanzar.py:4259-4270. Literales (con sus formas
-    codificadas) y patrones (regex de bytes) que aparecen en contenido.
+    """Copia de buscar_en_bytes de tests/estres/lanzar.py (igual por ast: CopiasIgualesQueEstres).
+    Literales (con sus formas codificadas) y patrones (regex de bytes) que aparecen en contenido.
     Devuelve los nombres encontrados, sin repetir."""
     encontrados = []
     for nombre, valor in literales.items():
@@ -399,8 +399,8 @@ def buscar_en_bytes(contenido, literales, patrones=()):
 
 
 def escanear_fichero(ruta, literales, patrones=(), trozo=8 * 1024 * 1024, solape=512):
-    """Copia de tests/estres/lanzar.py:4273-4286: buscar_en_bytes por trozos
-    con solape."""
+    """Copia de escanear_fichero de tests/estres/lanzar.py (igual por ast: CopiasIgualesQueEstres):
+    buscar_en_bytes por trozos con solape."""
     encontrados = set()
     cola = b""
     with open(ruta, "rb") as fichero:
@@ -415,8 +415,8 @@ def escanear_fichero(ruta, literales, patrones=(), trozo=8 * 1024 * 1024, solape
 
 
 def veredicto_fuga(hallazgos, centinela_visto):
-    """Copia de tests/estres/lanzar.py:4313-4320. Si el escáner no encuentra
-    su centinela, no es de fiar (SIN CONCLUSION); si encuentra algo, SIN
+    """Copia de veredicto_fuga de tests/estres/lanzar.py (igual por ast: CopiasIgualesQueEstres).
+    Si el escáner no encuentra su centinela, no es de fiar (SIN CONCLUSION); si encuentra algo, SIN
     CONCLUSION; si no, PASA."""
     if not centinela_visto:
         return "SIN CONCLUSION", "el escaner no encontro su centinela: no es de fiar"
@@ -446,7 +446,7 @@ def es_429(respuesta, ventana):
 
 def segundos_para_frontera(ahora_servidor, ventana):
     """Adaptación de esperar_ventana (tests/security/verificar_denuncia.py:2369-2377
-    y tests/estres/lanzar.py:4642-4649): lo que queda hasta la frontera
+    y esperar_ventana de tests/estres/lanzar.py): lo que queda hasta la frontera
     siguiente de la ventana, pero en hora del SERVIDOR (local + d, A1) y no
     con el reloj del anfitrión, que en producción no es el del VPS."""
     return ventana - ahora_servidor % ventana
@@ -1790,7 +1790,7 @@ def escanear_directorio(directorio, literales, patrones):
 
 
 def escanear_con_centinela(salida, literales, patrones):
-    """Adaptación de escanear_con_centinela (tests/estres/lanzar.py:4148-4184):
+    """Adaptación de escanear_con_centinela (la de tests/estres/lanzar.py):
     planta en la salida un literal con acento (tal cual y en JSON), un código
     con el formato y una IP, y recorre TODA la salida con el mismo escáner.
     Devuelve (hallazgos reales, ficheros del centinela no encontrados). La
@@ -2282,6 +2282,378 @@ def filas_para_combinar(filas, d):
 
 
 # ===========================================================================
+# C4 (tanda 4b, O2 con la enmienda v2.1): lo que corre en el VPS es el HEAD
+# ===========================================================================
+# El repo es sha1; el mismo literal que tests/estres/lanzar.py
+# (CopiasIgualesQueEstres vigila que sean iguales).
+PATRON_HEAD = re.compile(r"[0-9a-f]{40}")
+INICIO_C4, FIN_C4 = "CANARIO_C4_INICIO", "CANARIO_C4_FIN"
+PATRON_LINEA_HEAD = re.compile(r"HEAD ([0-9a-f]{40})")
+PATRON_LINEA_PORCELANA = re.compile(r"PORCELANA_BYTES (0|[1-9][0-9]*)")
+PATRON_LINEA_IMAGEN = re.compile(r"IMAGEN (sha256:[0-9a-f]{64})")
+PATRON_LINEA_CMD = re.compile(r"CMD (.+)")
+PATRON_LINEA_CONTROL = re.compile(r"CONTROL_HASH_APP ([0-9a-f]{64})")
+PATRON_LINEA_HASH_APP = re.compile(r"HASH_APP (0|[1-9][0-9]*) ([0-9a-f]{64})")
+# sha256 de b"a.py\x002\x00x\n" + b"b/c.py\x003\x00\xc3\xb3\n", calculado a
+# mano (plan v2) y comprobado otra vez con hashlib. No autentica: detecta que
+# el bloque sale de otro script o de una versión vieja de este.
+CONTROL_HASH_APP = "eed2618e9f202072c6aeedfab339405f26c7f193e9bff181cf4f145d72db3c68"
+
+# Única definición de qué se hashea y cómo (S3: el lanzador no la duplica).
+# Se ejecuta siempre con python -I -B: en el contenedor de la API (raíz
+# /srv/app, la del COPY de Dockerfile:37), en el PC con --lista (los blobs de
+# git, para la referencia) y con --control. Solo ASCII (Q1: la "ó" del control
+# va escapada) y sin comillas simples, para ir entre '...' en bash. Excluye lo
+# mismo que .dockerignore dentro de app/ (un componente __pycache__, .gitkeep,
+# .env o .env.*, o acabado en .pyc, .pem, .key, .p12 o .pfx): si cambia
+# .dockerignore, hay que cambiar esto (lo fija la prueba de exclusiones).
+# Serializa ruta + NUL + longitud en decimal + NUL + contenido, ordenado por la
+# ruta en bytes: ni permisos ni fechas. S2: un enlace (también a directorio, y
+# una junction de Windows) o algo que no sea un fichero normal termina con
+# código distinto de 0 y el motivo en stderr, nunca con un hash.
+SCRIPT_HASH_APP = r"""import hashlib
+import os
+import stat
+import sys
+
+SUFIJOS = (b".pyc", b".pem", b".key", b".p12", b".pfx")
+NOMBRES = (b"__pycache__", b".gitkeep", b".env")
+
+
+def fallar(motivo):
+    sys.stderr.write("HASH_APP: " + motivo + "\n")
+    sys.exit(2)
+
+
+def excluido(ruta):
+    for c in ruta.split(b"/"):
+        if c in NOMBRES or c.startswith(b".env.") or c.endswith(SUFIJOS):
+            return True
+    return False
+
+
+def resumen(entradas):
+    vistas = sorted((e for e in entradas if not excluido(e[0])), key=lambda e: e[0])
+    h = hashlib.sha256()
+    for ruta, contenido in vistas:
+        h.update(ruta + b"\x00" + str(len(contenido)).encode("ascii") + b"\x00" + contenido)
+    return len(vistas), h.hexdigest()
+
+
+def es_enlace(p):
+    return os.path.islink(p) or os.path.isjunction(p)
+
+
+def no_se_puede_leer(error):
+    fallar("no se puede recorrer: " + type(error).__name__)
+
+
+def leer_arbol(raiz):
+    if es_enlace(raiz) or not os.path.isdir(raiz):
+        fallar("la raiz no es un directorio normal")
+    entradas = []
+    for actual, dirs, ficheros in os.walk(raiz, onerror=no_se_puede_leer):
+        for nombre in dirs:
+            p = os.path.join(actual, nombre)
+            if es_enlace(p):
+                fallar("enlace a directorio: " + os.path.relpath(p, raiz))
+        dirs[:] = [d for d in dirs if not excluido(os.fsencode(d))]
+        for nombre in ficheros:
+            p = os.path.join(actual, nombre)
+            if not stat.S_ISREG(os.lstat(p).st_mode) or es_enlace(p):
+                fallar("no es un fichero normal (enlace u otro tipo): " + os.path.relpath(p, raiz))
+            relativa = os.fsencode(os.path.relpath(p, raiz).replace(os.sep, "/"))
+            with open(p, "rb") as f:
+                entradas.append((relativa, f.read()))
+    return entradas
+
+
+def leer_lista(datos):
+    entradas, vistas, i = [], set(), 0
+    while i < len(datos):
+        fin_ruta = datos.find(b"\x00", i)
+        fin_longitud = datos.find(b"\x00", fin_ruta + 1) if fin_ruta >= 0 else -1
+        if fin_longitud < 0:
+            fallar("registro incompleto o bytes de mas")
+        ruta, texto = datos[i:fin_ruta], datos[fin_ruta + 1:fin_longitud]
+        if not texto.isdigit() or (texto != b"0" and texto.startswith(b"0")):
+            fallar("longitud que no es decimal canonico")
+        inicio, n = fin_longitud + 1, int(texto)
+        if inicio + n > len(datos):
+            fallar("registro incompleto o bytes de mas")
+        if not ruta or ruta.startswith(b"/") or any(c in (b"", b".", b"..") for c in ruta.split(b"/")):
+            fallar("ruta vacia, absoluta o con . o ..")
+        if ruta in vistas:
+            fallar("ruta duplicada")
+        vistas.add(ruta)
+        entradas.append((ruta, datos[inicio:inicio + n]))
+        i = inicio + n
+    return entradas
+
+
+def principal(argumentos):
+    if argumentos == ["--control"]:
+        n, h = resumen([(b"a.py", b"x\n"), (b"b/c.py", "\u00f3\n".encode("utf-8"))])
+        print("CONTROL_HASH_APP " + h)
+    elif argumentos == ["--lista"]:
+        n, h = resumen(leer_lista(sys.stdin.buffer.read()))
+        print("HASH_APP %d %s" % (n, h))
+    elif len(argumentos) == 1 and not argumentos[0].startswith("-"):
+        n, h = resumen(leer_arbol(argumentos[0]))
+        print("HASH_APP %d %s" % (n, h))
+    else:
+        fallar("uso: --control, --lista o la raiz que se hashea")
+
+
+if __name__ == "__main__":
+    principal(sys.argv[1:])
+"""
+
+
+def orden_c4_vps():
+    """La orden fija de la sesión ssh ovh (README, sección del bloque C4). Con
+    &&, cualquier fallo deja el bloque sin líneas y se rechaza. S1: ps -q api
+    tiene que dar exactamente un id. S1b: -uall, para no depender de
+    status.showUntrackedFiles. ${#p} cuenta caracteres: solo 0 es limpio. El
+    docker exec nunca lleva -u root (corre con el USER 10001 de la imagen) y la
+    raíz es siempre /srv/app."""
+    script = "'" + SCRIPT_HASH_APP + "'"
+    return ("cd ~/apps/canario && c=$(" + COMPOSE_VPS + " ps -q api)"
+            " && [ -n \"$c\" ] && [ \"$(printf '%s\\n' \"$c\" | wc -l)\" -eq 1 ]"
+            " && p=$(git status --porcelain -uall) && h=$(git rev-parse HEAD)"
+            " && l=$(sudo docker inspect --format 'API {{.State.StartedAt}} {{.RestartCount}} {{.Image}}' \"$c\")"
+            " && i=$(sudo docker inspect --format '{{.Image}}' \"$c\")"
+            " && m=$(sudo docker inspect --format 'CMD {{json .Config.Entrypoint}} {{json .Config.Cmd}}' \"$c\")"
+            " && k=$(sudo docker exec \"$c\" python -I -B -c " + script + " --control)"
+            " && a=$(sudo docker exec \"$c\" python -I -B -c " + script + " /srv/app)"
+            " && echo " + INICIO_C4 + " && echo \"HEAD $h\" && echo \"PORCELANA_BYTES ${#p}\" && echo \"$l\""
+            " && echo \"IMAGEN $i\" && echo \"$m\" && echo \"$k\" && echo \"$a\"; echo " + FIN_C4)
+
+
+def orden_ensayo_enlace_vps():
+    """Oráculo real de S2 en el VPS (ensayo, no en la campaña): con el
+    python3 del anfitrión (el contenedor es read_only y no tiene dónde crear
+    el enlace), un directorio temporal con un fichero y un enlace a él tiene
+    que dar el motivo en stderr y un código distinto de 0."""
+    return ("d=$(mktemp -d) && printf 'x\\n' > \"$d/f\" && ln -s f \"$d/l\" && python3 --version"
+            " && { python3 -I -B -c '" + SCRIPT_HASH_APP + "' \"$d\"; echo \"codigo $?\"; }; rm -rf \"$d\"")
+
+
+def lista_de_cadenas(valor):
+    return isinstance(valor, list) and all(isinstance(x, str) for x in valor)
+
+
+def leer_cmd(texto):
+    """'<json Entrypoint> <json Cmd>' -> (entrypoint, cmd), o None. Se leen
+    los dos JSON con raw_decode (S5b: listas, nunca textos), separados por un
+    solo espacio y sin nada detrás."""
+    decodificador = json.JSONDecoder()
+    try:
+        entrypoint, fin = decodificador.raw_decode(texto)
+        if texto[fin:fin + 1] != " ":
+            return None
+        cmd, fin = decodificador.raw_decode(texto, fin + 1)
+    except ValueError:
+        return None
+    if fin != len(texto) or not lista_de_cadenas(entrypoint) or not lista_de_cadenas(cmd):
+        return None
+    return entrypoint, cmd
+
+
+def analizar_bloque_c4(texto):
+    """El bloque C4: exactamente 7 líneas y en este orden: HEAD, PORCELANA_BYTES,
+    API (como en P4, S4), IMAGEN, CMD (S5a), CONTROL_HASH_APP y HASH_APP. Las
+    mismas reglas de lineas_del_bloque que P4 (ASCII imprimible, sin '?').
+    Devuelve un dict con formato_valido y motivo, y lo leído si es válido."""
+    res = {"formato_valido": False, "motivo": ""}
+    interiores, motivo = lineas_del_bloque(texto, INICIO_C4, FIN_C4)
+    if interiores is None:
+        res["motivo"] = motivo
+        return res
+    if len(interiores) != 7:
+        res["motivo"] = f"el bloque C4 tiene {len(interiores)} lineas, no las 7 de la orden"
+        return res
+    patrones = (PATRON_LINEA_HEAD, PATRON_LINEA_PORCELANA, PATRON_LINEA_API, PATRON_LINEA_IMAGEN, PATRON_LINEA_CMD,
+                PATRON_LINEA_CONTROL, PATRON_LINEA_HASH_APP)
+    encajes = [patron.fullmatch(linea) for patron, linea in zip(patrones, interiores, strict=True)]
+    malas = [n for n, encaje in enumerate(encajes, start=2) if encaje is None]
+    if malas:
+        res["motivo"] = f"lineas {malas} del bloque C4 fuera de formato o de orden"
+        return res
+    head, porcelana, api, imagen, cmd, control, hash_app = encajes
+    if leer_marca(api.group(1)) is None:
+        res["motivo"] = "StartedAt de la linea API fuera de formato"
+        return res
+    leido = leer_cmd(cmd.group(1))
+    if leido is None:
+        res["motivo"] = "la linea CMD no son dos listas JSON de cadenas"
+        return res
+    res.update(formato_valido=True, head=head.group(1), porcelana_bytes=int(porcelana.group(1)),
+               api=(api.group(1), int(api.group(2)), api.group(3)), imagen=imagen.group(1), entrypoint=leido[0],
+               cmd=leido[1], control=control.group(1), n=int(hash_app.group(1)), hash=hash_app.group(2))
+    return res
+
+
+def comparar_c4(bloque, head_local, hash_local, entrypoint_ref, cmd_ref, api_p4=None):
+    """(ok, motivo) de un bloque C4 válido frente a lo sacado de git en el PC.
+    api_p4 es (StartedAt, RestartCount, Image) de la relectura de P4, o None
+    (P0: no hay P4 con el que comparar). Pura. El n de HASH_APP se compara
+    aparte del hash (L2): un script que excluyera de más con el mismo número
+    no lo taparía, pero un fichero de más o de menos se ve con su causa."""
+    if bloque["control"] != CONTROL_HASH_APP:
+        return False, "C4: el control del script de hash no da el literal: el bloque no sale de este script"
+    if bloque["porcelana_bytes"] != 0:
+        return False, f"C4: el arbol del VPS no esta limpio (PORCELANA_BYTES {bloque['porcelana_bytes']})"
+    if not isinstance(head_local, str) or PATRON_HEAD.fullmatch(head_local) is None:
+        return False, "C4: el HEAD local no es un commit"
+    if bloque["head"] != head_local:
+        return False, "C4: el HEAD del VPS no es el HEAD local"
+    if bloque["imagen"] != bloque["api"][2]:
+        return False, "C4: la linea IMAGEN no es la {{.Image}} de la linea API del mismo bloque"
+    if api_p4 is not None:
+        if bloque["api"][2] != api_p4[2]:
+            return False, "C4: la imagen en marcha no es la {{.Image}} de P4"
+        if bloque["api"][:2] != tuple(api_p4[:2]):
+            return False, "C4: la linea API no es la de la relectura de P4 (StartedAt o RestartCount)"
+    if bloque["entrypoint"] != entrypoint_ref:
+        return False, "C4: el ENTRYPOINT del contenedor no es el del Dockerfile de HEAD"
+    if bloque["cmd"] != cmd_ref:
+        return False, "C4: el Cmd del contenedor no es el command de la API de docker compose config"
+    local = PATRON_LINEA_HASH_APP.fullmatch(hash_local or "")
+    if local is None:
+        return False, "C4: la referencia HASH_APP del PC esta fuera de formato"
+    if bloque["n"] != int(local.group(1)):
+        return False, (f"C4: el numero de ficheros de /srv/app ({bloque['n']}) no es el de app/ del HEAD "
+                       f"({local.group(1)})")
+    if bloque["hash"] != local.group(2):
+        return False, "C4: el codigo de /srv/app del contenedor no es el app/ del HEAD (hash distinto)"
+    return True, (f"C4: HEAD {head_local}, arbol del VPS limpio, ENTRYPOINT y Cmd como en HEAD y /srv/app igual "
+                  f"al app/ del HEAD ({bloque['n']} ficheros)")
+
+
+def git_bytes(*args, entrada=None):
+    """git con la salida en bytes (los blobs se hashean tal cual, sin decodificar)."""
+    r = subprocess.run(["git", "-C", str(RAIZ), *args], input=entrada, capture_output=True, timeout=120, check=False)
+    return r.returncode, r.stdout
+
+
+def registros_app_de_head(git_b=None):
+    """La entrada de --lista desde los blobs de app/ en HEAD (S3): git ls-tree
+    -r -z y git cat-file blob, sin tar ni sistema de ficheros, así que no
+    depende de export-ignore, export-subst ni de la conversión de eol. Cada
+    registro es exactamente la serialización que se hashea: ruta relativa a
+    app/ + NUL + longitud en decimal + NUL + contenido (binario e inequívoco:
+    la ruta la cierra un NUL y el contenido lleva su longitud delante). Un
+    enlace (120000) o un submódulo (160000) bajo app/ da Parada. git_b solo
+    existe para las unitarias."""
+    git_b = git_b or git_bytes
+    rc, salida = git_b("ls-tree", "-r", "-z", "HEAD", "--", "app")
+    if rc != 0:
+        raise Parada("C4: git ls-tree de app/ en HEAD falla")
+    datos = bytearray()
+    for registro in salida.split(b"\x00"):
+        if not registro:
+            continue
+        meta, _, ruta = registro.partition(b"\t")
+        partes = meta.split(b" ")
+        if len(partes) != 3 or not ruta.startswith(b"app/"):
+            raise Parada("C4: git ls-tree da una linea fuera de formato")
+        modo, tipo, sha = partes
+        if modo in (b"120000", b"160000"):
+            raise Parada(f"C4: app/ del HEAD tiene un enlace o un submodulo (modo {modo.decode('ascii')})")
+        if modo not in (b"100644", b"100755") or tipo != b"blob" or re.fullmatch(rb"[0-9a-f]{40}", sha) is None:
+            raise Parada("C4: git ls-tree da algo que no es un fichero normal bajo app/")
+        rc, contenido = git_b("cat-file", "blob", sha.decode("ascii"))
+        if rc != 0:
+            raise Parada("C4: git cat-file blob falla")
+        datos += ruta[len(b"app/"):] + b"\x00" + str(len(contenido)).encode("ascii") + b"\x00" + contenido
+    return bytes(datos)
+
+
+def ejecutar_script_hash(argumentos, entrada=None):
+    """SCRIPT_HASH_APP en local, con python -I -B y lista de argumentos.
+    Devuelve (código, stdout sin espacios a los lados, stderr)."""
+    r = subprocess.run([sys.executable, "-I", "-B", "-c", SCRIPT_HASH_APP, *argumentos], input=entrada,
+                       capture_output=True, timeout=120, check=False)
+    return r.returncode, r.stdout.decode("ascii", "replace").strip(), r.stderr.decode("utf-8", "replace").strip()
+
+
+def hash_app_de_head():
+    """La referencia de C4: "HASH_APP <n> <hex>" de app/ en HEAD, con el mismo
+    script (--lista) que corre en el contenedor."""
+    rc, linea, error = ejecutar_script_hash(["--lista"], registros_app_de_head())
+    if rc != 0 or PATRON_LINEA_HASH_APP.fullmatch(linea) is None:
+        raise Parada(f"C4: el script de hash falla en el PC con los blobs de git (codigo {rc}): {error[-200:]!r}")
+    return linea
+
+
+def comprobar_control_hash_local():
+    """El mismo script en el PC tiene que dar el literal: si no, la referencia
+    no sale de este script."""
+    rc, linea, _ = ejecutar_script_hash(["--control"])
+    if rc != 0 or linea != f"CONTROL_HASH_APP {CONTROL_HASH_APP}":
+        raise Parada("C4: el script de hash no da el literal en el PC")
+
+
+def entrypoint_de_head(git_=None):
+    """S5a: el ENTRYPOINT en forma exec de git show HEAD:Dockerfile (hoy
+    Dockerfile:64). --no-access-log (anonimato) viene de la imagen y el hash
+    de /srv/app no lo cubre. Exactamente una línea ENTRYPOINT y una lista JSON
+    de cadenas; si no, Parada. git_ solo existe para las unitarias."""
+    rc, texto, _ = (git_ or git)("show", "HEAD:Dockerfile")
+    if rc != 0:
+        raise Parada("C4: git show HEAD:Dockerfile falla")
+    lineas = [linea.strip() for linea in texto.splitlines() if re.match(r"\s*ENTRYPOINT\s", linea, re.IGNORECASE)]
+    if len(lineas) != 1:
+        raise Parada(f"C4: el Dockerfile de HEAD no tiene exactamente una linea ENTRYPOINT ({len(lineas)})")
+    try:
+        valor = json.loads(lineas[0].split(None, 1)[1])
+    except ValueError:
+        valor = None
+    if not lista_de_cadenas(valor):
+        raise Parada("C4: el ENTRYPOINT del Dockerfile de HEAD no esta en forma exec (lista JSON de cadenas)")
+    return valor
+
+
+def comando_api_compose(ejecutar=None):
+    """S5: el command de la API que resuelve docker compose con los dos
+    ficheros de producción, en el PC (árbol limpio e igual a origin/main, por
+    comprobar_push). --proxy-headers y --forwarded-allow-ips deciden la IP que
+    ve el limitador que mide C1, y un git pull sin recrear el contenedor la
+    dejaría vieja. S5c: solo se extrae services.api.command; la salida entera
+    ni se imprime ni se guarda (un env_file futuro metería secretos), y por eso
+    tampoco se cita su stderr. ejecutar solo existe para las unitarias."""
+    rc, salida, _ = (ejecutar or ejecutar_proceso)(["docker", "compose", "-f", str(RAIZ / "docker-compose.yml"), "-f",
+                                                     str(RAIZ / "compose.produccion.yaml"), "config", "--format",
+                                                     "json"])
+    if rc != 0:
+        raise Parada(f"C4: docker compose config falla en el PC (codigo {rc}): no se puede comparar el Cmd")
+    try:
+        comando = json.loads(salida)["services"]["api"]["command"]
+    except (ValueError, KeyError, TypeError):
+        raise Parada("C4: docker compose config no da services.api.command") from None
+    if not lista_de_cadenas(comando):
+        raise Parada("C4: services.api.command no es una lista de cadenas")
+    return comando
+
+
+def evaluar_c4(ctx, etiqueta, api_p4=None):
+    """Lee el bloque de --c4-entrada, lo publica (solo si su formato es el
+    exacto, como el de P4) y lo compara con lo sacado de git en el PC.
+    Devuelve (ok, motivo). Las Parada de la referencia (git, el script o
+    docker compose config) suben a quien llama."""
+    if not ctx.args.c4_entrada:
+        return False, "C4: falta --c4-entrada (el bloque C4 recien leido del VPS)"
+    texto = leer_bloque(ctx.args.c4_entrada)
+    bloque = analizar_bloque_c4(texto)
+    publicar_bloque_p4(ctx, texto, bloque, etiqueta)
+    if not bloque["formato_valido"]:
+        return False, f"C4: bloque rechazado ({bloque['motivo']})"
+    comprobar_control_hash_local()
+    return comparar_c4(bloque, head_git(), hash_app_de_head(), entrypoint_de_head(), comando_api_compose(), api_p4)
+
+
+# ===========================================================================
 # Pruebas
 # ===========================================================================
 def prueba_p0(ctx):
@@ -2306,15 +2678,32 @@ def prueba_p0(ctx):
         ctx.salida.veredicto("P0", SIN_CONCLUSION, motivo)
         return
     if ctx.args.p0_nota:
+        # Nota libre del autor (no solo de Traefik): solo ASCII imprimible y 300 caracteres.
         nota = re.sub(r"[^ -~]", "", ctx.args.p0_nota)[:300]
-        ctx.salida.p(f"   Traefik, nota del autor: {nota}")
+        ctx.salida.p(f"   P0, nota del autor: {nota}")
+    # C4 en P0 (O2): queda publicado como historia; el que decide antes de P6
+    # es el bloque nuevo de relectura_api (C-d). Sin bloque, o si no coincide,
+    # P0 no es HECHO: SIN CONCLUSION con el motivo.
+    try:
+        if ctx.args.c4_entrada:
+            # El bloque llega por el portapapeles, con las mismas precauciones que P4.
+            confirmar_portapapeles(ctx)
+        ok_c4, motivo_c4 = evaluar_c4(ctx, "C4 de P0 (historia)")
+    except Parada as e:
+        ok_c4, motivo_c4 = False, str(e)
+    ctx.salida.resumen["c4_p0"] = {"ok": ok_c4, "motivo": motivo_c4}
+    ctx.salida.p(f"   {motivo_c4}")
     if ctx.args.rol:
         ctx.salida.veredicto("P0", SIN_CONCLUSION, f"rol {ctx.args.rol}: A distinta de B sale de --combinar")
         return
     if not ctx.args.p0_revisado:
         ctx.salida.veredicto("P0", SIN_CONCLUSION, "falta la revision manual de Traefik (--p0-revisado)")
         return
-    ctx.salida.veredicto("P0", HECHO, "IP distintas y globales, /salud 200 literal, A1 valido y Traefik revisado")
+    if not ok_c4:
+        ctx.salida.veredicto("P0", SIN_CONCLUSION, motivo_c4)
+        return
+    ctx.salida.veredicto("P0", HECHO, "IP distintas y globales, /salud 200 literal, A1 valido, Traefik revisado y C4 "
+                                      "igual al HEAD")
 
 
 def rafaga(ctx, red, con, n, ruta, cuerpos, cabeceras_de=lambda i: ()):
@@ -2843,6 +3232,14 @@ def relectura_api(ctx):
     if not iguales:
         raise Parada(motivo)
     ctx.salida.p(f"   Q-5: {motivo}")
+    # C4 (O2 y S4): un bloque nuevo, leído ahora y no el de P0, que es un
+    # fichero editable (C-d). Su línea API tiene que ser la de esta relectura.
+    # Si no coincide, Parada: P6 no se lanza contra un código distinto del HEAD.
+    ok_c4, motivo_c4 = evaluar_c4(ctx, "C4 antes de P6", (nuevo["started_at"], nuevo["restart_count"], nuevo["image"]))
+    ctx.salida.resumen["c4_p6"] = {"ok": ok_c4, "motivo": motivo_c4}
+    if not ok_c4:
+        raise Parada(motivo_c4)
+    ctx.salida.p(f"   {motivo_c4}")
 
 
 def prueba_p6(ctx):
@@ -3154,6 +3551,7 @@ def analizar_argumentos(argv=None):
     a.add_argument("--ca-local")
     a.add_argument("--salidas", nargs="+")
     a.add_argument("--q12-entrada")
+    a.add_argument("--c4-entrada", help="bloque C4 pegado del VPS (P0, como historia, y P6)")
     return a.parse_args(argv)
 
 

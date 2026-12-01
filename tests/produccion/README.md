@@ -39,7 +39,7 @@ Anote la carpeta de salida: P4 en producción la pide con `--p4-control`. El con
 
 P1, P1b, P0 y P6 no tienen ensayo local: con un solo origen, A y B compartirían contador.
 
-## Modo manual de `sudo` (P4, relectura antes de P6 y Q-12)
+## Modo manual de `sudo` (P4, relectura antes de P6, bloque C4 y Q-12)
 
 1. **Portapapeles.** Antes de copiar nada: Configuración > Sistema > Portapapeles, apagar el **historial** (Win+V) y la **sincronización entre dispositivos**. Se confirma con `--portapapeles-sin-historial`, que queda escrito en la salida. Además, el script lee con `winreg` lo único que Microsoft documenta: las políticas `AllowClipboardHistory` (Experience Policy CSP) y `AllowCrossDeviceClipboard` (Privacy Policy CSP), en `HKLM\Software\Policies\Microsoft\Windows\System`, donde 0 es "no permitido". Si las dos valen 0, lo da por comprobado. Si no existen (lo normal en Windows Home, donde esas políticas no se aplican) o valen 1, escribe un `AVISO PORTAPAPELES` visible y queda solo la declaración del autor. El interruptor de usuario de Configuración no tiene clave documentada, así que no se lee.
 2. **Sesión `ssh ovh`** propia, con `ForwardAgent no` (compruébelo antes en PowerShell: `ssh -G ovh | Select-String '^forwardagent'`). Primero `sudo -v` (así el aviso de contraseña no cae dentro del bloque) y después el comando fijo:
@@ -66,6 +66,328 @@ Get-Clipboard | Set-Content -Encoding ascii "$env:TEMP\canario_produccion_privad
 python tests\produccion\lanzar.py --prueba q12 --destino produccion --franja-autorizada <F> --salidas <dir P3> <dir P1> <dir P1b> <dir P2> --q12-entrada "$env:TEMP\canario_produccion_privado\q12.txt" --portapapeles-sin-historial
 ```
 
+### Bloque C4: lo que corre en el VPS es el HEAD (P0 y P6)
+
+P0 lo pide como historia con `--c4-entrada` (sin bloque, o si no coincide, P0 da `SIN CONCLUSION` con el motivo). P6 lo pide **nuevo**, leído justo después de la relectura de la API (Q-5), dentro de `relectura_api`: si no coincide, `PARADA` y P6 no se lanza. No se vuelve a leer el de P0, que es un fichero editable.
+
+El lanzador compara el bloque con lo que saca de git en el PC (árbol limpio e igual a `origin/main`): el `HEAD`; el hash de `app/`, con el mismo script sobre los blobs de `HEAD` (`git ls-tree -r -z` y `git cat-file blob`, sin tar ni sistema de ficheros); el `ENTRYPOINT` en forma exec de `git show HEAD:Dockerfile`; y el `command` de la API que resuelve `docker compose -f docker-compose.yml -f compose.produccion.yaml config --format json` en el PC (de esa salida solo se extrae `services.api.command`: ni se imprime ni se guarda). La línea `IMAGEN` tiene que ser la `{{.Image}}` de la línea `API` del mismo bloque y, en P6, la línea `API` tiene que ser la de la relectura de P4.
+
+**Sesión `ssh ovh`** (tras `sudo -v`), la orden fija. El script va entre comillas simples y no lleva ninguna:
+
+```bash
+cd ~/apps/canario && c=$(sudo docker compose -f docker-compose.yml -f compose.produccion.yaml ps -q api) && [ -n "$c" ] && [ "$(printf '%s\n' "$c" | wc -l)" -eq 1 ] && p=$(git status --porcelain -uall) && h=$(git rev-parse HEAD) && l=$(sudo docker inspect --format 'API {{.State.StartedAt}} {{.RestartCount}} {{.Image}}' "$c") && i=$(sudo docker inspect --format '{{.Image}}' "$c") && m=$(sudo docker inspect --format 'CMD {{json .Config.Entrypoint}} {{json .Config.Cmd}}' "$c") && k=$(sudo docker exec "$c" python -I -B -c 'import hashlib
+import os
+import stat
+import sys
+
+SUFIJOS = (b".pyc", b".pem", b".key", b".p12", b".pfx")
+NOMBRES = (b"__pycache__", b".gitkeep", b".env")
+
+
+def fallar(motivo):
+    sys.stderr.write("HASH_APP: " + motivo + "\n")
+    sys.exit(2)
+
+
+def excluido(ruta):
+    for c in ruta.split(b"/"):
+        if c in NOMBRES or c.startswith(b".env.") or c.endswith(SUFIJOS):
+            return True
+    return False
+
+
+def resumen(entradas):
+    vistas = sorted((e for e in entradas if not excluido(e[0])), key=lambda e: e[0])
+    h = hashlib.sha256()
+    for ruta, contenido in vistas:
+        h.update(ruta + b"\x00" + str(len(contenido)).encode("ascii") + b"\x00" + contenido)
+    return len(vistas), h.hexdigest()
+
+
+def es_enlace(p):
+    return os.path.islink(p) or os.path.isjunction(p)
+
+
+def no_se_puede_leer(error):
+    fallar("no se puede recorrer: " + type(error).__name__)
+
+
+def leer_arbol(raiz):
+    if es_enlace(raiz) or not os.path.isdir(raiz):
+        fallar("la raiz no es un directorio normal")
+    entradas = []
+    for actual, dirs, ficheros in os.walk(raiz, onerror=no_se_puede_leer):
+        for nombre in dirs:
+            p = os.path.join(actual, nombre)
+            if es_enlace(p):
+                fallar("enlace a directorio: " + os.path.relpath(p, raiz))
+        dirs[:] = [d for d in dirs if not excluido(os.fsencode(d))]
+        for nombre in ficheros:
+            p = os.path.join(actual, nombre)
+            if not stat.S_ISREG(os.lstat(p).st_mode) or es_enlace(p):
+                fallar("no es un fichero normal (enlace u otro tipo): " + os.path.relpath(p, raiz))
+            relativa = os.fsencode(os.path.relpath(p, raiz).replace(os.sep, "/"))
+            with open(p, "rb") as f:
+                entradas.append((relativa, f.read()))
+    return entradas
+
+
+def leer_lista(datos):
+    entradas, vistas, i = [], set(), 0
+    while i < len(datos):
+        fin_ruta = datos.find(b"\x00", i)
+        fin_longitud = datos.find(b"\x00", fin_ruta + 1) if fin_ruta >= 0 else -1
+        if fin_longitud < 0:
+            fallar("registro incompleto o bytes de mas")
+        ruta, texto = datos[i:fin_ruta], datos[fin_ruta + 1:fin_longitud]
+        if not texto.isdigit() or (texto != b"0" and texto.startswith(b"0")):
+            fallar("longitud que no es decimal canonico")
+        inicio, n = fin_longitud + 1, int(texto)
+        if inicio + n > len(datos):
+            fallar("registro incompleto o bytes de mas")
+        if not ruta or ruta.startswith(b"/") or any(c in (b"", b".", b"..") for c in ruta.split(b"/")):
+            fallar("ruta vacia, absoluta o con . o ..")
+        if ruta in vistas:
+            fallar("ruta duplicada")
+        vistas.add(ruta)
+        entradas.append((ruta, datos[inicio:inicio + n]))
+        i = inicio + n
+    return entradas
+
+
+def principal(argumentos):
+    if argumentos == ["--control"]:
+        n, h = resumen([(b"a.py", b"x\n"), (b"b/c.py", "\u00f3\n".encode("utf-8"))])
+        print("CONTROL_HASH_APP " + h)
+    elif argumentos == ["--lista"]:
+        n, h = resumen(leer_lista(sys.stdin.buffer.read()))
+        print("HASH_APP %d %s" % (n, h))
+    elif len(argumentos) == 1 and not argumentos[0].startswith("-"):
+        n, h = resumen(leer_arbol(argumentos[0]))
+        print("HASH_APP %d %s" % (n, h))
+    else:
+        fallar("uso: --control, --lista o la raiz que se hashea")
+
+
+if __name__ == "__main__":
+    principal(sys.argv[1:])
+' --control) && a=$(sudo docker exec "$c" python -I -B -c 'import hashlib
+import os
+import stat
+import sys
+
+SUFIJOS = (b".pyc", b".pem", b".key", b".p12", b".pfx")
+NOMBRES = (b"__pycache__", b".gitkeep", b".env")
+
+
+def fallar(motivo):
+    sys.stderr.write("HASH_APP: " + motivo + "\n")
+    sys.exit(2)
+
+
+def excluido(ruta):
+    for c in ruta.split(b"/"):
+        if c in NOMBRES or c.startswith(b".env.") or c.endswith(SUFIJOS):
+            return True
+    return False
+
+
+def resumen(entradas):
+    vistas = sorted((e for e in entradas if not excluido(e[0])), key=lambda e: e[0])
+    h = hashlib.sha256()
+    for ruta, contenido in vistas:
+        h.update(ruta + b"\x00" + str(len(contenido)).encode("ascii") + b"\x00" + contenido)
+    return len(vistas), h.hexdigest()
+
+
+def es_enlace(p):
+    return os.path.islink(p) or os.path.isjunction(p)
+
+
+def no_se_puede_leer(error):
+    fallar("no se puede recorrer: " + type(error).__name__)
+
+
+def leer_arbol(raiz):
+    if es_enlace(raiz) or not os.path.isdir(raiz):
+        fallar("la raiz no es un directorio normal")
+    entradas = []
+    for actual, dirs, ficheros in os.walk(raiz, onerror=no_se_puede_leer):
+        for nombre in dirs:
+            p = os.path.join(actual, nombre)
+            if es_enlace(p):
+                fallar("enlace a directorio: " + os.path.relpath(p, raiz))
+        dirs[:] = [d for d in dirs if not excluido(os.fsencode(d))]
+        for nombre in ficheros:
+            p = os.path.join(actual, nombre)
+            if not stat.S_ISREG(os.lstat(p).st_mode) or es_enlace(p):
+                fallar("no es un fichero normal (enlace u otro tipo): " + os.path.relpath(p, raiz))
+            relativa = os.fsencode(os.path.relpath(p, raiz).replace(os.sep, "/"))
+            with open(p, "rb") as f:
+                entradas.append((relativa, f.read()))
+    return entradas
+
+
+def leer_lista(datos):
+    entradas, vistas, i = [], set(), 0
+    while i < len(datos):
+        fin_ruta = datos.find(b"\x00", i)
+        fin_longitud = datos.find(b"\x00", fin_ruta + 1) if fin_ruta >= 0 else -1
+        if fin_longitud < 0:
+            fallar("registro incompleto o bytes de mas")
+        ruta, texto = datos[i:fin_ruta], datos[fin_ruta + 1:fin_longitud]
+        if not texto.isdigit() or (texto != b"0" and texto.startswith(b"0")):
+            fallar("longitud que no es decimal canonico")
+        inicio, n = fin_longitud + 1, int(texto)
+        if inicio + n > len(datos):
+            fallar("registro incompleto o bytes de mas")
+        if not ruta or ruta.startswith(b"/") or any(c in (b"", b".", b"..") for c in ruta.split(b"/")):
+            fallar("ruta vacia, absoluta o con . o ..")
+        if ruta in vistas:
+            fallar("ruta duplicada")
+        vistas.add(ruta)
+        entradas.append((ruta, datos[inicio:inicio + n]))
+        i = inicio + n
+    return entradas
+
+
+def principal(argumentos):
+    if argumentos == ["--control"]:
+        n, h = resumen([(b"a.py", b"x\n"), (b"b/c.py", "\u00f3\n".encode("utf-8"))])
+        print("CONTROL_HASH_APP " + h)
+    elif argumentos == ["--lista"]:
+        n, h = resumen(leer_lista(sys.stdin.buffer.read()))
+        print("HASH_APP %d %s" % (n, h))
+    elif len(argumentos) == 1 and not argumentos[0].startswith("-"):
+        n, h = resumen(leer_arbol(argumentos[0]))
+        print("HASH_APP %d %s" % (n, h))
+    else:
+        fallar("uso: --control, --lista o la raiz que se hashea")
+
+
+if __name__ == "__main__":
+    principal(sys.argv[1:])
+' /srv/app) && echo CANARIO_C4_INICIO && echo "HEAD $h" && echo "PORCELANA_BYTES ${#p}" && echo "$l" && echo "IMAGEN $i" && echo "$m" && echo "$k" && echo "$a"; echo CANARIO_C4_FIN
+```
+
+Copie **solo** el bloque, de `CANARIO_C4_INICIO` a `CANARIO_C4_FIN`, y guárdelo con el mismo procedimiento de portapapeles que P4 (`c4_p0.txt` para P0 y `c4_p6.txt` para P6):
+
+```powershell
+Get-Clipboard | Set-Content -Encoding ascii "$env:TEMP\canario_produccion_privado\c4_p6.txt"
+```
+
+El bloque tiene 7 líneas, en este orden: `HEAD <40 hex>`, `PORCELANA_BYTES <n>` (cuenta caracteres de `git status --porcelain -uall`: solo 0 es limpio), `API <StartedAt> <RestartCount> <Image>` (el formato de P4), `IMAGEN sha256:<64 hex>`, `CMD <json Entrypoint> <json Cmd>`, `CONTROL_HASH_APP eed2618e9f202072c6aeedfab339405f26c7f193e9bff181cf4f145d72db3c68` y `HASH_APP <n> <64 hex>`. Con `&&`, cualquier fallo (también que `ps -q api` no dé exactamente un id) deja el bloque sin líneas y se rechaza.
+
+Lo que se declara:
+
+- El `docker exec` nunca lleva `-u root` (corre con el usuario 10001 de la imagen) y la raíz es siempre `/srv/app` (el `COPY app/ /srv/app/` del Dockerfile). Es un segundo proceso python de solo lectura dentro del contenedor de la API (read_only, unos MB dentro de 256m y 1 de 64 pids) y queda en `docker events`. Se lanza antes del P5 de control y nunca durante P6.
+- `CONTROL_HASH_APP` no autentica: detecta otro script o una versión vieja de este. El bloque lo pega el autor, con la misma confianza que P4.
+- C4 no ve el venv (`/opt/venv`, fijado por `requirements.txt` con `--require-hashes` en la construcción: una imagen construida antes de un cambio de `requirements.txt`, con el mismo `app/`, no se detecta) ni la imagen del proxy.
+- Que `docker compose config` funcione en el PC con Docker Desktop parado es un supuesto sin comprobar: si falla, P0 da `SIN CONCLUSION` y P6, `PARADA`.
+- El script termina con un código distinto de 0 y el motivo en stderr ante cualquier enlace (también a un directorio, o una junction de Windows) o lo que no sea un fichero normal. Hoy `app/` no tiene enlaces: sus 35 ficheros son `100644` en git, y un `120000` o un `160000` bajo `app/` da `PARADA` al sacar la referencia.
+
+**Ensayo antes de la campaña (sesión `ssh ovh`), con el resultado publicado.** La orden de arriba tiene que dar las 7 líneas, el `CONTROL_HASH_APP` literal y `PORCELANA_BYTES 0`. Además, el oráculo real de los enlaces, con el `python3` del anfitrión (3.12 o posterior; el contenedor es read_only y no tiene dónde crear un enlace): en un directorio temporal con un fichero y un enlace a él, tiene que salir `HASH_APP: no es un fichero normal (enlace u otro tipo): l` y `codigo 2`, sin ninguna línea `HASH_APP <n> <hex>`:
+
+```bash
+d=$(mktemp -d) && printf 'x\n' > "$d/f" && ln -s f "$d/l" && python3 --version && { python3 -I -B -c 'import hashlib
+import os
+import stat
+import sys
+
+SUFIJOS = (b".pyc", b".pem", b".key", b".p12", b".pfx")
+NOMBRES = (b"__pycache__", b".gitkeep", b".env")
+
+
+def fallar(motivo):
+    sys.stderr.write("HASH_APP: " + motivo + "\n")
+    sys.exit(2)
+
+
+def excluido(ruta):
+    for c in ruta.split(b"/"):
+        if c in NOMBRES or c.startswith(b".env.") or c.endswith(SUFIJOS):
+            return True
+    return False
+
+
+def resumen(entradas):
+    vistas = sorted((e for e in entradas if not excluido(e[0])), key=lambda e: e[0])
+    h = hashlib.sha256()
+    for ruta, contenido in vistas:
+        h.update(ruta + b"\x00" + str(len(contenido)).encode("ascii") + b"\x00" + contenido)
+    return len(vistas), h.hexdigest()
+
+
+def es_enlace(p):
+    return os.path.islink(p) or os.path.isjunction(p)
+
+
+def no_se_puede_leer(error):
+    fallar("no se puede recorrer: " + type(error).__name__)
+
+
+def leer_arbol(raiz):
+    if es_enlace(raiz) or not os.path.isdir(raiz):
+        fallar("la raiz no es un directorio normal")
+    entradas = []
+    for actual, dirs, ficheros in os.walk(raiz, onerror=no_se_puede_leer):
+        for nombre in dirs:
+            p = os.path.join(actual, nombre)
+            if es_enlace(p):
+                fallar("enlace a directorio: " + os.path.relpath(p, raiz))
+        dirs[:] = [d for d in dirs if not excluido(os.fsencode(d))]
+        for nombre in ficheros:
+            p = os.path.join(actual, nombre)
+            if not stat.S_ISREG(os.lstat(p).st_mode) or es_enlace(p):
+                fallar("no es un fichero normal (enlace u otro tipo): " + os.path.relpath(p, raiz))
+            relativa = os.fsencode(os.path.relpath(p, raiz).replace(os.sep, "/"))
+            with open(p, "rb") as f:
+                entradas.append((relativa, f.read()))
+    return entradas
+
+
+def leer_lista(datos):
+    entradas, vistas, i = [], set(), 0
+    while i < len(datos):
+        fin_ruta = datos.find(b"\x00", i)
+        fin_longitud = datos.find(b"\x00", fin_ruta + 1) if fin_ruta >= 0 else -1
+        if fin_longitud < 0:
+            fallar("registro incompleto o bytes de mas")
+        ruta, texto = datos[i:fin_ruta], datos[fin_ruta + 1:fin_longitud]
+        if not texto.isdigit() or (texto != b"0" and texto.startswith(b"0")):
+            fallar("longitud que no es decimal canonico")
+        inicio, n = fin_longitud + 1, int(texto)
+        if inicio + n > len(datos):
+            fallar("registro incompleto o bytes de mas")
+        if not ruta or ruta.startswith(b"/") or any(c in (b"", b".", b"..") for c in ruta.split(b"/")):
+            fallar("ruta vacia, absoluta o con . o ..")
+        if ruta in vistas:
+            fallar("ruta duplicada")
+        vistas.add(ruta)
+        entradas.append((ruta, datos[inicio:inicio + n]))
+        i = inicio + n
+    return entradas
+
+
+def principal(argumentos):
+    if argumentos == ["--control"]:
+        n, h = resumen([(b"a.py", b"x\n"), (b"b/c.py", "\u00f3\n".encode("utf-8"))])
+        print("CONTROL_HASH_APP " + h)
+    elif argumentos == ["--lista"]:
+        n, h = resumen(leer_lista(sys.stdin.buffer.read()))
+        print("HASH_APP %d %s" % (n, h))
+    elif len(argumentos) == 1 and not argumentos[0].startswith("-"):
+        n, h = resumen(leer_arbol(argumentos[0]))
+        print("HASH_APP %d %s" % (n, h))
+    else:
+        fallar("uso: --control, --lista o la raiz que se hashea")
+
+
+if __name__ == "__main__":
+    principal(sys.argv[1:])
+' "$d"; echo "codigo $?"; }; rm -rf "$d"
+```
+
 **Solución de fondo (bloque posterior, no ahora):** un script fijo `/usr/local/sbin/canario-leer-arranque` de root, modo 0755, sin argumentos, con una regla `NOPASSWD` solo para él, llamado con `ssh -T ovh sudo -n /usr/local/sbin/canario-leer-arranque`. Toca la configuración del VPS: necesita el visto bueno del autor.
 
 ## Traefik, antes de P0 (§5.3)
@@ -85,14 +407,14 @@ Busque los middlewares del entrypoint `websecure`, `rateLimit`, `forwardedHeader
 sudo grep -n -E '(entryPoints|websecure|middlewares|rateLimit|forwardedHeaders|trustedIPs|insecure|respondingTimeouts|readTimeout|writeTimeout|idleTimeout|proxyProtocol|accessLog)' <ficheros> | grep -v -i -E '(users|password|token|email)'
 ```
 
-El autor decide P0 a mano: `--p0-revisado` y, si quiere, `--p0-nota "<texto>"` (lo único de Traefik que se publica). Si hay un `rateLimit` delante de Canario, no se sigue.
+El autor decide P0 a mano: `--p0-revisado` y, si quiere, `--p0-nota "<texto>"`, una nota libre que sale como `P0, nota del autor:` (lo único de Traefik que se publica). Si hay un `rateLimit` delante de Canario, no se sigue.
 
 ## Producción, en orden (dentro de la franja F)
 
 `<A>` y `<B>` son las IPv4 **locales** de la fibra y del móvil por USB (`Get-NetIPAddress -AddressFamily IPv4 | Format-Table InterfaceAlias, IPAddress`). `<F>` es la franja acordada, por ejemplo `19:00-21:00`.
 
 ```powershell
-python tests\produccion\lanzar.py --prueba p0 --destino produccion --franja-autorizada <F> --origen-a <A> --origen-b <B> --p0-revisado --p0-nota "<nota>"
+python tests\produccion\lanzar.py --prueba p0 --destino produccion --franja-autorizada <F> --origen-a <A> --origen-b <B> --p0-revisado --p0-nota "<nota>" --c4-entrada "$env:TEMP\canario_produccion_privado\c4_p0.txt" --portapapeles-sin-historial
 python tests\produccion\lanzar.py --prueba p4 --destino produccion --franja-autorizada <F> --p4-entrada "$env:TEMP\canario_produccion_privado\p4.txt" --p4-control <dir del control local> --portapapeles-sin-historial
 python tests\produccion\lanzar.py --prueba p3 --destino produccion --franja-autorizada <F> --origen-a <A> --p0-revisado
 python tests\produccion\lanzar.py --prueba p1 --destino produccion --franja-autorizada <F> --origen-a <A> --origen-b <B> --p0-revisado
@@ -114,12 +436,12 @@ python tests\produccion\lanzar.py --prueba p5 --destino produccion --franja-auto
    ```
    La sal (32 bytes) se crea una vez en la carpeta privada y no se pisa nunca. El HMAC impreso va al commit de congelación.
 2. **Commit de congelación** (abajo), con push. Antes de las 23:00, compruebe las constantes sin red: `python tests\produccion\lanzar.py --prueba verificar-congelacion` (`CONGELACION PASA` y código 0, o `PARADA` con el motivo).
-3. **Relectura de la API (Q-5)**, a las 22:40 de Madrid: el mismo comando fijo de P4 en la sesión `ssh ovh`, guardado en `p4_relectura.txt`.
+3. **Relectura de la API (Q-5)**, a las 22:40 de Madrid: el mismo comando fijo de P4 en la sesión `ssh ovh`, guardado en `p4_relectura.txt`, y justo después la orden del bloque C4, guardada en `c4_p6.txt`.
 
 ### P6 (22:00-22:47 UTC; termina a las 22:59:36 UTC como tarde)
 
 ```powershell
-python tests\produccion\lanzar.py --prueba p6 --destino produccion --franja-autorizada 22:00-23:00 --origen-a <A> --origen-b <B> --p0-revisado --vecinas "$env:TEMP\canario_produccion_privado\vecinas.txt" --p4-anterior "$env:TEMP\canario_produccion_privado\p4.txt" --p4-entrada "$env:TEMP\canario_produccion_privado\p4_relectura.txt" --portapapeles-sin-historial
+python tests\produccion\lanzar.py --prueba p6 --destino produccion --franja-autorizada 22:00-23:00 --origen-a <A> --origen-b <B> --p0-revisado --vecinas "$env:TEMP\canario_produccion_privado\vecinas.txt" --p4-anterior "$env:TEMP\canario_produccion_privado\p4.txt" --p4-entrada "$env:TEMP\canario_produccion_privado\p4_relectura.txt" --c4-entrada "$env:TEMP\canario_produccion_privado\c4_p6.txt" --portapapeles-sin-historial
 ```
 
 Después, la lectura de Q-12 con `--salidas <dir P6>`.

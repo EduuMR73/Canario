@@ -106,10 +106,10 @@ VENTANA_SEGUIMIENTO_S = 60
 
 
 def ventana_de_peticion(inicio_s, fin_s, ventana_s):
-    """Copia de tests/estres/lanzar.py:3413-3420. (índice de ventana por la
-    hora de INICIO, ambigua). Una petición es ambigua si el intervalo
-    [inicio, fin] cruza una frontera de ventana: no se sabe en qué contador
-    cayó."""
+    """Copia de ventana_de_peticion de tests/estres/lanzar.py (citada por su
+    nombre, no por líneas). (índice de ventana por la hora de INICIO,
+    ambigua). Una petición es ambigua si el intervalo [inicio, fin] cruza una
+    frontera de ventana: no se sabe en qué contador cayó."""
     a, b = math.floor(inicio_s / ventana_s), math.floor(fin_s / ventana_s)
     return a, a != b
 

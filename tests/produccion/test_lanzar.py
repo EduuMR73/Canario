@@ -13,10 +13,16 @@ import ast
 import contextlib
 import copy
 import datetime
+import hashlib
+import io
 import json
 import math
+import os
 import pathlib
 import random
+import re
+import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -987,8 +993,8 @@ class AntiFugaYGlobal(unittest.TestCase):
 
 
 class FuncionesCopiadas(unittest.TestCase):
-    """Los mismos casos literales que tests/estres/test_lanzar.py:1988-2064 y
-    :2519-2555 para las funciones copiadas."""
+    """Los mismos casos literales que las clases VentanasLimitador y
+    EscanerAntiFuga de tests/estres/test_lanzar.py para las funciones copiadas."""
 
     def filas(self, ip, inicios, estado, dur=0.05):
         return [{"ip": ip, "inicio": t, "fin": t + dur, "estado": estado} for t in inicios]
@@ -1369,7 +1375,8 @@ class InicioDeLaPeticion(unittest.TestCase):
 
 ESTRES_LANZAR = pathlib.Path(__file__).resolve().parent.parent / "estres" / "lanzar.py"
 COPIADAS = ("ventana_de_peticion", "contar_por_ip_ventana", "retry_after_valido", "veredicto_l3", "control_l3",
-            "asignacion_factible", "maximo_deslizante", "percentil")
+            "asignacion_factible", "maximo_deslizante", "percentil", "buscar_en_bytes", "escanear_fichero",
+            "veredicto_fuga")
 
 
 def funciones_de(ruta):
@@ -1416,6 +1423,74 @@ class CopiasIgualesQueEstres(unittest.TestCase):
             self.fail("SIN CONCLUSION: el mutante no encuentra ningun >")
         compara.ops[0] = ast.GtE()
         self.assertNotEqual(huella_funcion(mutante), huella_funcion(de_estres["veredicto_l3"]))
+
+    @staticmethod
+    def asignacion(arbol, nombre):
+        return next((n for n in arbol.body if isinstance(n, ast.Assign)
+                     and any(isinstance(t, ast.Name) and t.id == nombre for t in n.targets)), None)
+
+    def mutante_de_constante(self, nombre, viejo, nuevo):
+        """El nodo de producción con su literal de texto cambiado (viejo por
+        nuevo): tiene que dar un ast.dump distinto del de estrés."""
+        arbol_p, _ = funciones_de(L.__file__)
+        arbol_e, _ = funciones_de(ESTRES_LANZAR)
+        nodo_p, nodo_e = self.asignacion(arbol_p, nombre), self.asignacion(arbol_e, nombre)
+        if nodo_p is None or nodo_e is None:
+            self.fail(f"SIN CONCLUSION: {nombre} no esta en los dos lanzadores")
+        mutante = copy.deepcopy(nodo_p)
+        constante = next((n for n in ast.walk(mutante) if isinstance(n, ast.Constant)
+                          and isinstance(n.value, (str, bytes)) and viejo in n.value), None)
+        if constante is None:
+            self.fail(f"SIN CONCLUSION: el mutante de {nombre} no encuentra {viejo!r}")
+        constante.value = constante.value.replace(viejo, nuevo)
+        self.assertNotEqual(ast.dump(mutante.value), ast.dump(nodo_e.value), nombre)
+
+    def test_patron_codigo_igual_con_su_mutante(self):
+        c_p = constantes_de(funciones_de(L.__file__)[0])
+        c_e = constantes_de(funciones_de(ESTRES_LANZAR)[0])
+        self.assertIsNotNone(c_p.get("PATRON_CODIGO"))
+        self.assertEqual(c_p.get("PATRON_CODIGO"), c_e.get("PATRON_CODIGO"))
+        self.mutante_de_constante("PATRON_CODIGO", b"{7}", b"{6}")
+
+    def test_patron_head_igual_con_su_mutante(self):
+        c_p = constantes_de(funciones_de(L.__file__)[0])
+        c_e = constantes_de(funciones_de(ESTRES_LANZAR)[0])
+        self.assertIsNotNone(c_p.get("PATRON_HEAD"))
+        self.assertEqual(c_p.get("PATRON_HEAD"), c_e.get("PATRON_HEAD"))
+        # El literal, además, es el de 40 hexadecimales (el repo es sha1).
+        self.assertEqual(L.PATRON_HEAD.pattern, "[0-9a-f]{40}")
+        self.mutante_de_constante("PATRON_HEAD", "{40}", "{64}")
+
+    def test_formas_codificadas_igual_sin_el_import_local(self):
+        _, propias = funciones_de(L.__file__)
+        _, de_estres = funciones_de(ESTRES_LANZAR)
+        sin_import = copy.deepcopy(propias["formas_codificadas"])
+        cuerpo = sin_import.body
+        if cuerpo and isinstance(cuerpo[0], ast.Expr) and isinstance(cuerpo[0].value, ast.Constant):
+            cuerpo = cuerpo[1:]
+        primera = ast.unparse(cuerpo[0]) if cuerpo else ""
+        if primera != "import urllib.parse":
+            self.fail(f"la primera sentencia de formas_codificadas no es 'import urllib.parse': {primera!r}")
+        sin_import.body = cuerpo[1:]
+        self.assertEqual(huella_funcion(sin_import), huella_funcion(de_estres["formas_codificadas"]))
+        # Mutante: sin quote_plus, distinto.
+        mutante = copy.deepcopy(sin_import)
+        conjunto = next((n for n in ast.walk(mutante) if isinstance(n, ast.Set)), None)
+        if conjunto is None:
+            self.fail("SIN CONCLUSION: el mutante no encuentra el conjunto de formas")
+        conjunto.elts = [e for e in conjunto.elts if "quote_plus" not in ast.unparse(e)]
+        self.assertNotEqual(huella_funcion(mutante), huella_funcion(de_estres["formas_codificadas"]))
+
+    def test_ninguna_cita_de_lineas_de_estres(self):
+        patron = re.compile(r"tests/estres/(?:test_)?lanzar\.py:\d")
+        # Control: el patrón casa con una cita de las de antes.
+        if patron.search("Copia de tests/estres/" + "lanzar.py:3506-3513.") is None:
+            self.fail("SIN CONCLUSION: el patron no casa con una cita de lineas")
+        carpeta = pathlib.Path(__file__).resolve().parent
+        for nombre in ("lanzar.py", "b1_causa_p6.py", "test_lanzar.py"):
+            texto = (carpeta / nombre).read_text(encoding="utf-8")
+            # Esta prueba escribe la cita de control a trozos para no encontrarse a sí misma.
+            self.assertIsNone(patron.search(texto), nombre)
 
     def test_la_copia_de_c1_da_lo_mismo(self):
         # Mismos casos literales que tests/estres/test_lanzar.py (C1EnTresNiveles).
@@ -1770,6 +1845,478 @@ class ComparadorRutasPersonal(unittest.TestCase):
         self.assertEqual(L.BLOB_PERSONAL_P3, BLOB_PERSONAL)
         self.assertEqual(L.LIBRES_P3, ("tests/", "docs/"))
         self.assertEqual(L.COMPARADOS_P3, ("app/personal.py", "app/principal.py", "app/rutas_personal.py"))
+
+
+# ---------------------------------------------------------------------------
+# C4 (tanda 4b, O2 con la enmienda v2.1). Oráculos literales escritos aquí.
+# ---------------------------------------------------------------------------
+CONTROL_C4 = "eed2618e9f202072c6aeedfab339405f26c7f193e9bff181cf4f145d72db3c68"
+# Los bytes del control, escritos a mano (el oráculo independiente del script).
+BYTES_CONTROL_C4 = b"a.py\x002\x00x\n" + b"b/c.py\x003\x00\xc3\xb3\n"
+HEAD_C4 = "1" * 40
+IMAGEN_C4 = "sha256:" + "ab" * 32
+STARTED_C4 = "2026-11-25T19:03:05.5Z"
+HASH_C4 = "c" * 64
+# Dockerfile:64 y docker-compose.yml:285-290, copiados a mano.
+ENTRYPOINT_C4 = ["uvicorn", "app.principal:aplicacion", "--port", "8000", "--no-access-log", "--no-server-header"]
+CMD_C4 = ["--host", "10.88.0.4", "--proxy-headers", "--forwarded-allow-ips", "10.88.0.2"]
+LINEA_CMD_C4 = ('CMD ["uvicorn","app.principal:aplicacion","--port","8000","--no-access-log","--no-server-header"] '
+                '["--host","10.88.0.4","--proxy-headers","--forwarded-allow-ips","10.88.0.2"]')
+ORDEN_C4 = ("head", "porcelana", "api", "imagen", "cmd", "control", "hash")
+RAIZ_REPO = pathlib.Path(__file__).resolve().parents[2]
+
+
+def bloque_c4(orden=ORDEN_C4, extra=(), **cambios):
+    lineas = {"head": f"HEAD {HEAD_C4}", "porcelana": "PORCELANA_BYTES 0", "api": f"API {STARTED_C4} 0 {IMAGEN_C4}",
+              "imagen": f"IMAGEN {IMAGEN_C4}", "cmd": LINEA_CMD_C4, "control": f"CONTROL_HASH_APP {CONTROL_C4}",
+              "hash": f"HASH_APP 35 {HASH_C4}"}
+    lineas.update(cambios)
+    return "\n".join(["CANARIO_C4_INICIO", *[lineas[k] for k in orden], *extra, "CANARIO_C4_FIN"]) + "\n"
+
+
+def correr_script(argumentos, entrada=None):
+    """El literal SCRIPT_HASH_APP con python -I -B y lista de argumentos,
+    sin pasar por las funciones del lanzador."""
+    r_ = subprocess.run([sys.executable, "-I", "-B", "-c", L.SCRIPT_HASH_APP, *argumentos], input=entrada,
+                        capture_output=True, timeout=120, check=False)
+    return r_.returncode, r_.stdout.decode("ascii", "replace").strip(), r_.stderr.decode("utf-8", "replace")
+
+
+def arbol_de_control(raiz):
+    """a.py = x\\n y b/c.py = ó\\n en UTF-8: el mismo contenido que --control."""
+    (raiz / "b").mkdir(parents=True)
+    (raiz / "a.py").write_bytes(b"x\n")
+    (raiz / "b" / "c.py").write_bytes(b"\xc3\xb3\n")
+
+
+class ScriptHashApp(unittest.TestCase):
+    def test_control_y_oraculo_independiente(self):
+        self.assertEqual(hashlib.sha256(BYTES_CONTROL_C4).hexdigest(), CONTROL_C4)
+        self.assertEqual(L.CONTROL_HASH_APP, CONTROL_C4)
+        self.assertEqual(correr_script(["--control"])[:2], (0, "CONTROL_HASH_APP " + CONTROL_C4))
+
+    def test_solo_ascii_y_sin_comillas_simples(self):
+        self.assertTrue(L.SCRIPT_HASH_APP.isascii())
+        self.assertNotIn("'", L.SCRIPT_HASH_APP)
+        # Control: el script sí tiene lo que se busca (no es una cadena vacía).
+        self.assertIn("CONTROL_HASH_APP", L.SCRIPT_HASH_APP)
+
+    def test_arbol_y_exclusiones(self):
+        with tempfile.TemporaryDirectory() as d:
+            raiz = pathlib.Path(d) / "app"
+            arbol_de_control(raiz)
+            if correr_script([str(raiz)])[:2] != (0, "HASH_APP 2 " + CONTROL_C4):
+                self.fail("SIN CONCLUSION: el arbol de control no da HASH_APP 2 con el literal")
+            # Lo que excluye .dockerignore no cambia el resultado.
+            (raiz / "__pycache__").mkdir()
+            (raiz / "__pycache__" / "m.cpython-312.pyc").write_bytes(b"\x00pyc")
+            for nombre in (".gitkeep", "x.pem", ".env", ".env.local", "x.key", "x.p12", "x.pfx", "y.pyc"):
+                (raiz / "b" / nombre).write_bytes(b"secreto")
+            (raiz / "b" / ".env").unlink()
+            (raiz / "b" / ".env").mkdir()
+            (raiz / "b" / ".env" / "z").write_bytes(b"secreto")
+            self.assertEqual(correr_script([str(raiz)])[:2], (0, "HASH_APP 2 " + CONTROL_C4))
+
+    def test_un_cambio_da_distinto(self):
+        casos = {"un byte cambiado": lambda raiz: (raiz / "a.py").write_bytes(b"y\n"),
+                 "un fichero mas": lambda raiz: (raiz / "d.py").write_bytes(b""),
+                 "renombrado": lambda raiz: (raiz / "b" / "c.py").rename(raiz / "b" / "d.py")}
+        for nombre, cambio in casos.items():
+            with self.subTest(nombre), tempfile.TemporaryDirectory() as d:
+                raiz = pathlib.Path(d) / "app"
+                arbol_de_control(raiz)
+                if correr_script([str(raiz)])[:2] != (0, "HASH_APP 2 " + CONTROL_C4):
+                    self.fail("SIN CONCLUSION: el arbol de control no da el literal")
+                cambio(raiz)
+                rc, linea, _ = correr_script([str(raiz)])
+                self.assertEqual(rc, 0)
+                self.assertRegex(linea, r"^HASH_APP \d+ [0-9a-f]{64}$")
+                self.assertNotIn(CONTROL_C4, linea)
+
+    def test_lista_valida_y_rechazos(self):
+        valido = b"a.py\x002\x00x\n"
+        # Controles: el registro válido da su hash (hashlib sobre los mismos
+        # bytes) y los dos del control dan el literal.
+        if correr_script(["--lista"], valido)[:2] != (0, "HASH_APP 1 " + hashlib.sha256(valido).hexdigest()):
+            self.fail("SIN CONCLUSION: el registro valido no da su hash")
+        self.assertEqual(correr_script(["--lista"], BYTES_CONTROL_C4)[:2], (0, "HASH_APP 2 " + CONTROL_C4))
+        # El orden de la entrada no importa: se ordena por la ruta.
+        self.assertEqual(correr_script(["--lista"], b"b/c.py\x003\x00\xc3\xb3\n" + b"a.py\x002\x00x\n")[:2],
+                         (0, "HASH_APP 2 " + CONTROL_C4))
+        rechazos = {"bytes de mas": valido + b"zz", "contenido incompleto": b"a.py\x002\x00x",
+                    "sin longitud": b"a.py\x002", "ruta vacia": b"\x002\x00x\n", "ruta absoluta": b"/a.py\x002\x00x\n",
+                    "ruta con ..": b"b/../a.py\x002\x00x\n", "ruta con componente vacio": b"b//a.py\x002\x00x\n",
+                    "ruta duplicada": valido + valido, "longitud con cero delante": b"a.py\x0002\x00x\n",
+                    "longitud con signo": b"a.py\x00+2\x00x\n", "longitud con espacio": b"a.py\x00 2\x00x\n",
+                    "longitud vacia": b"a.py\x00\x00x\n"}
+        for nombre, datos in rechazos.items():
+            with self.subTest(nombre):
+                rc, linea, error = correr_script(["--lista"], datos)
+                self.assertNotEqual(rc, 0)
+                self.assertEqual(linea, "")
+                self.assertIn("HASH_APP: ", error)
+
+    def ejecutar_con_doble(self, raiz, nombre, modo):
+        """(B) de S2: el literal tal cual, con exec en un espacio de nombres
+        propio; os.lstat devuelve `modo` solo para `nombre`. El resto es real.
+
+        Límite declarado (O-1 de QA): prueba la decisión del script, no que
+        islink detecte un enlace real ni cómo trata el sistema de ficheros un
+        enlace (eso es de la biblioteca estándar y del sistema operativo; el
+        oráculo real es el ensayo del VPS). Como ntpath.islink y
+        posixpath.islink llaman a os.lstat, el doble activa a la vez la rama de
+        islink y la de S_ISREG, y la prueba no distingue cuál de las dos para el
+        script; el mensaje es el mismo, así que el oráculo no cambia."""
+        real = os.lstat
+
+        def doble(ruta, *a, **k):
+            if os.path.basename(os.fspath(ruta)) == nombre:
+                return SimpleNamespace(st_mode=modo | 0o644, st_reparse_tag=0)
+            return real(ruta, *a, **k)
+        salida, errores, codigo = io.StringIO(), io.StringIO(), 0
+        with mock.patch.object(sys, "argv", ["-c", str(raiz)]), mock.patch.object(os, "lstat", doble), \
+                contextlib.redirect_stdout(salida), contextlib.redirect_stderr(errores):
+            try:
+                exec(L.SCRIPT_HASH_APP, {"__name__": "__main__"})  # noqa: S102 - el literal del propio repo
+            except SystemExit as e:
+                codigo = e.code
+        return codigo, salida.getvalue().strip(), errores.getvalue()
+
+    def test_s2_lo_que_no_es_un_fichero_normal_con_doble(self):
+        with tempfile.TemporaryDirectory() as d:
+            raiz = pathlib.Path(d) / "app"
+            arbol_de_control(raiz)
+            if self.ejecutar_con_doble(raiz, "a.py", stat.S_IFREG)[:2] != (0, "HASH_APP 2 " + CONTROL_C4):
+                self.fail("SIN CONCLUSION: con el doble sobre un fichero normal el script no da el literal")
+            codigo, linea, error = self.ejecutar_con_doble(raiz, "a.py", stat.S_IFLNK)
+        self.assertNotIn(codigo, (0, None))
+        self.assertIn("HASH_APP: no es un fichero normal (enlace u otro tipo): a.py", error)
+        self.assertNotIn("HASH_APP", linea)
+
+    def test_s2_enlace_a_directorio(self):
+        with tempfile.TemporaryDirectory() as d:
+            raiz, otro = pathlib.Path(d) / "app", pathlib.Path(d) / "otro"
+            arbol_de_control(raiz)
+            otro.mkdir()
+            if correr_script([str(raiz)])[:2] != (0, "HASH_APP 2 " + CONTROL_C4):
+                self.fail("SIN CONCLUSION: el arbol de control no da el literal")
+            try:
+                if sys.platform == "win32":
+                    import _winapi
+                    _winapi.CreateJunction(str(otro), str(raiz / "j"))
+                else:
+                    os.symlink(otro, raiz / "j", target_is_directory=True)
+            except OSError:
+                self.fail("SIN CONCLUSION: no se pudo crear el enlace")
+            rc, linea, error = correr_script([str(raiz)])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("HASH_APP: enlace a directorio: j", error)
+        self.assertEqual(linea, "")
+
+    def test_s2_enlace_real_a_fichero_informativo(self):
+        with tempfile.TemporaryDirectory() as d:
+            raiz = pathlib.Path(d) / "app"
+            arbol_de_control(raiz)
+            try:
+                os.symlink(raiz / "a.py", raiz / "l.py")
+            except OSError as e:
+                if getattr(e, "winerror", None) == 1314:
+                    self.skipTest("SIN CONCLUSION (informativo): sin privilegio para crear enlaces; la rama la cubre "
+                                  "la prueba con doble")
+                self.fail(f"SIN CONCLUSION: no se pudo crear el enlace ({type(e).__name__})")
+            rc, linea, error = correr_script([str(raiz)])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("HASH_APP: no es un fichero normal (enlace u otro tipo): l.py", error)
+        self.assertEqual(linea, "")
+
+
+class OrdenC4EnElReadme(unittest.TestCase):
+    def setUp(self):
+        self.readme = (pathlib.Path(__file__).resolve().parent / "README.md").read_text(encoding="utf-8")
+
+    def test_sincronia_con_el_lanzador(self):
+        self.assertIn(L.orden_c4_vps(), self.readme)
+        self.assertIn(L.orden_ensayo_enlace_vps(), self.readme)
+        orden = L.orden_c4_vps()
+        for fragmento in ("CANARIO_C4_INICIO", "python -I -B -c '", "; echo CANARIO_C4_FIN", "-uall",
+                          "' /srv/app)", "' --control)", "[ -n \"$c\" ]"):
+            self.assertIn(fragmento, orden, fragmento)
+            self.assertIn(fragmento, self.readme, fragmento)
+        self.assertNotIn("-u root", orden)
+
+    def test_el_script_del_readme_da_el_control(self):
+        # Q2: oráculo independiente del lanzador. Se extrae el script del README
+        # y se ejecuta con python -I -B y subprocess en lista.
+        marca = "python -I -B -c '"
+        if marca not in self.readme:
+            self.fail("SIN CONCLUSION: el README no tiene la orden C4")
+        inicio = self.readme.index(marca) + len(marca)
+        extraido = self.readme[inicio:self.readme.index("'", inicio)]
+        r_ = subprocess.run([sys.executable, "-I", "-B", "-c", extraido, "--control"], capture_output=True,
+                            timeout=120, check=False)
+        self.assertEqual(r_.returncode, 0)
+        self.assertEqual(r_.stdout.decode("ascii").strip(), "CONTROL_HASH_APP " + CONTROL_C4)
+
+
+class BloqueC4(unittest.TestCase):
+    def test_analiza_el_bloque_valido(self):
+        b = L.analizar_bloque_c4(bloque_c4())
+        if not b["formato_valido"]:
+            self.fail(f"SIN CONCLUSION: el bloque de control no se analiza: {b['motivo']}")
+        self.assertEqual((b["head"], b["porcelana_bytes"], b["api"], b["imagen"], b["entrypoint"], b["cmd"],
+                          b["control"], b["n"], b["hash"]),
+                         (HEAD_C4, 0, (STARTED_C4, 0, IMAGEN_C4), IMAGEN_C4, ENTRYPOINT_C4, CMD_C4, CONTROL_C4, 35,
+                          HASH_C4))
+        # Con CRLF, igual que P4.
+        self.assertTrue(L.analizar_bloque_c4(bloque_c4().replace("\n", "\r\n"))["formato_valido"])
+
+    def test_rechazos(self):
+        if not L.analizar_bloque_c4(bloque_c4())["formato_valido"]:
+            self.fail("SIN CONCLUSION: el bloque de control no se analiza")
+        casos = {
+            "HEAD de 39": bloque_c4(head="HEAD " + "1" * 39),
+            "HEAD de 64": bloque_c4(head="HEAD " + "1" * 64),
+            "IMAGEN sin sha256:": bloque_c4(imagen="IMAGEN " + "ab" * 32),
+            "una octava linea": bloque_c4(extra=("HASH_APP 35 " + HASH_C4,)),
+            "orden cambiado": bloque_c4(orden=("porcelana", "head", "api", "imagen", "cmd", "control", "hash")),
+            "una interrogacion": bloque_c4(porcelana="PORCELANA_BYTES 0?"),
+            "sin la linea API": bloque_c4(orden=("head", "porcelana", "imagen", "cmd", "control", "hash")),
+            "CMD con texto detras": bloque_c4(cmd=LINEA_CMD_C4 + " x"),
+            "CMD con un solo JSON": bloque_c4(cmd='CMD ["uvicorn"]'),
+            "CMD con un numero": bloque_c4(cmd='CMD ["uvicorn"] [8000]'),
+            "StartedAt fuera de formato": bloque_c4(api=f"API ayer 0 {IMAGEN_C4}"),
+            "PORCELANA_BYTES con cero delante": bloque_c4(porcelana="PORCELANA_BYTES 00"),
+            "texto ajeno": bloque_c4(extra=("[sudo] password for x:",)),
+        }
+        for nombre, texto in casos.items():
+            with self.subTest(nombre):
+                self.assertFalse(L.analizar_bloque_c4(texto)["formato_valido"])
+
+    def comparar(self, texto=None, head=HEAD_C4, hash_local="HASH_APP 35 " + HASH_C4, entrypoint=ENTRYPOINT_C4,
+                 cmd=CMD_C4, api_p4=(STARTED_C4, 0, IMAGEN_C4)):
+        b = L.analizar_bloque_c4(texto or bloque_c4())
+        if not b["formato_valido"]:
+            self.fail(f"SIN CONCLUSION: el bloque de la prueba no se analiza: {b['motivo']}")
+        return L.comparar_c4(b, head, hash_local, list(entrypoint), list(cmd), api_p4)
+
+    def test_comparar_control_y_cada_motivo(self):
+        ok, motivo = self.comparar()
+        if not ok:
+            self.fail(f"SIN CONCLUSION: el control no da ok: {motivo}")
+        self.assertTrue(motivo.startswith("C4: HEAD " + HEAD_C4), motivo)
+        otra_imagen = "sha256:" + "ab" * 31 + "ac"
+        casos = {
+            "C4: el control del script de hash no da el literal: el bloque no sale de este script":
+                dict(texto=bloque_c4(control="CONTROL_HASH_APP " + CONTROL_C4[:-1] + "0")),
+            "C4: el arbol del VPS no esta limpio (PORCELANA_BYTES 1)":
+                dict(texto=bloque_c4(porcelana="PORCELANA_BYTES 1")),
+            "C4: el HEAD local no es un commit": dict(head="1" * 64),
+            "C4: el HEAD del VPS no es el HEAD local": dict(head="2" * 40),
+            "C4: la linea IMAGEN no es la {{.Image}} de la linea API del mismo bloque":
+                dict(texto=bloque_c4(imagen="IMAGEN " + otra_imagen)),
+            "C4: la imagen en marcha no es la {{.Image}} de P4": dict(api_p4=(STARTED_C4, 0, otra_imagen)),
+            "C4: la linea API no es la de la relectura de P4 (StartedAt o RestartCount)":
+                dict(api_p4=("2026-11-25T19:03:05.6Z", 0, IMAGEN_C4)),
+            "C4: el ENTRYPOINT del contenedor no es el del Dockerfile de HEAD":
+                dict(entrypoint=[x for x in ENTRYPOINT_C4 if x != "--no-access-log"]),
+            "C4: el Cmd del contenedor no es el command de la API de docker compose config":
+                dict(cmd=["--host", "10.88.0.4", "--proxy-headers", "--forwarded-allow-ips", "*"]),
+            "C4: el numero de ficheros de /srv/app (35) no es el de app/ del HEAD (36)":
+                dict(hash_local="HASH_APP 36 " + HASH_C4),
+            "C4: el codigo de /srv/app del contenedor no es el app/ del HEAD (hash distinto)":
+                dict(hash_local="HASH_APP 35 " + "c" * 63 + "d"),
+        }
+        for esperado, cambios in casos.items():
+            with self.subTest(esperado):
+                self.assertEqual(self.comparar(**cambios), (False, esperado))
+        # RestartCount distinto, con su motivo.
+        self.assertEqual(self.comparar(api_p4=(STARTED_C4, 1, IMAGEN_C4))[1],
+                         "C4: la linea API no es la de la relectura de P4 (StartedAt o RestartCount)")
+        # Sin P4 (P0), la imagen de P4 no se mira; la del propio bloque, sí.
+        self.assertTrue(self.comparar(api_p4=None)[0])
+        self.assertFalse(self.comparar(texto=bloque_c4(imagen="IMAGEN " + otra_imagen), api_p4=None)[0])
+
+
+class ReferenciaC4DesdeGit(unittest.TestCase):
+    SHA_A, SHA_C = "1" * 40, "2" * 40
+
+    def git_b(self, ls_tree):
+        contenidos = {self.SHA_A: b"x\n", self.SHA_C: b"\xc3\xb3\n"}
+
+        def falso(*args, entrada=None):
+            if args == ("ls-tree", "-r", "-z", "HEAD", "--", "app"):
+                return 0, ls_tree
+            if args[:2] == ("cat-file", "blob") and args[2] in contenidos:
+                return 0, contenidos[args[2]]
+            raise AssertionError(f"llamada a git no prevista: {args}")
+        return falso
+
+    def ls_tree(self, modo_a=b"100644", tipo_a=b"blob"):
+        return (modo_a + b" " + tipo_a + b" " + self.SHA_A.encode() + b"\tapp/a.py\x00"
+                + b"100644 blob " + self.SHA_C.encode() + b"\tapp/b/c.py\x00")
+
+    def test_registros_y_hash_de_la_lista(self):
+        datos = L.registros_app_de_head(self.git_b(self.ls_tree()))
+        self.assertEqual(datos, BYTES_CONTROL_C4)
+        self.assertEqual(correr_script(["--lista"], datos)[:2], (0, "HASH_APP 2 " + CONTROL_C4))
+        # 100755 también es un fichero normal.
+        self.assertEqual(L.registros_app_de_head(self.git_b(self.ls_tree(b"100755"))), BYTES_CONTROL_C4)
+
+    def test_enlace_o_submodulo_es_parada(self):
+        if L.registros_app_de_head(self.git_b(self.ls_tree())) != BYTES_CONTROL_C4:
+            self.fail("SIN CONCLUSION: el control con 100644 no da los bytes literales")
+        for modo, tipo in ((b"120000", b"blob"), (b"160000", b"commit")):
+            with self.subTest(modo=modo), self.assertRaises(L.Parada) as ctx:
+                L.registros_app_de_head(self.git_b(self.ls_tree(modo, tipo)))
+            self.assertIn("enlace o un submodulo", str(ctx.exception))
+        with self.assertRaises(L.Parada):
+            L.registros_app_de_head(lambda *a, entrada=None: (128, b""))
+
+    def test_entrypoint_de_head(self):
+        def git_con(texto, rc=0):
+            return lambda *a: (rc, texto, "")
+        control = ("FROM x\n# ENTRYPOINT en un comentario no cuenta\n"
+                   'ENTRYPOINT ["uvicorn", "app.principal:aplicacion", "--port", "8000", "--no-access-log", '
+                   '"--no-server-header"]\n')
+        if L.entrypoint_de_head(git_con(control)) != ENTRYPOINT_C4:
+            self.fail("SIN CONCLUSION: el Dockerfile de control no da el ENTRYPOINT literal")
+        for nombre, texto in {"forma shell": "ENTRYPOINT uvicorn app.principal:aplicacion\n",
+                              "dos lineas": control + 'ENTRYPOINT ["otro"]\n', "ninguna": "FROM x\n",
+                              "lista con un numero": 'ENTRYPOINT ["uvicorn", 8000]\n'}.items():
+            with self.subTest(nombre), self.assertRaises(L.Parada):
+                L.entrypoint_de_head(git_con(texto))
+        with self.assertRaises(L.Parada):
+            L.entrypoint_de_head(git_con("", rc=128))
+
+    def test_entrypoint_real_de_head(self):
+        rc, _, _ = L.git("rev-parse", "--verify", "HEAD")
+        if rc != 0:
+            self.fail("SIN CONCLUSION: git no disponible")
+        self.assertEqual(L.entrypoint_de_head(), ENTRYPOINT_C4)
+
+    def test_comando_api_compose(self):
+        vistas = []
+
+        def ejecutar(salida, rc=0):
+            def falso(args, timeout=120):
+                vistas.append(list(args))
+                return rc, salida, "no se imprime"
+            return falso
+        resuelto = json.dumps({"services": {"api": {"command": CMD_C4}}, "secrets": {"x": {"file": "/ruta"}}})
+        if L.comando_api_compose(ejecutar(resuelto)) != CMD_C4:
+            self.fail("SIN CONCLUSION: el control no da el command literal")
+        self.assertEqual(vistas[0], ["docker", "compose", "-f", str(RAIZ_REPO / "docker-compose.yml"), "-f",
+                                     str(RAIZ_REPO / "compose.produccion.yaml"), "config", "--format", "json"])
+        for nombre, (salida, rc) in {"rc 1": (resuelto, 1), "sin api": ('{"services": {}}', 0),
+                                     "no es JSON": ("x", 0),
+                                     "command en texto": ('{"services": {"api": {"command": "--host x"}}}', 0)}.items():
+            with self.subTest(nombre), self.assertRaises(L.Parada) as ctx:
+                L.comando_api_compose(ejecutar(salida, rc))
+            # S5c: ni la salida ni el stderr de compose van al motivo.
+            self.assertNotIn("no se imprime", str(ctx.exception))
+            self.assertNotIn("/ruta", str(ctx.exception))
+
+    def test_hash_app_de_head_real(self):
+        # Q3: con app/ sucio o con ignorados que entrarían, SIN CONCLUSION (no FALLA).
+        r_ = subprocess.run(["git", "-C", str(RAIZ_REPO), "status", "--porcelain", "--", "app"], capture_output=True,
+                            timeout=60, check=False)
+        i_ = subprocess.run(["git", "-C", str(RAIZ_REPO), "ls-files", "--others", "--ignored", "--exclude-standard",
+                             "--", "app"], capture_output=True, timeout=60, check=False)
+        if r_.returncode != 0 or i_.returncode != 0:
+            self.fail("SIN CONCLUSION: git no disponible")
+        if r_.stdout.strip():
+            self.fail("SIN CONCLUSION: app/ tiene cambios sin commitear: el arbol no es el HEAD")
+        entran = [x for x in i_.stdout.decode("utf-8", "replace").splitlines()
+                  if x and "__pycache__" not in x.split("/") and not x.endswith(".pyc")]
+        if entran:
+            self.fail(f"SIN CONCLUSION: hay ignorados en app/ que no son __pycache__: {entran}")
+        linea = L.hash_app_de_head()
+        self.assertRegex(linea, r"^HASH_APP 35 [0-9a-f]{64}$")
+        self.assertEqual(correr_script([str(RAIZ_REPO / "app")])[:2], (0, linea))
+
+
+def ctx_c4(c4_entrada="c4.txt", **args):
+    base = dict(rol=None, p0_nota=None, p0_revisado=True, c4_entrada=c4_entrada, portapapeles_sin_historial=True,
+                p4_anterior="p4.txt", p4_entrada="p4_relectura.txt")
+    base.update(args)
+    return SimpleNamespace(produccion=True, args=SimpleNamespace(**base), salida=SalidaFalsa(),
+                           conexion=lambda red, sitio="api": Falsa(), reloj=SimpleNamespace(ahora=lambda: 0.0))
+
+
+def parches_referencia_c4(pila, textos):
+    """Lo que C4 lee del PC y del disco, sustituido por literales."""
+    pila.enter_context(mock.patch.object(L, "confirmar_portapapeles", lambda c, leer=None: None))
+    pila.enter_context(mock.patch.object(L, "leer_bloque", lambda ruta: textos[ruta]))
+    pila.enter_context(mock.patch.object(L, "comprobar_control_hash_local", lambda: None))
+    pila.enter_context(mock.patch.object(L, "head_git", lambda: HEAD_C4))
+    pila.enter_context(mock.patch.object(L, "hash_app_de_head", lambda: "HASH_APP 35 " + HASH_C4))
+    pila.enter_context(mock.patch.object(L, "entrypoint_de_head", lambda: list(ENTRYPOINT_C4)))
+    pila.enter_context(mock.patch.object(L, "comando_api_compose", lambda: list(CMD_C4)))
+
+
+class C4EnRelecturaYP0(unittest.TestCase):
+    ANALISIS_P4 = {"veredicto": "PASA", "motivo": "x", "started_at": STARTED_C4, "restart_count": 0,
+                   "image": IMAGEN_C4, "formato_valido": False}
+
+    def relectura(self, c4):
+        ctx = ctx_c4()
+        with contextlib.ExitStack() as pila:
+            parches_referencia_c4(pila, {"p4.txt": "", "p4_relectura.txt": "", "c4.txt": c4})
+            pila.enter_context(mock.patch.object(L, "analizar_bloque_p4", lambda texto: dict(self.ANALISIS_P4)))
+            L.relectura_api(ctx)
+        return ctx
+
+    def test_relectura_api_con_c4_bueno_y_malo(self):
+        ctx = self.relectura(bloque_c4())
+        c4 = [x for x in ctx.salida.lineas if x.startswith("   C4: ")]
+        if len(c4) != 1:
+            self.fail(f"SIN CONCLUSION: el control no publica la linea C4: {ctx.salida.lineas}")
+        self.assertIn("   | CANARIO_C4_INICIO", ctx.salida.lineas)
+        self.assertIs(ctx.salida.resumen["c4_p6"]["ok"], True)
+        malos = {"C4: el HEAD del VPS no es el HEAD local": bloque_c4(head="HEAD " + "2" * 40),
+                 "C4: la linea API no es la de la relectura de P4 (StartedAt o RestartCount)":
+                     bloque_c4(api=f"API {STARTED_C4} 1 {IMAGEN_C4}"),
+                 "C4: bloque rechazado": bloque_c4(extra=("x",))}
+        for motivo, texto in malos.items():
+            with self.subTest(motivo), self.assertRaises(L.Parada) as e:
+                self.relectura(texto)
+            self.assertTrue(str(e.exception).startswith(motivo), str(e.exception))
+        # Sin --c4-entrada, también Parada.
+        with contextlib.ExitStack() as pila, self.assertRaises(L.Parada):
+            parches_referencia_c4(pila, {"p4.txt": "", "p4_relectura.txt": ""})
+            pila.enter_context(mock.patch.object(L, "analizar_bloque_p4", lambda texto: dict(self.ANALISIS_P4)))
+            L.relectura_api(ctx_c4(c4_entrada=None))
+
+    def p0(self, c4_entrada="c4.txt", texto=None):
+        ctx = ctx_c4(c4_entrada=c4_entrada, p0_nota="nota libre \xf1")
+        with contextlib.ExitStack() as pila:
+            parches_referencia_c4(pila, {"c4.txt": texto or bloque_c4()})
+            pila.enter_context(mock.patch.object(L, "abrir_prueba", lambda c, p: {"ips": {}, "a1": (0.0, 0.3)}))
+            pila.enter_context(mock.patch.object(L, "cerrar_prueba", lambda c, p, e: ((0.0, 0.3), "")))
+            pila.enter_context(mock.patch.object(L, "peticion", lambda *a, **k: {"estado": 200,
+                                                                                  "cuerpo": b'{"estado":"ok"}'}))
+            L.prueba_p0(ctx)
+        return ctx
+
+    def test_p0_rotulo_y_c4(self):
+        # Q4, control positivo: con un bloque válido, C4 no deja SIN CONCLUSION.
+        ctx = self.p0()
+        if ctx.salida.veredictos["P0"][0] != "HECHO":
+            self.fail(f"SIN CONCLUSION: el control no da HECHO: {ctx.salida.veredictos}")
+        self.assertIn("   P0, nota del autor: nota libre ", ctx.salida.lineas)
+        self.assertFalse([x for x in ctx.salida.lineas if "Traefik, nota del autor" in x])
+        self.assertIn("   | CANARIO_C4_INICIO", ctx.salida.lineas)
+        # Sin --c4-entrada, o con un bloque que no coincide, SIN CONCLUSION con el motivo.
+        sin = self.p0(c4_entrada=None)
+        self.assertEqual(sin.salida.veredictos["P0"],
+                         ("SIN CONCLUSION", "C4: falta --c4-entrada (el bloque C4 recien leido del VPS)"))
+        otro = self.p0(texto=bloque_c4(porcelana="PORCELANA_BYTES 3"))
+        self.assertEqual(otro.salida.veredictos["P0"],
+                         ("SIN CONCLUSION", "C4: el arbol del VPS no esta limpio (PORCELANA_BYTES 3)"))
+
+    def test_c4_entrada_en_argumentos(self):
+        self.assertEqual(L.analizar_argumentos(["--prueba", "p6", "--c4-entrada", "x.txt"]).c4_entrada, "x.txt")
+        self.assertIsNone(L.analizar_argumentos(["--prueba", "p6"]).c4_entrada)
 
 
 if __name__ == "__main__":

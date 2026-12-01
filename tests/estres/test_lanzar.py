@@ -4296,6 +4296,11 @@ class EventosPorRepeticion(unittest.TestCase):
 
 
 class LineasDeL3bB(unittest.TestCase):
+    # El literal HISTÓRICO de E17 (el de antes de A2, escrito aquí).
+    HISTORICO_E17 = ("L3b-b: PASA con B2 cumplido: en este montaje (IPv4, 102,04/s, 300 s) las víctimas no se "
+                     "degradaron; no se da cifra de coste (E15); no cierra threat-model §8 l.760-764, que sigue "
+                     "ABIERTA; la diferencia con L2 se explica en el informe")
+
     def test_pasa_con_b2_sin_cifra_de_ips_y_e17_intacto(self):
         esperado = ("L3b-b: PASA con B2 cumplido: en este montaje (IPv4, 102,04/s, 300 s) las víctimas no se degradaron; "
                     "no se da cifra de coste (E15); por sí sola no cierra threat-model §8, \"Agotar los hilos de la "
@@ -4304,20 +4309,26 @@ class LineasDeL3bB(unittest.TestCase):
         self.assertEqual(L.linea_l3b_b("PASA", [], True), esperado)
         self.assertEqual(L.LINEA_L3B_B_PASA, esperado)
         self.assertNotIn("3402", L.LINEA_L3B_B_PASA)
-        # El literal HISTÓRICO de E17 (el de antes de A2, escrito aquí) sigue en
-        # el informe, que no se toca, y ya no es el de la salida.
-        historico = ("L3b-b: PASA con B2 cumplido: en este montaje (IPv4, 102,04/s, 300 s) las víctimas no se degradaron; "
-                     "no se da cifra de coste (E15); no cierra threat-model §8 l.760-764, que sigue ABIERTA; la "
-                     "diferencia con L2 se explica en el informe")
-        self.assertNotEqual(L.LINEA_L3B_B_PASA, historico)
-        docs = pathlib.Path(__file__).resolve().parents[2] / "docs" / "informe-pruebas.md"
-        # La copia puede traer un docs/ anterior a E17: solo se compara si el texto ya la tiene.
-        if docs.is_file() and "**E17." in docs.read_text(encoding="utf-8"):
-            self.assertIn(historico, docs.read_text(encoding="utf-8"))
+        # El literal histórico de E17 ya no es el de la salida (que siga en el
+        # informe lo vigila test_literal_historico_de_e17_sigue_en_el_informe).
+        self.assertNotEqual(L.LINEA_L3B_B_PASA, self.HISTORICO_E17)
         # Con SIN CONCLUSION, o con PASA sin B2, no hay linea propia.
         self.assertIsNone(L.linea_l3b_b("SIN CONCLUSION", ["x"], True))
         self.assertIsNone(L.linea_l3b_b("PASA", [], False))
         self.assertIsNone(L.linea_l3b_b("PASA", [], None))
+
+    def test_literal_historico_de_e17_sigue_en_el_informe(self):
+        # (e) sin silencio: si falta el informe o E17, el literal histórico no se
+        # vigila, y eso no puede pasar en silencio.
+        docs = pathlib.Path(__file__).resolve().parents[2] / "docs" / "informe-pruebas.md"
+        texto = docs.read_text(encoding="utf-8") if docs.is_file() else ""
+        if "**E17." not in texto:
+            self.fail("SIN CONCLUSION: docs/informe-pruebas.md no esta o no tiene E17: "
+                      "el literal historico no se vigila")
+        self.assertIn(self.HISTORICO_E17, texto)
+        # Control: una variante con otra conclusión no está, así que el assertIn
+        # de arriba no casaría con cualquier texto.
+        self.assertNotIn(self.HISTORICO_E17.replace("que sigue ABIERTA", "que queda CERRADA"), texto)
 
     def test_falla_del_oraculo_y_falla_por_muerte(self):
         self.assertEqual(L.linea_l3b_b("FALLA", ["p95 degradado"], True), L.LINEA_L3B_B_FALLA)
@@ -4509,6 +4520,9 @@ class ParadaEnCurso(unittest.TestCase):
 
         parches = [mock.patch.object(sys, "argv", argv),
                    mock.patch.object(L, "estado_git", lambda: []),
+                   mock.patch.object(L, "head_repo", lambda: "a" * 40),
+                   mock.patch.object(L, "ignorados_git", lambda: []),
+                   mock.patch.object(L, "etiquetas_git", lambda: ["H app/a.py"]),
                    mock.patch.object(L, "comprobaciones_previas", lambda: None),
                    mock.patch.object(L, "leer_topologia", lambda: [(0, 1)]),
                    mock.patch.object(L, "elegir_cpus", lambda hermanas: ([0], [1], "texto", False)),
@@ -7647,6 +7661,218 @@ class M1Informativo(GuardaSinProcesos, unittest.TestCase):
         for modo in ("l7", "pico"):
             self.assertEqual(self.lineas_repeticion(modo, False), [], modo)
         self.assertIn("linea_m1_repeticion(", inspect.getsource(L.analizar_repeticion_fases))
+
+
+class H4ConHuecos(unittest.TestCase):
+    """O1 de la tanda 4b: H4 usa cpu_api_en_carga, con la regla de cobertura
+    de M1. Fase "carga" de L7 con t0 = 1000: [1150; 1270] en hora de la VM;
+    desfase 0,5 s. Las muestras van a un stats_pila.txt temporal real."""
+
+    T0, DESFASE = 1000.0, 0.5
+
+    def escribir(self, d, muestras):
+        # Formato de docker stats del lanzador: marca del host, tabulador y JSON.
+        ruta = pathlib.Path(d) / "stats_pila.txt"
+        ruta.write_text("".join(f"{t + self.DESFASE}\t" + json.dumps({"Name": "canario_estres-api-1",
+                                                                         "CPUPerc": f"{c:.2f}%"}) + "\n"
+                                for t, c in muestras), encoding="utf-8", newline="\n")
+        return ruta
+
+    @staticmethod
+    def cada_2_s(desde, hasta, cpu=95.0):
+        return [(desde + 2 * i, cpu) for i in range(int(round((hasta - desde) / 2)) + 1)]
+
+    def cpu(self, d, muestras):
+        return L.cpu_api_en_carga(self.escribir(d, muestras), self.DESFASE, self.T0, L.fases_de("l7"))
+
+    def test_hueco_de_10_s_vale_y_de_10_1_s_no(self):
+        with tempfile.TemporaryDirectory() as d:
+            # Control y frontera: un hueco de 10,0 s da la media.
+            cpu, huecos = self.cpu(d, self.cada_2_s(1150.0, 1200.0) + self.cada_2_s(1210.0, 1270.0))
+            if cpu is None or abs(cpu - 95.0) > 1e-9 or huecos:
+                self.fail(f"SIN CONCLUSION: el control con un hueco de 10,0 s no da 95,0 ({cpu}, {huecos})")
+            cpu, huecos = self.cpu(d, self.cada_2_s(1150.0, 1200.0) + [(1210.1, 95.0)]
+                                   + self.cada_2_s(1212.0, 1270.0))
+        self.assertIsNone(cpu)
+        linea = L.linea_h4_repeticion(2, ("FALLA", []), {"cpu_api": cpu, "huecos_h4": huecos})
+        self.assertIn("repeticion 2, h4 (informacion): SIN CONCLUSION", linea)
+        self.assertIn("hueco de docker stats: 10.1 s", linea)
+        # Control: sin hueco, la línea no habla de huecos.
+        self.assertNotIn("hueco", L.linea_h4_repeticion(2, ("FALLA", []), {"cpu_api": 95.0, "huecos_h4": []}))
+
+    def test_sin_huecos_la_misma_media_que_cpu_en_ventana(self):
+        muestras = [(1150.0 + 2 * i, 90.0 if i % 2 == 0 else 100.0) for i in range(61)]
+        with tempfile.TemporaryDirectory() as d:
+            cpu, huecos = self.cpu(d, muestras)
+            ventana = L.cpu_en_ventana([pathlib.Path(d) / "stats_pila.txt"], self.DESFASE, 1150.0, 1270.0)
+        if cpu is None or huecos:
+            self.fail(f"SIN CONCLUSION: sin huecos no hay CPU ({cpu}, {huecos})")
+        self.assertAlmostEqual(cpu, ventana["api"]["media"], places=9)
+
+    def test_analizar_l7_usa_la_regla_de_m1(self):
+        fuente = inspect.getsource(L.analizar_l7)
+        self.assertIn("cpu_api_en_carga(", fuente)
+        self.assertNotIn("cpu_en_ventana(", fuente)
+        self.assertIn('"huecos_h4": huecos_h4', fuente)
+
+
+class OrigenGitAlArrancar(unittest.TestCase):
+    """(a) y (b) de la tanda 4b: todos los modos imprimen el commit y exigen un
+    árbol que sea exactamente el commit antes de tocar Docker (PARADA); al
+    terminar, el mismo HEAD. Oráculos literales."""
+
+    HEAD = "a" * 40
+    LIMPIO = "   git status --porcelain vacio al arrancar; sin ignorados en app/ ni ficheros ocultos a git status"
+    MODOS = (["--hash"], ["--l1", "--t", "0.0196"], ["--l2", "--t", "0.0196"], ["--pico", "--t", "0.0196"],
+             ["--l3", "--t", "0.0196"], ["--l3b", "--t", "0.0196"], ["--l7", "--t", "0.0196"],
+             ["--d2", "--t", "0.0196"], ["--l5"], ["--l6"])
+    # Para la prueba de cableado, que reutiliza el montaje de ParadaEnCurso.
+    Fin = ParadaEnCurso.Fin
+    CAUSA = ParadaEnCurso.CAUSA
+
+    class Propia(Exception):
+        pass
+
+    def test_motivo_control_y_negativos(self):
+        if L.motivo_origen_git(self.HEAD, [], [], ["H app/a.py"]) is not None:
+            self.fail("SIN CONCLUSION: el control (todo limpio) da motivo")
+        casos = (
+            ((self.HEAD, ["?? nuevo.txt"], [], []),
+             "git status --porcelain no esta vacio: el arbol tiene que estar limpio para medir el commit " + self.HEAD
+             + " (1 rutas: ?? nuevo.txt)"),
+            ((self.HEAD, [" M app/personal.py"], [], []),
+             "git status --porcelain no esta vacio: el arbol tiene que estar limpio para medir el commit "),
+            ((None, [], [], []), "git rev-parse HEAD no da un commit: no se sabe que se mide"),
+            (("1", [], [], []), "git rev-parse HEAD no da un commit: no se sabe que se mide"),
+            (("a" * 39, [], [], []), "git rev-parse HEAD no da un commit: no se sabe que se mide"),
+            (("a" * 64, [], [], []), "git rev-parse HEAD no da un commit: no se sabe que se mide"),
+            ((self.HEAD, None, [], []), "git status --porcelain falla: no se sabe si el arbol esta limpio"),
+            ((self.HEAD, [], None, []), "git ls-files falla: no se sabe si la imagen sale del commit"),
+            ((self.HEAD, [], [], None), "git ls-files falla: no se sabe si la imagen sale del commit"),
+        )
+        for argumentos, prefijo in casos:
+            with self.subTest(argumentos=argumentos):
+                motivo = L.motivo_origen_git(*argumentos)
+                self.assertIsNotNone(motivo)
+                self.assertTrue(motivo.startswith(prefijo), motivo)
+
+    def test_h_a_ignorados_que_entran(self):
+        if L.ignorados_que_entran(["app/__pycache__/m.cpython-312.pyc"]) != []:
+            self.fail("SIN CONCLUSION: el control (__pycache__ y .pyc) da ruta")
+        for ruta in ("app/x.env", "app/data/y", "app/no__pycache__/z.py", "app/x.pyc.bak"):
+            with self.subTest(ruta=ruta):
+                self.assertEqual(L.ignorados_que_entran([ruta]), [ruta])
+        for ruta in ("app/x.env", "app/data/y"):
+            motivo = L.motivo_origen_git(self.HEAD, [], [ruta], ["H app/a.py"])
+            self.assertEqual(motivo, "hay ficheros ignorados por git en lo que copia la imagen (app/, "
+                                     f"requirements.txt): {ruta}: entrarian en la imagen sin estar en el commit")
+
+    def test_h_b_etiquetas_ocultas(self):
+        if L.etiquetas_ocultas(["H app/c.py"]) != []:
+            self.fail("SIN CONCLUSION: el control (etiqueta H) da linea")
+        for linea in ("h app/a.py", "S app/b.py"):
+            with self.subTest(linea=linea):
+                self.assertEqual(L.etiquetas_ocultas([linea]), [linea])
+                self.assertEqual(L.motivo_origen_git(self.HEAD, [], [], [linea]),
+                                 f"git ls-files -v marca ficheros con assume-unchanged o skip-worktree: {linea}: "
+                                 "git status no veria sus cambios")
+
+    def test_lecturas_de_git_con_sus_argumentos(self):
+        casos = ((L.estado_git, ["status", "--porcelain", "-uall"]),
+                 (L.ignorados_git, ["ls-files", "--others", "--ignored", "--exclude-standard", "--", "app",
+                                    "requirements.txt"]),
+                 (L.etiquetas_git, ["ls-files", "-v"]),
+                 (L.head_repo, ["rev-parse", "HEAD"]))
+        for funcion, resto in casos:
+            with self.subTest(funcion=funcion.__name__):
+                vistas = []
+
+                def bien(args, timeout=900):
+                    vistas.append(list(args))
+                    return L.R(0, "H app/a.py\n", "")
+                with mock.patch.object(L, "ejecutar", bien):
+                    if funcion() is None:
+                        self.fail(f"SIN CONCLUSION: {funcion.__name__} con rc 0 da None")
+                self.assertEqual(vistas, [["git", "-C", str(L.RAIZ), *resto]])
+                with mock.patch.object(L, "ejecutar", lambda args, timeout=900: L.R(128, "", "fatal")):
+                    self.assertIsNone(funcion())
+
+    def main_hasta_docker(self, argv, porcelana, ignorados, etiquetas, previas):
+        lineas = []
+
+        def fin():
+            raise self.Fin()
+        with contextlib.ExitStack() as pila:
+            for parche in (mock.patch.object(sys, "argv", ["lanzar.py", *argv]),
+                           mock.patch.object(L, "p", lineas.append),
+                           mock.patch.object(L, "terminar_con_parada", fin),
+                           mock.patch.object(L, "estado_git", lambda: porcelana),
+                           mock.patch.object(L, "head_repo", lambda: self.HEAD),
+                           mock.patch.object(L, "ignorados_git", lambda: ignorados),
+                           mock.patch.object(L, "etiquetas_git", lambda: etiquetas),
+                           mock.patch.object(L, "comprobaciones_previas", previas)):
+                pila.enter_context(parche)
+            try:
+                L.main()
+            except (self.Fin, self.Propia):
+                pass
+        return lineas
+
+    def test_main_en_los_10_modos(self):
+        def no_docker():
+            self.fail("toca Docker antes de la PARADA")
+
+        def propia():
+            raise self.Propia()
+        negativos = ((["?? nuevo.txt"], [], ["H app/a.py"], "PARADA: git status --porcelain no esta vacio"),
+                     ([], ["app/x.env"], ["H app/a.py"], "PARADA: hay ficheros ignorados por git"),
+                     ([], [], ["h app/a.py"], "PARADA: git ls-files -v marca ficheros"))
+        for argv in self.MODOS:
+            with self.subTest(argv=argv):
+                # Control: todo limpio, main llega a comprobaciones_previas.
+                lineas = self.main_hasta_docker(argv, [], [], ["H app/a.py"], propia)
+                if self.LIMPIO not in lineas:
+                    self.fail(f"SIN CONCLUSION: el control de {argv} no llega a la linea de arbol limpio: {lineas}")
+                self.assertIn("=== commit: " + self.HEAD, lineas)
+                for porcelana, ignorados, etiquetas, prefijo in negativos:
+                    lineas = self.main_hasta_docker(argv, porcelana, ignorados, etiquetas, no_docker)
+                    self.assertIn("=== commit: " + self.HEAD, lineas)
+                    self.assertTrue([x for x in lineas if x.startswith(prefijo)], (prefijo, lineas))
+                    self.assertNotIn(self.LIMPIO, lineas)
+
+    def test_comparar_head(self):
+        if L.comparar_head("a" * 40, "a" * 40) != ("PASA", "el commit no cambia durante la prueba (" + "a" * 40 + ")"):
+            self.fail("SIN CONCLUSION: el control (mismo HEAD) no da PASA")
+        self.assertEqual(L.comparar_head("a" * 40, "b" * 40),
+                         ("FALLA", "el commit cambia durante la prueba: " + "a" * 40 + " -> " + "b" * 40))
+        self.assertEqual(L.comparar_head("a" * 40, None), ("SIN CONCLUSION", "no se pudo leer el commit al terminar"))
+
+    def lineas_main_l1(self, heads):
+        """main de --l1 con todo lo de Docker simulado (montaje de ParadaEnCurso)
+        y head_repo dando `heads` en orden."""
+        with tempfile.TemporaryDirectory() as d, contextlib.ExitStack() as pila:
+            e = types.SimpleNamespace(raiz=pathlib.Path(d))
+            ParadaEnCurso.montar(self, pila, e, escanear=lambda: ("PASA", "anti-fuga sin hallazgos"),
+                                 limpiar=lambda: None)
+            ParadaEnCurso.montar_main(self, pila, e, ["lanzar.py", "--l1", "--t", "0.0196", "--repeticiones", "1"],
+                                      lambda *a: None)
+            pila.enter_context(mock.patch.object(L, "head_repo", side_effect=list(heads)))
+            with self.assertRaises(self.Fin):
+                L.main()
+        return e.orden
+
+    def test_cableado_de_comparar_head_en_el_finally(self):
+        control = self.lineas_main_l1(["a" * 40, "a" * 40])
+        if "PASA  el commit no cambia durante la prueba (" + "a" * 40 + ")" not in control:
+            self.fail(f"SIN CONCLUSION: el control (mismo HEAD) no imprime la linea PASA: {control}")
+        lineas = self.lineas_main_l1(["a" * 40, "b" * 40])
+        self.assertIn("FALLA el commit cambia durante la prueba: " + "a" * 40 + " -> " + "b" * 40, lineas)
+
+    def test_repo_real_da_un_commit(self):
+        head = L.head_repo()
+        if head is None:
+            self.fail("SIN CONCLUSION: git no disponible")
+        self.assertTrue(L.PATRON_HEAD.fullmatch(head), head)
 
 
 if __name__ == "__main__":

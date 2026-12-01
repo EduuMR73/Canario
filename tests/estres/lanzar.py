@@ -577,9 +577,9 @@ def terminar_con_parada():
 
 
 def estado_git():
-    """Líneas de "git status --short -uall", o None si git no está disponible o falla."""
+    """Líneas de "git status --porcelain -uall", o None si git no está disponible o falla."""
     try:
-        r = ejecutar(["git", "-C", str(RAIZ), "status", "--short", "-uall"], timeout=60)
+        r = ejecutar(["git", "-C", str(RAIZ), "status", "--porcelain", "-uall"], timeout=60)
     except (OSError, subprocess.SubprocessError):
         return None
     if r.rc != 0:
@@ -5644,7 +5644,9 @@ UMBRAL_M1_CPU = 180.0
 # INUNDACIÓN de L2 (120 s), así que ningún tramo sin medir pesa más que eso en
 # la media. Propio de M1: HUECO_MAXIMO_S (3,0 s) es del lector de cgroup. No
 # se encontró ninguna salida vieja de L2 o L3b con stats_pila.txt (ni en
-# %TEMP% ni en Documents) para citar el hueco observado de la API.
+# %TEMP% ni en Documents) para citar el hueco observado de la API. Vale para
+# M1 y H4 (decisión 3B; decisión 6 ratificada por seguridad para los dos):
+# es la única constante, sin copia, para que las dos reglas no diverjan.
 HUECO_MAXIMO_M1_S = 10.0
 TEXTO_M1_HALLAZGO = "hallazgo nuevo de CPU (M1)"
 FASE_M1 = {"l2": "la INUNDACION", "l3b-b": "el ATAQUE"}
@@ -5686,12 +5688,16 @@ def linea_h4_repeticion(rep, veredicto_l7, detalle):
     """La línea de H4 de una repetición (PY-4). veredicto_l7 es (veredicto,
     motivos) de L7 en esa repetición, ya con comun (generador, vigilancia,
     cruce de las 00:00), la validez de la parte y las muertes; detalle, el de
-    la parte l7 (lleva cpu_api). Pura, para probarla sin Docker."""
-    cpu = detalle.get("cpu_api")
+    la parte l7 (lleva cpu_api y huecos_h4). Pura, para probarla sin Docker."""
+    cpu, huecos = detalle.get("cpu_api"), detalle.get("huecos_h4") or []
     por_muerte = MOTIVO_MUERTE in veredicto_l7[1]
     h4 = evaluar_h4(veredicto_l7[0], cpu, por_muerte)
+    medida = "sin medir" if cpu is None else f"{cpu:.0f} %"
+    if huecos:
+        # O1: el hueco se publica, como en M1, para que SIN CONCLUSION tenga su causa.
+        medida += f", {MOTIVO_HUECO_M1}: " + ", ".join(f"{b - a:.1f} s" for a, b in huecos)
     return (f"   repeticion {rep}, h4 (informacion): {h4} (CPU media de la API en la INUNDACION "
-            f"{'sin medir' if cpu is None else f'{cpu:.0f} %'}; l7 {veredicto_l7[0]})"
+            f"{medida}; l7 {veredicto_l7[0]})"
             + (f"; {TEXTO_H4_MUERTE}" if por_muerte else ""))
 
 
@@ -7577,10 +7583,9 @@ def analizar_l7(filas, datos, t0, fases, insuficientes, salida_rep, k6, stats_ru
     ok_inundacion = control_inundacion(n200)
     p("   inundacion de GET /salud: " + lineas_fase("INUNDACION", resumen_filas(inundacion, 200))
       + f"; control de que la inundacion existe (al menos {UMBRAL_INUNDACION_L7} respuestas 200): {ok_inundacion}")
-    cpu_api = None
-    if k6["desfase"] is not None:
-        cpu = cpu_en_ventana([stats_ruta], k6["desfase"], t0 + carga["desde_s"], t0 + carga["hasta_s"])
-        cpu_api = cpu.get("api", {}).get("media")
+    # O1: H4 usa la regla de cobertura de M1 (HUECO_MAXIMO_M1_S): una media de
+    # pocas muestras no se da por la de la INUNDACION.
+    cpu_api, huecos_h4 = cpu_api_en_carga(stats_ruta, k6["desfase"], t0, fases)
     # H4 de la repetición ya no se imprime aquí (B4, PY-4): aquí no se ven
     # comun ni las muertes. La imprime analizar_repeticion_fases con el
     # veredicto completo; esta función solo guarda cpu_api en el detalle.
@@ -7603,7 +7608,7 @@ def analizar_l7(filas, datos, t0, fases, insuficientes, salida_rep, k6, stats_ru
         comun.append(fallo("reloj de fases: " + texto))
     return {"l7": {"resultado": resultado, "validez": validez, "control_ataque": ok_inundacion,
                    "detalle": {"victimas": victimas, "inundacion_200": n200, "inundacion_ok": ok_inundacion,
-                               "cpu_api": cpu_api}}}, comun
+                               "cpu_api": cpu_api, "huecos_h4": huecos_h4}}}, comun
 
 
 def agregar_fases(modo, repeticiones, tamano_pedido, fallos_globales=(), controles=None):
@@ -8731,6 +8736,101 @@ def ejecutar_modo(modo, t, datos, salida, cpus_canario, cpus_k6, repeticiones, h
                 sinc(f"anti-fuga no completado: {type(e).__name__}: {e}")
 
 
+# --- origen de lo medido: el commit y su árbol (tanda 4b, (a) y (b)) ---------
+# Todos los modos construyen la imagen desde el árbol de trabajo (--build y
+# COPY app/ en el Dockerfile): si el árbol tiene cambios, lo medido no es el
+# commit que se publica. Por eso, antes de tocar Docker, se exige un árbol
+# limpio y se imprime el HEAD; al terminar se vuelve a leer el HEAD.
+# El repo es sha1; el mismo literal que tests/produccion/lanzar.py
+# (CopiasIgualesQueEstres vigila que sean iguales).
+PATRON_HEAD = re.compile(r"[0-9a-f]{40}")
+
+
+def head_repo():
+    """git rev-parse HEAD, o None si git no está disponible o falla."""
+    try:
+        r = ejecutar(["git", "-C", str(RAIZ), "rev-parse", "HEAD"], timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.rc != 0:
+        return None
+    return r.out.strip()
+
+
+def ignorados_git():
+    """Ficheros ignorados por git en lo que copia la imagen (app/ y
+    requirements.txt), o None si git falla. git status --porcelain no los
+    enseña, pero COPY app/ sí los mete en la imagen (H-a)."""
+    try:
+        r = ejecutar(["git", "-C", str(RAIZ), "ls-files", "--others", "--ignored", "--exclude-standard", "--",
+                      "app", "requirements.txt"], timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.rc != 0:
+        return None
+    return [linea.rstrip() for linea in r.out.splitlines() if linea.strip()]
+
+
+def etiquetas_git():
+    """Líneas de git ls-files -v, o None si git falla. Con assume-unchanged o
+    skip-worktree, git status no ve los cambios de un fichero (H-b)."""
+    try:
+        r = ejecutar(["git", "-C", str(RAIZ), "ls-files", "-v"], timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.rc != 0:
+        return None
+    return [linea.rstrip() for linea in r.out.splitlines() if linea.strip()]
+
+
+def ignorados_que_entran(lineas):
+    """Las rutas ignoradas que entrarían en la imagen. Solo se eximen las que
+    .dockerignore excluye y Python genera solo: un componente exactamente
+    __pycache__ o el sufijo .pyc. Pura."""
+    return [ruta for ruta in lineas if "__pycache__" not in ruta.split("/") and not ruta.endswith(".pyc")]
+
+
+def etiquetas_ocultas(lineas):
+    """Las líneas de git ls-files -v con la etiqueta en minúscula
+    (assume-unchanged) o "S" (skip-worktree). Pura."""
+    return [linea for linea in lineas if linea[:1].islower() or linea[:1] == "S"]
+
+
+def motivo_origen_git(head, lineas, ignorados, etiquetas):
+    """Motivo de PARADA si lo que se va a medir no es exactamente el commit
+    HEAD, o None. Pura: recibe lo leído de git (None si la lectura falló). El
+    orden importa: sin commit no se sabe que se mide; sin porcelana, no se sabe
+    si el árbol está limpio."""
+    if head is None or not PATRON_HEAD.fullmatch(head):
+        return "git rev-parse HEAD no da un commit: no se sabe que se mide"
+    if lineas is None:
+        return "git status --porcelain falla: no se sabe si el arbol esta limpio"
+    if lineas:
+        return (f"git status --porcelain no esta vacio: el arbol tiene que estar limpio para medir el commit {head} "
+                f"({len(lineas)} rutas: {', '.join(lineas[:10])})")
+    if ignorados is None or etiquetas is None:
+        return "git ls-files falla: no se sabe si la imagen sale del commit"
+    entran = ignorados_que_entran(ignorados)
+    if entran:
+        return (f"hay ficheros ignorados por git en lo que copia la imagen (app/, requirements.txt): "
+                f"{', '.join(entran[:10])}: entrarian en la imagen sin estar en el commit")
+    ocultas = etiquetas_ocultas(etiquetas)
+    if ocultas:
+        return (f"git ls-files -v marca ficheros con assume-unchanged o skip-worktree: {', '.join(ocultas[:10])}: "
+                f"git status no veria sus cambios")
+    return None
+
+
+def comparar_head(arranque, final):
+    """(veredicto, texto) de si el commit cambió durante la prueba. Pura. Un
+    HEAD que cambia y vuelve no se ve (H-c, declarado en la congelación)."""
+    if final is None:
+        return "SIN CONCLUSION", "no se pudo leer el commit al terminar"
+    if final == arranque:
+        return "PASA", f"el commit no cambia durante la prueba ({arranque})"
+    return "FALLA", f"el commit cambia durante la prueba: {arranque} -> {final}"
+
+
 def main():
     analizador = argparse.ArgumentParser(description="Prueba de estres L1 de Canario")
     modo = analizador.add_mutually_exclusive_group(required=True)
@@ -8795,6 +8895,17 @@ def main():
         terminar_con_parada()
 
     git_arranque = estado_git()
+    # (a) y (b), antes de tocar Docker: se imprime el commit y se exige que la
+    # imagen salga solo de él (árbol limpio, sin ignorados que copie la imagen
+    # y sin ficheros ocultos a git status). Si no, PARADA: la medida no sería
+    # la del commit publicado por construcción, y no se escribe nada en el repo.
+    head_arranque = head_repo()
+    p(f"=== commit: {head_arranque or 'sin leer'}")
+    motivo_git = motivo_origen_git(head_arranque, git_arranque, ignorados_git(), etiquetas_git())
+    if motivo_git is not None:
+        p(f"PARADA: {motivo_git}")
+        terminar_con_parada()
+    p("   git status --porcelain vacio al arrancar; sin ignorados en app/ ni ficheros ocultos a git status")
     # Precondiciones: si fallan, no se limpia nada (podrían ser recursos ajenos).
     comprobaciones_previas()
     try:
@@ -8882,6 +8993,9 @@ def main():
             if not iguales:
                 p(f"   al arrancar: {git_arranque}")
                 p(f"   al terminar: {git_final}")
+        # El mismo commit al terminar: un checkout o un commit a mitad de prueba
+        # mezclaría dos versiones en una sola medida.
+        emitir(*comparar_head(head_arranque, head_repo()))
         p(f"Salida (CSV y panel de k6, logs, docker stats, resultados): {salida}")
         if ACTUAL["ej"] is not None:
             # S7: el texto que acaba de salir por pantalla (PARADA, traceback,
