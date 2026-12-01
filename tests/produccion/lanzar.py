@@ -138,6 +138,11 @@ P5_P50_MS = 428.0
 P5_P95_MS = 634.4
 P5_MAX_MS = 961.7
 P6_P50_B_MAX_MS = 856.0          # 2 x P5_P50_MS, escrito como literal
+# P5 de control dentro de P6 (plan bloque 1 v4, §5.2): el p50 de B, medido la
+# misma noche justo antes de P6, no puede pasar de aquí. Literal, no derivado
+# de P5_P50_MS (un oráculo derivado se movería con lo que mide); la congelación
+# solo exige el orden P5_P50_MS < P5_CONTROL_P50_MAX_MS <= P6_P50_B_MAX_MS.
+P5_CONTROL_P50_MAX_MS = 642.0    # plan §5.2, P5 de control; literal, no derivado
 HMAC_VECINAS = "210d0bba62fb47aca06fded4221abf56685b24cf31f2c17c84740b040abd16d2"  # HMAC-SHA256(sal, bytes del fichero de vecinas), en hexadecimal
 
 # ---------------------------------------------------------------------------
@@ -872,6 +877,52 @@ def veredicto_p5(filas, retraso_ok, retraso_texto, previstas=None):
                   f"{stats['n']} respuestas, {errores} errores"), stats
 
 
+def veredicto_control_p5(filas, retraso_ok, retraso_texto, previstas):
+    """P5 de control dentro de P6 (plan bloque 1, §2, con C1, C8 y C13).
+    Devuelve (ok, texto). Más estricto que veredicto_p5, que solo es su
+    primer filtro: P5 tolera hasta 10 sin respuesta y publica los 5xx, y aquí
+    cualquiera de los dos da no ok, porque el control tiene que decir que B
+    está como en la línea base, no que se pueda medir. Por eso se cuenta en
+    las filas y no se fía del texto de veredicto_p5:
+    * un solo estado 0 (la red móvil de B) o un 5xx: no ok (C13);
+    * un 429: no ok (el limitador ya tenía a B contado);
+    * cualquier respuesta que no sea el 404 literal de seguimiento (J3: lo
+      que se espera de un código inexistente): no ok, aunque sea rápida. Un
+      421, un 403 o un 200 dicen que la petición no llegó a la ruta que P6
+      mide (C1);
+    * el p50 por encima de P5_CONTROL_P50_MAX_MS: no ok. Se compara sin
+      redondear y se publica con 3 decimales (C8), para que el texto no
+      diga "642,0" de un p50 de 642,04 que no pasa."""
+    v, texto, stats = veredicto_p5(filas, retraso_ok, retraso_texto, previstas)
+    if v != PASA:
+        return False, f"P5 de control {v}: {texto}"
+    n429 = sum(1 for f in filas if f["estado"] == 429)
+    errores = sum(1 for f in filas if es_error(f["estado"]))
+    if n429 > 0 or errores > 0:
+        return False, f"P5 de control: {errores} errores (estado 0 o 5xx) y {n429} respuestas 429; se exige 0 y 0"
+    otras = sum(1 for f in filas if not es_404_literal(f))
+    if otras:
+        return False, f"P5 de control: {otras} de {len(filas)} respuestas no son el 404 literal de seguimiento"
+    if stats["p50"] > P5_CONTROL_P50_MAX_MS:
+        return False, f"P5 de control: p50 {stats['p50']:.3f} ms > {P5_CONTROL_P50_MAX_MS:.1f}"
+    return True, f"P5 de control: p50 {stats['p50']:.3f} ms <= {P5_CONTROL_P50_MAX_MS:.1f}, sin errores ni 429"
+
+
+def comprobar_inicio_p5_control(ahora_local, a1):
+    """Comprobación previa del P5 de control (plan bloque 1, §2.4): si P5 no
+    puede terminar dentro de la franja de inicio de P6, no se gastan sus
+    11 min. Parada si, con d_min, P5 acabaría (TOPE_P5_S) antes de las
+    22:00:00 UTC del servidor, o si, con d_max, P5 y su margen
+    (DURACION_ESTIMADA_S["p5"]) acabarían después de las 22:47:00. No decide
+    nada de P6: la que decide sigue siendo comprobar_franja_p6, justo antes
+    de P6. Pura."""
+    d_min, d_max = a1
+    if (ahora_local + d_min) % 86400 + TOPE_P5_S < P6_INICIO_MIN_S:
+        raise Parada("el P5 de control acabaria antes de las 22:00:00 UTC: P6 no podria empezar")
+    if (ahora_local + d_max) % 86400 + DURACION_ESTIMADA_S["p5"] > P6_INICIO_MAX_S:
+        raise Parada("el P5 de control acabaria despues de las 22:47:00 UTC: P6 no podria empezar")
+
+
 # --- P4 (Q-6, Q-7, QA3) ----------------------------------------------------------
 PATRON_MARCA = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z")
 PATRON_LINEA_API = re.compile(r"API (\S+) (\d+) (sha256:[0-9a-f]{64})")
@@ -1093,19 +1144,23 @@ def evaluar_sondas(historial, p95_base):
 
 def valores_congelados():
     return {"P5_P50_MS": P5_P50_MS, "P5_P95_MS": P5_P95_MS, "P5_MAX_MS": P5_MAX_MS,
-            "P6_P50_B_MAX_MS": P6_P50_B_MAX_MS, "HMAC_VECINAS": HMAC_VECINAS}
+            "P6_P50_B_MAX_MS": P6_P50_B_MAX_MS, "P5_CONTROL_P50_MAX_MS": P5_CONTROL_P50_MAX_MS,
+            "HMAC_VECINAS": HMAC_VECINAS}
 
 
 def comprobar_congelacion(valores=None):
     """P6 exige las constantes congeladas (plan §4, punto 1) y coherentes: las
     cifras con un decimal y P6_P50_B_MAX_MS exactamente 2 x P5_P50_MS (los dos
-    a 0,1 ms, como los imprime texto_congelacion). valores, solo para las
-    unitarias; por defecto, las constantes del módulo."""
+    a 0,1 ms, como los imprime texto_congelacion). El umbral del P5 de control
+    entre el p50 de P5 (excluido) y el de B en P6 (incluido): por debajo
+    rechazaría la propia línea base, y por encima aceptaría un B que P6 ya da
+    por degradado. valores, solo para las unitarias; por defecto, las
+    constantes del módulo."""
     v = valores_congelados() if valores is None else valores
     faltan = [n for n, x in v.items() if x is None]
     if faltan:
         raise Parada(f"P6 sin congelar: {sorted(faltan)} valen None (commit de congelacion con push antes de medir)")
-    for nombre in ("P5_P50_MS", "P5_P95_MS", "P5_MAX_MS", "P6_P50_B_MAX_MS"):
+    for nombre in ("P5_P50_MS", "P5_P95_MS", "P5_MAX_MS", "P6_P50_B_MAX_MS", "P5_CONTROL_P50_MAX_MS"):
         x = v[nombre]
         if isinstance(x, bool) or not isinstance(x, (int, float)) or x <= 0 or round(x, 1) != x:
             raise Parada(f"{nombre} tiene que ser un numero positivo con un decimal como mucho")
@@ -1113,6 +1168,8 @@ def comprobar_congelacion(valores=None):
         raise Parada("P6_P50_B_MAX_MS no es 2 x P5_P50_MS")
     if not (v["P5_P50_MS"] <= v["P5_P95_MS"] <= v["P5_MAX_MS"]):
         raise Parada("las cifras de P5 no cumplen p50 <= p95 <= max")
+    if not (v["P5_P50_MS"] < v["P5_CONTROL_P50_MAX_MS"] <= v["P6_P50_B_MAX_MS"]):
+        raise Parada("P5_CONTROL_P50_MAX_MS no cumple P5_P50_MS < control <= P6_P50_B_MAX_MS")
     if not isinstance(v["HMAC_VECINAS"], str) or re.fullmatch(r"[0-9a-f]{64}", v["HMAC_VECINAS"]) is None:
         raise Parada("HMAC_VECINAS tiene que ser 64 hexadecimales en minusculas")
     return True
@@ -1250,6 +1307,13 @@ def veredicto_p6(filas_a, filas_b, d_min, d_max, parada, descartes, retraso_ok, 
 # sentencias. Mecanismo: lista permitida LITERAL. Si alguien retoca una de
 # estas 9 sentencias, P3 da PARADA hasta que se actualice la lista: es
 # justo lo que se quiere vigilar.
+#
+# Supuesto declarado (plan tanda 4, C4): P3 lee el HEAD local (= origin/main y
+# árbol limpio por comprobar_push); que la imagen desplegada salga de ese HEAD
+# no lo comprueba nada: P4 y la relectura solo atan que la imagen no cambió
+# entre P4 y P6, no que imagen = HEAD. Lo cubre un paso manual de P0 (el
+# git rev-parse HEAD de la carpeta de construcción del VPS junto al ID de
+# docker image inspect de la imagen en marcha), sin código aquí.
 BASE_P3 = "5bd462a"
 # Las 9 sentencias que A2 (42cbd20) añadió a ciclo_de_vida, como fuente. Se
 # parsean dentro de un async def auxiliar (la 9 lleva await) y se comparan
@@ -1271,11 +1335,65 @@ MAMPARO_A2 = (
 # Sitio de cada huella: "cuerpo" (cuerpo de ciclo_de_vida, justo antes del
 # Try contenedor), "body" o "finalbody" de ese Try (app/principal.py:116).
 SITIO_MAMPARO = ("cuerpo", "body", "body", "body", "body", "body", "body", "body", "finalbody")
-# Lo que P6 no puede ver cambiado (plan §5, punto 2). Además, cualquier A
-# bajo app/ es PARADA: así se mecaniza "un módulo nuevo de log" (Q5).
-FICHEROS_PROHIBIDOS_P3 = ("app/rutas_denuncias.py", "app/denuncias.py", "app/bd.py", "app/frontera_http.py",
-                          "app/limitador.py", "app/validacion.py", "app/cripto.py", "Dockerfile",
-                          "requirements.txt", "docker-compose.yml", "compose.produccion.yaml")
+# Lista de PERMITIDOS (plan tanda 4, §1): antes era de prohibidos, y un
+# fichero que nadie había previsto (una plantilla, el proxy, un módulo
+# importado por las víctimas) pasaba sin que P3 lo viera. Ahora, desde
+# BASE_P3, solo se admite cualquier estado (A, M, D o T) bajo tests/ y docs/,
+# que no entran en la imagen de la API, y M sobre los 3 ficheros que A2
+# cambió y que P3 compara uno a uno. Cualquier otra ruta o estado, también la
+# raíz, CLAUDE.md o una ruta que git cite entre comillas, es PARADA.
+LIBRES_P3 = ("tests/", "docs/")
+COMPARADOS_P3 = ("app/personal.py", "app/principal.py", "app/rutas_personal.py")
+# app/rutas_personal.py: lo único que A2 (42cbd20) cambió fuera de la cabecera
+# son estas 3 rutas, que pasan a async def por el mamparo. Literales copiados
+# a mano de cbc31d4:app/rutas_personal.py (l.496-502, 549-563 y 620-627, con el
+# decorador) y comparados por ast.dump, sin posiciones: los comentarios no
+# cuentan. Si alguien retoca una, PARADA hasta revisar y actualizar el literal.
+NOMBRES_RUTAS_A2 = ("activar", "iniciar_sesion", "cambiar_contrasena")
+RUTAS_A2 = (
+    '''@router.post("/activacion")
+async def activar(datos: Activacion, peticion: Request):
+    estado = peticion.app.state
+    # Calcula un Argon2: por el mamparo (ver la cabecera).
+    pendiente = await personal.en_mamparo(estado, personal.activar, estado.pool, estado.claves, datos.token,
+                                          datos.contrasena)
+    return JSONResponse(content={"secreto_totp": pendiente.secreto_totp, "uri_totp": pendiente.uri_totp})
+''',
+    '''@router.post("/sesiones", status_code=201)
+async def iniciar_sesion(datos: Login, peticion: Request):
+    estado = peticion.app.state
+    dispositivo = datos.token_dispositivo
+    if peticion.state.navegador:
+        # En el navegador el dispositivo viaja en su cookie; en el cuerpo
+        # sería un segundo sitio del que leerlo.
+        if dispositivo is not None:
+            return _error(422)
+        dispositivo = peticion.state.cookies.get(COOKIE_DISPOSITIVO) or None
+    # Por el mamparo (ver la cabecera): un 503 por falta de turno sale aquí,
+    # antes de resolver la empresa y de reservar el intento.
+    acceso = await personal.en_mamparo(estado, personal.iniciar_sesion, estado.pool, estado.claves, datos.empresa,
+                                       datos.email, datos.contrasena, datos.codigo_totp, dispositivo)
+    return respuesta_con_tokens(peticion, acceso, 201)
+''',
+    '''@router.post("/contrasena")
+async def cambiar_contrasena(datos: CambioContrasena, peticion: Request, sesion: SesionPersonal):
+    estado = peticion.app.state
+    # Dos Argon2 (verificar la actual y crear la nueva) con un solo turno del
+    # mamparo: dentro van uno detrás de otro (ver la cabecera).
+    acceso = await personal.en_mamparo(estado, personal.cambiar_contrasena, estado.pool, estado.claves, sesion,
+                                       datos.contrasena_actual, datos.contrasena_nueva, datos.codigo_totp)
+    return respuesta_con_tokens(peticion, acceso)
+''',
+)
+# app/personal.py se fija por su blob de cbc31d4 (git rev-parse
+# cbc31d4:app/personal.py), no por ast: lo importan app/principal.py y
+# app/rutas_personal.py, e instalar_errores (app/rutas_personal.py:960-988)
+# instala manejadores GLOBALES de sus clases (Saturado da 503 en cualquier
+# ruta), así que un cambio en él puede tocar lo que P6 mide aunque P6 no pase
+# por el login. Un literal por ast serían ~170 líneas; el blob es más simple y
+# más estricto. Si cambia, PARADA hasta revisar y actualizar el literal (la
+# misma filosofía que MAMPARO_A2).
+BLOB_PERSONAL_P3 = "452d2fb078fc8397ded9b7a297de5240be9686f4"
 # Control positivo del comparador, en ejecución: un lifespan mínimo con las 9
 # en su sitio (tiene que dar igual) y el mismo con un else colado en la
 # sentencia 3 (el mutante de python-async, que tiene que dar distinto).
@@ -1335,6 +1453,83 @@ async def ciclo_de_vida(app):
             await resumen_saturacion.parar_tarea(tarea_resumen)
         pool.close()
 """
+# Control del comparador de app/rutas_personal.py, en ejecución como el de
+# principal.py: un módulo mínimo con su docstring, las 3 rutas (síncronas en
+# el viejo, las de A2 en el nuevo) y un instalar_errores de 2 líneas. El par
+# tiene que dar igual (cambian el docstring y las 3 rutas, nada más) y el
+# mutante, con una línea más en instalar_errores, distinto: si no, el
+# comparador no es de fiar y P3 da SIN CONCLUSION.
+CONTROL_RP_VIEJO = '''"""Rutas del personal. Las rutas son síncronas (def)."""
+from app import personal
+
+
+@router.post("/activacion")
+def activar(datos: Activacion, peticion: Request):
+    estado = peticion.app.state
+    pendiente = personal.activar(estado.pool, estado.claves, datos.token, datos.contrasena)
+    return JSONResponse(content={"secreto_totp": pendiente.secreto_totp, "uri_totp": pendiente.uri_totp})
+
+
+@router.post("/sesiones", status_code=201)
+def iniciar_sesion(datos: Login, peticion: Request):
+    estado = peticion.app.state
+    acceso = personal.iniciar_sesion(estado.pool, estado.claves, datos.empresa, datos.email, datos.contrasena,
+                                     datos.codigo_totp, None)
+    return respuesta_con_tokens(peticion, acceso, 201)
+
+
+@router.post("/contrasena")
+def cambiar_contrasena(datos: CambioContrasena, peticion: Request, sesion: SesionPersonal):
+    estado = peticion.app.state
+    return respuesta_con_tokens(peticion, personal.cambiar_contrasena(
+        estado.pool, estado.claves, sesion, datos.contrasena_actual, datos.contrasena_nueva, datos.codigo_totp))
+
+
+def instalar_errores(app):
+    app.add_exception_handler(personal.Saturado, _saturado)
+    app.add_exception_handler(personal.NoAutorizado, _no_autorizado)
+'''
+CONTROL_RP_NUEVO = '''"""Rutas del personal. Salvo las tres del mamparo, que son async def."""
+from app import personal
+
+
+@router.post("/activacion")
+async def activar(datos: Activacion, peticion: Request):
+    estado = peticion.app.state
+    pendiente = await personal.en_mamparo(estado, personal.activar, estado.pool, estado.claves, datos.token,
+                                          datos.contrasena)
+    return JSONResponse(content={"secreto_totp": pendiente.secreto_totp, "uri_totp": pendiente.uri_totp})
+
+
+@router.post("/sesiones", status_code=201)
+async def iniciar_sesion(datos: Login, peticion: Request):
+    estado = peticion.app.state
+    dispositivo = datos.token_dispositivo
+    if peticion.state.navegador:
+        if dispositivo is not None:
+            return _error(422)
+        dispositivo = peticion.state.cookies.get(COOKIE_DISPOSITIVO) or None
+    acceso = await personal.en_mamparo(estado, personal.iniciar_sesion, estado.pool, estado.claves, datos.empresa,
+                                       datos.email, datos.contrasena, datos.codigo_totp, dispositivo)
+    return respuesta_con_tokens(peticion, acceso, 201)
+
+
+@router.post("/contrasena")
+async def cambiar_contrasena(datos: CambioContrasena, peticion: Request, sesion: SesionPersonal):
+    estado = peticion.app.state
+    acceso = await personal.en_mamparo(estado, personal.cambiar_contrasena, estado.pool, estado.claves, sesion,
+                                       datos.contrasena_actual, datos.contrasena_nueva, datos.codigo_totp)
+    return respuesta_con_tokens(peticion, acceso)
+
+
+def instalar_errores(app):
+    app.add_exception_handler(personal.Saturado, _saturado)
+    app.add_exception_handler(personal.NoAutorizado, _no_autorizado)
+'''
+CONTROL_RP_ERRORES = CONTROL_RP_NUEVO.replace(
+    "    app.add_exception_handler(personal.NoAutorizado, _no_autorizado)\n",
+    "    app.add_exception_handler(personal.NoAutorizado, _no_autorizado)\n"
+    "    app.add_exception_handler(Exception, _no_autorizado)\n")
 
 
 def huellas_mamparo(sentencias=MAMPARO_A2):
@@ -1417,12 +1612,66 @@ def comparar_principal(viejo, nuevo, sentencias=MAMPARO_A2):
     return dentro, fuera, motivo or "solo cambian las 9 sentencias del mamparo, en su sitio"
 
 
+def _es_docstring(nodo):
+    return isinstance(nodo, ast.Expr) and isinstance(nodo.value, ast.Constant) and isinstance(nodo.value.value, str)
+
+
+def comparar_rutas_personal(viejo, nuevo, rutas=RUTAS_A2, nombres=NOMBRES_RUTAS_A2):
+    """P3 sobre dos fuentes de app/rutas_personal.py (plan tanda 4, §1).
+    Devuelve (igual, motivo). igual es True solo si:
+    * cada módulo tiene exactamente una definición de nivel superior con cada
+      nombre de las 3 rutas, síncrona en el viejo y async def en el nuevo;
+    * cada una del nuevo es, por ast.dump sin posiciones, su literal de A2;
+    * las 3 van en el mismo orden relativo en los dos módulos;
+    * y, cambiadas por ast.Pass() en su sitio en los dos y quitado el
+      docstring del módulo (solo body[0], y solo si es un docstring: la
+      cabecera de A2 no cambia la conducta), los dos módulos son iguales.
+    Lo último es lo que vigila instalar_errores, los imports y cualquier
+    ruta más: un cambio fuera de las 3 rutas de A2 es PARADA."""
+    try:
+        m_viejo, m_nuevo = ast.parse(viejo), ast.parse(nuevo)
+    except SyntaxError as error:
+        return False, f"no se puede parsear: {type(error).__name__}"
+    huellas = [ast.dump(ast.parse(texto).body[0]) for texto in rutas]
+    posiciones = {}
+    for etiqueta, modulo, tipo in (("viejo", m_viejo, ast.FunctionDef), ("nuevo", m_nuevo, ast.AsyncFunctionDef)):
+        posiciones[etiqueta] = []
+        for nombre in nombres:
+            indices = [i for i, n in enumerate(modulo.body)
+                       if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == nombre]
+            if len(indices) != 1:
+                return False, f"{etiqueta}: {len(indices)} definiciones de {nombre} (se espera 1)"
+            if type(modulo.body[indices[0]]) is not tipo:
+                return False, f"{etiqueta}: {nombre} no es {'def' if tipo is ast.FunctionDef else 'async def'}"
+            posiciones[etiqueta].append(indices[0])
+    for nombre, huella, i in zip(nombres, huellas, posiciones["nuevo"]):
+        if ast.dump(m_nuevo.body[i]) != huella:
+            return False, f"la ruta {nombre} no es la de A2"
+    # Con Pass en su sitio, dos rutas intercambiadas darían el mismo módulo:
+    # el orden se mira aparte.
+    orden_viejo = [n for _, n in sorted(zip(posiciones["viejo"], nombres))]
+    orden_nuevo = [n for _, n in sorted(zip(posiciones["nuevo"], nombres))]
+    if orden_viejo != orden_nuevo:
+        return False, "las 3 rutas de A2 cambian de orden"
+    for etiqueta, modulo in (("viejo", m_viejo), ("nuevo", m_nuevo)):
+        for i in posiciones[etiqueta]:
+            modulo.body[i] = ast.Pass()
+        if modulo.body and _es_docstring(modulo.body[0]):
+            modulo.body = modulo.body[1:]
+    if ast.dump(m_nuevo) != ast.dump(m_viejo):
+        return False, "rutas_personal cambia fuera de las 3 rutas de A2"
+    return True, "solo cambian las 3 rutas de A2 (y el docstring del modulo)"
+
+
 def ficheros_prohibidos(lineas):
     """Motivos de PARADA en la salida de git diff --name-status --no-renames
     (con --no-renames un renombrado sale como D + A, no hay R ni C). Lista
-    vacía si no hay ninguno. Cualquier estado (A, M, D o T) sobre un fichero
-    prohibido o bajo proxy/, cualquier A bajo app/ y cualquier línea con un
-    estado desconocido."""
+    vacía si no hay ninguno. Lista de permitidos (plan tanda 4, §1): cualquier
+    estado bajo LIBRES_P3 y solo M en COMPARADOS_P3. Comparación exacta: la
+    ruta es uno de los comparados o empieza por "tests/" o "docs/"
+    ("docsx/a" no vale). Una ruta que git cita entre comillas (caracteres
+    raros) no casa con nada y es PARADA. Una línea con un estado desconocido
+    también."""
     motivos = []
     for linea in lineas:
         if not linea.strip():
@@ -1432,10 +1681,11 @@ def ficheros_prohibidos(lineas):
             motivos.append(f"linea de git diff con un estado desconocido: {linea!r}")
             continue
         estado, ruta = partes
-        if ruta in FICHEROS_PROHIBIDOS_P3 or ruta.startswith("proxy/"):
-            motivos.append(f"{estado} {ruta}: fichero que P6 no puede ver cambiado")
-        elif estado == "A" and ruta.startswith("app/"):
-            motivos.append(f"A {ruta}: modulo nuevo en app/")
+        if ruta in COMPARADOS_P3:
+            if estado != "M":
+                motivos.append(f"{estado} {ruta}: solo se admite M")
+        elif not ruta.startswith(LIBRES_P3):
+            motivos.append(f"{estado} {ruta}: fuera de lo permitido desde {BASE_P3}")
     return motivos
 
 
@@ -1618,18 +1868,29 @@ def comprobar_push():
 
 
 def comprobar_diff_p6(git_=None):
-    """P3 previa de P6 (plan bloque 1, §5, punto 2). Parada si el diff desde
-    BASE_P3 toca lo prohibido o si app/principal.py cambia algo más que las
-    9 sentencias del mamparo. Compara las versiones de HEAD (git show), no el
-    árbol de trabajo: lo que se mide es lo commiteado. git() no lanza:
-    devuelve (rc, out, err), así que cada rc se mira aquí. git_ solo existe
-    para las unitarias. Devuelve el texto para la salida."""
+    """P3 previa de P6 (plan bloque 1, §5, punto 2, y plan tanda 4, §1).
+    Parada si el diff desde BASE_P3 sale de la lista de permitidos, si
+    app/principal.py cambia algo más que las 9 sentencias del mamparo, si
+    app/rutas_personal.py cambia algo más que las 3 rutas de A2 o si
+    app/personal.py no es el blob de cbc31d4. Compara las versiones de HEAD
+    (git show y git rev-parse), no el árbol de trabajo: lo que se mide es lo
+    commiteado. git() no lanza: devuelve (rc, out, err), así que cada rc se
+    mira aquí. git_ solo existe para las unitarias. Devuelve el texto para la
+    salida.
+
+    Supuesto declarado (C4): P3 lee el HEAD local (= origin/main y árbol
+    limpio por comprobar_push); que la imagen desplegada salga de ese HEAD no
+    lo comprueba nada: P4 y la relectura solo atan que la imagen no cambió
+    entre P4 y P6. Eso queda para el paso manual de P0."""
     git_ = git_ or git
-    # Control positivo en ejecución, antes de los reales: si el comparador no
-    # distingue el par literal, no es de fiar.
+    # Controles positivos en ejecución, antes de los reales: si un comparador
+    # no distingue su par literal, no es de fiar.
     igual = comparar_principal(CONTROL_P3_VIEJO, CONTROL_P3_NUEVO)[:2]
     distinto = comparar_principal(CONTROL_P3_VIEJO, CONTROL_P3_ELSE)[:2]
     if igual != (True, True) or distinto == (True, True):
+        raise Parada("SIN CONCLUSION del control de P3")
+    if (comparar_rutas_personal(CONTROL_RP_VIEJO, CONTROL_RP_NUEVO)[0] is not True
+            or comparar_rutas_personal(CONTROL_RP_VIEJO, CONTROL_RP_ERRORES)[0] is not False):
         raise Parada("SIN CONCLUSION del control de P3")
 
     def llamar(*args, vacio_es_fallo):
@@ -1645,13 +1906,22 @@ def comprobar_diff_p6(git_=None):
     diff = llamar("diff", "--name-status", "--no-renames", BASE_P3, "HEAD", vacio_es_fallo=False)
     motivos = ficheros_prohibidos(diff.splitlines())
     if motivos:
-        raise Parada(f"P3: el diff desde {BASE_P3} toca lo prohibido: {motivos[:5]}")
+        raise Parada(f"P3: el diff desde {BASE_P3} sale de lo permitido: {motivos[:5]}")
     viejo = llamar("show", f"{BASE_P3}:app/principal.py", vacio_es_fallo=True)
     nuevo = llamar("show", "HEAD:app/principal.py", vacio_es_fallo=True)
     dentro, fuera, motivo = comparar_principal(viejo, nuevo)
     if not (dentro and fuera):
         raise Parada(f"P3: app/principal.py: {motivo}")
-    return f"P3 previa: diff desde {BASE_P3} sin ficheros prohibidos; app/principal.py: {motivo}"
+    viejo_rp = llamar("show", f"{BASE_P3}:app/rutas_personal.py", vacio_es_fallo=True)
+    nuevo_rp = llamar("show", "HEAD:app/rutas_personal.py", vacio_es_fallo=True)
+    igual_rp, motivo_rp = comparar_rutas_personal(viejo_rp, nuevo_rp)
+    if not igual_rp:
+        raise Parada(f"P3: app/rutas_personal.py: {motivo_rp}")
+    blob = llamar("rev-parse", "HEAD:app/personal.py", vacio_es_fallo=True).strip()
+    if blob != BLOB_PERSONAL_P3:
+        raise Parada(f"P3: app/personal.py no es el blob de cbc31d4 ({BLOB_PERSONAL_P3}): revisar y actualizar")
+    return (f"P3 previa: diff desde {BASE_P3} dentro de lo permitido; app/principal.py: {motivo}; "
+            "rutas_personal: solo las 3 rutas de A2; personal.py: blob de cbc31d4")
 
 
 class ConexionFijada(http.client.HTTPSConnection):
@@ -2183,16 +2453,19 @@ def prueba_p3(ctx):
     ctx.salida.veredicto("P3", v, texto)
 
 
-def prueba_p5(ctx):
-    duracion = ctx.args.duracion_p5
-    if ctx.produccion and duracion != TOPE_P5_S:
-        raise Parada(f"en produccion P5 dura {TOPE_P5_S} s (las cifras se congelan para P6)")
-    if not 0 < duracion <= TOPE_P5_S:
-        raise Parada(f"--duracion-p5 entre 1 y {TOPE_P5_S} s")
-    validar_topes(TOPE_TASA_A, TOPE_DURACION_S, TOPE_PETICIONES_A, TOPE_EN_VUELO, tasa_b=1 / PERIODO_B_S)
+def medir_p5(ctx, duracion, control=False):
+    """La medida de P5, sin veredicto (plan tanda 4, §2): la usan prueba_p5 y
+    el P5 de control de P6, así que las dos miden exactamente igual. B a
+    0,5/s con reloj absoluto, A1 inicial y final, y las filas a la salida.
+    Con control=True, comprobar_inicio_p5_control va entre abrir_prueba("p5")
+    y la primera petición (C7): con el A1 ya medido y antes de gastar nada.
+    Devuelve None si abrir_prueba no da A1 (ya anotado como SIN CONCLUSION
+    de P5) o (filas, retraso_ok, retraso_texto, previstas, d, motivo)."""
     estado = abrir_prueba(ctx, "p5")
     if estado is None:
-        return
+        return None
+    if control:
+        comprobar_inicio_p5_control(ctx.reloj.ahora(), estado["a1"])
     con, filas, retrasos = ctx.conexion("B"), [], []
     t0 = ctx.reloj.ahora() + 1
     try:
@@ -2209,12 +2482,26 @@ def prueba_p5(ctx):
     d, motivo = cerrar_prueba(ctx, "p5", estado)
     for f in filas:
         ctx.salida.fila("p5", "B", RUTA_SEGUIMIENTO, f, d, VENTANA_SEGUIMIENTO_S, f["planeada"], f["real"])
+    retraso_ok, retraso_texto = control_retraso(retrasos)
+    return filas, retraso_ok, retraso_texto, int(duracion / PERIODO_B_S), d, motivo
+
+
+def prueba_p5(ctx):
+    duracion = ctx.args.duracion_p5
+    if ctx.produccion and duracion != TOPE_P5_S:
+        raise Parada(f"en produccion P5 dura {TOPE_P5_S} s (las cifras se congelan para P6)")
+    if not 0 < duracion <= TOPE_P5_S:
+        raise Parada(f"--duracion-p5 entre 1 y {TOPE_P5_S} s")
+    validar_topes(TOPE_TASA_A, TOPE_DURACION_S, TOPE_PETICIONES_A, TOPE_EN_VUELO, tasa_b=1 / PERIODO_B_S)
+    medida = medir_p5(ctx, duracion)
+    if medida is None:
+        return
+    filas, retraso_ok, retraso_texto, previstas, d, motivo = medida
     if d is None:
         ctx.salida.veredicto("P5", SIN_CONCLUSION, motivo)
         return
-    retraso_ok, retraso_texto = control_retraso(retrasos)
     ctx.salida.p(f"   retraso del planificador: {retraso_texto}")
-    v, texto, stats = veredicto_p5(filas, retraso_ok, retraso_texto, int(duracion / PERIODO_B_S))
+    v, texto, stats = veredicto_p5(filas, retraso_ok, retraso_texto, previstas)
     ctx.salida.resumen["p5"] = stats
     ctx.salida.veredicto("P5", v, texto)
     if v == PASA:
@@ -2566,9 +2853,44 @@ def prueba_p6(ctx):
     llegadas = construir_plan_a()
     validar_topes(TOPE_TASA_A, TOPE_DURACION_S, TOPE_PETICIONES_A, TOPE_EN_VUELO, 1 / PERIODO_B_S, PERIODO_SONDA_S)
     rol = ctx.args.rol
+    if rol == "a":
+        # C6, plan B (dos máquinas): el P5 de control lo mide el rol b, y los
+        # roles solo se sincronizan a mano (la --frontera-utc que acuerdan sus
+        # autores). Así que la única forma de que A no inunde con un B
+        # degradado es otro paso manual: el autor del rol a mira en la salida
+        # del rol b la línea "P5 de control: ..." con ok, y lo declara con
+        # --p5-control-b-revisado ANTES de lanzar el rol a. Sin la
+        # declaración, el rol a no arranca; y --combinar la vuelve a exigir.
+        if not ctx.args.p5_control_b_revisado:
+            raise Parada("rol a: falta --p5-control-b-revisado (el P5 de control del rol b tiene que haber "
+                         "terminado en ok antes de lanzar A)")
+        ctx.salida.resumen["p5_control_b_revisado"] = True
     vecinas = preparar_vecinas(ctx) if rol in (None, "a") else []
     if rol in (None, "a"):
         relectura_api(ctx)
+    # P5 de control (plan tanda 4, §2): en el mismo proceso, con el mismo HEAD
+    # (ya pasó comprobar_push) y justo antes de P6, no leído de un resumen.json
+    # previo, que sería editable. Es una foto de los ~11 min anteriores a P6,
+    # no una vigilancia durante P6 (C14); --franja-autorizada tiene que
+    # cubrir P5 y P6, y abrir_prueba("p5") ya lo comprueba para P5. Si no da
+    # ok, P6 es SIN CONCLUSION y A no inunda: se sale antes de abrir P6.
+    if rol in (None, "b"):
+        medida = medir_p5(ctx, TOPE_P5_S, control=True)
+        if medida is None:
+            ok, texto = False, "P5 de control: A1 inicial sin intervalo valido"
+        else:
+            filas_c, retraso_ok_c, retraso_texto_c, previstas_c, d_c, motivo_c = medida
+            if d_c is None:
+                ok, texto = False, f"P5 de control: {motivo_c}"
+            else:
+                ok, texto = veredicto_control_p5(filas_c, retraso_ok_c, retraso_texto_c, previstas_c)
+        ctx.salida.resumen["p5_control"] = {"ok": ok, "texto": texto}
+        if not ok:
+            ctx.salida.veredicto("P6", SIN_CONCLUSION, texto)
+            return
+        ctx.salida.p(f"   {texto}")
+    else:
+        ctx.salida.p("   P5 de control: lo mide el rol b")
     estado = abrir_prueba(ctx, "p6")
     if estado is None:
         return
@@ -2754,6 +3076,20 @@ def combinar(ctx):
         ctx.salida.veredicto("P1", v, texto + " (dos maquinas; B en la segunda mitad del minuto)")
     elif prueba == "p6":
         comprobar_congelacion()
+        # P5 de control (plan tanda 4, §2.5, y C6). --combinar confía en el
+        # resumen.json del rol b, como ya hace con sus filas y su A1: lo que
+        # comprueba aquí es que el control se midió y dio ok, no lo vuelve a
+        # medir. Y el rol a tiene que haber declarado que lo vio antes de
+        # lanzar su carga; sin esa declaración, P6 no concluye.
+        control_b = rb.get("p5_control") or {}
+        if control_b.get("ok") is not True:
+            ctx.salida.veredicto("P6", SIN_CONCLUSION, "P5 de control del rol b sin ok: "
+                                 + str(control_b.get("texto", "no consta en su resumen.json")) + " (dos maquinas)")
+            return
+        if ra.get("p5_control_b_revisado") is not True:
+            ctx.salida.veredicto("P6", SIN_CONCLUSION, "el rol a no declaro --p5-control-b-revisado: no consta que "
+                                 "A esperara al P5 de control del rol b (dos maquinas)")
+            return
         parada = ra.get("p6", {}).get("parada") or rb.get("p6", {}).get("parada")
         if parada is not None:
             # El instante de la parada se pasa también a hora del servidor.
@@ -2807,6 +3143,8 @@ def analizar_argumentos(argv=None):
     a.add_argument("--ips-b")
     a.add_argument("--p0-revisado", action="store_true")
     a.add_argument("--p0-nota")
+    a.add_argument("--p5-control-b-revisado", action="store_true",
+                   help="plan B, rol a de P6: el autor vio el P5 de control del rol b en ok antes de lanzar A")
     a.add_argument("--p4-entrada")
     a.add_argument("--p4-anterior")
     a.add_argument("--p4-control")

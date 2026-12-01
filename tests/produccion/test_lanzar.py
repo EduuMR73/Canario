@@ -10,6 +10,7 @@ no derivado de las constantes del lanzador. Cada comprobación negativa lleva
 su control positivo en la misma prueba.
 """
 import ast
+import contextlib
 import copy
 import datetime
 import json
@@ -601,7 +602,8 @@ class P6(unittest.TestCase):
         # Las cinco constantes sin rellenar se pasan como valores explícitos:
         # antes se leían las del módulo, y la prueba solo podía pasar antes del
         # commit de congelación.
-        vacias = dict.fromkeys(("P5_P50_MS", "P5_P95_MS", "P5_MAX_MS", "P6_P50_B_MAX_MS", "HMAC_VECINAS"))
+        vacias = dict.fromkeys(("P5_P50_MS", "P5_P95_MS", "P5_MAX_MS", "P6_P50_B_MAX_MS", "P5_CONTROL_P50_MAX_MS",
+                                "HMAC_VECINAS"))
         with self.assertRaises(L.Parada):
             L.comprobar_congelacion(vacias)
         self.assertEqual(L.verificar_congelacion(vacias)[0], "PARADA")
@@ -612,6 +614,7 @@ class P6(unittest.TestCase):
         # y verificar_congelacion las da por buenas.
         self.assertEqual(L.valores_congelados(), {
             "P5_P50_MS": 428.0, "P5_P95_MS": 634.4, "P5_MAX_MS": 961.7, "P6_P50_B_MAX_MS": 856.0,
+            "P5_CONTROL_P50_MAX_MS": 642.0,
             "HMAC_VECINAS": "210d0bba62fb47aca06fded4221abf56685b24cf31f2c17c84740b040abd16d2"})
         self.assertEqual(L.verificar_congelacion()[0], "PASA")
 
@@ -629,9 +632,18 @@ class Congelacion(unittest.TestCase):
 
     def valores(self, **cambios):
         v = {"P5_P50_MS": 41.3, "P5_P95_MS": 60.2, "P5_MAX_MS": 95.0, "P6_P50_B_MAX_MS": 82.6,
-             "HMAC_VECINAS": self.HMAC}
+             "P5_CONTROL_P50_MAX_MS": 62.0, "HMAC_VECINAS": self.HMAC}
         v.update(cambios)
         return v
+
+    def test_umbral_del_p5_de_control_entre_p5_y_p6(self):
+        # Control: 62,0 pasa, y 82,6 también (frontera incluida por arriba).
+        if L.verificar_congelacion(self.valores())[0] != "PASA":
+            self.fail("SIN CONCLUSION: los valores de control no pasan")
+        self.assertEqual(L.verificar_congelacion(self.valores(P5_CONTROL_P50_MAX_MS=82.6))[0], "PASA")
+        # 41,3 (igual a P5_P50_MS, excluido), 82,7 (por encima de P6) y None: PARADA.
+        for valor in (41.3, 82.7, None):
+            self.assertEqual(L.verificar_congelacion(self.valores(P5_CONTROL_P50_MAX_MS=valor))[0], "PARADA", valor)
 
     def test_texto_que_imprime_p5_es_coherente(self):
         texto = L.texto_congelacion({"p50": 41.26, "p95": 60.21, "max": 95.04})
@@ -698,6 +710,229 @@ class P5(unittest.TestCase):
             self.assertTrue(hilo_parada.is_alive())
         finally:
             colgado.set()
+
+
+def fila_p5(estado=404, ms=642.0, cuerpo=None):
+    if cuerpo is None:
+        cuerpo = C404 if estado == 404 else b""
+    return {"estado": estado, "ms": ms, "cuerpo": cuerpo, "cabeceras": {}}
+
+
+class P5DeControl(unittest.TestCase):
+    """veredicto_control_p5 (plan tanda 4, §2, con C1, C8 y C13): más estricto
+    que veredicto_p5. Oráculos literales: 642,0 ms y el 404 literal."""
+
+    def filas(self, n=300, ms=642.0, cambios=None):
+        filas = [fila_p5(ms=ms) for _ in range(n)]
+        for i, f in (cambios or {}).items():
+            filas[i] = f
+        return filas
+
+    def control(self, filas, retraso_ok=True):
+        # Control positivo antes de cada negativo: 300 x 404 literal a 642,0 ms
+        # (la frontera, incluida) da ok. Si no, SIN CONCLUSION.
+        ok, _ = L.veredicto_control_p5(self.filas(), True, "", 300)
+        if ok is not True:
+            self.fail("SIN CONCLUSION: el control positivo (300 x 404 a 642,0 ms) no da ok")
+        return L.veredicto_control_p5(filas, retraso_ok, "" if retraso_ok else "lento", 300)
+
+    def test_positivo_en_la_frontera(self):
+        self.assertEqual(self.control(self.filas()),
+                         (True, "P5 de control: p50 642.000 ms <= 642.0, sin errores ni 429"))
+
+    def test_p50_sin_redondear(self):
+        # C8: 642,04 no se redondea a 642,0, y el texto lo dice con 3 decimales.
+        self.assertEqual(self.control(self.filas(ms=642.04)), (False, "P5 de control: p50 642.040 ms > 642.0"))
+        self.assertFalse(self.control(self.filas(ms=642.1))[0])
+
+    def test_mas_estricto_que_p5(self):
+        un_503 = self.filas(cambios={5: fila_p5(503)})
+        v, _, stats = L.veredicto_p5(un_503, True, "", 300)
+        self.assertEqual((v, stats["errores"]), ("PASA", 1))
+        self.assertFalse(self.control(un_503)[0])
+        # C13: un solo estado 0 de la red móvil: veredicto_p5 da PASA y el control no.
+        un_0 = self.filas(cambios={5: fila_p5(0)})
+        self.assertEqual(L.veredicto_p5(un_0, True, "", 300)[0], "PASA")
+        self.assertFalse(self.control(un_0)[0])
+
+    def test_no_ok(self):
+        casos = {"un 429": self.filas(cambios={7: fila_p5(429, cuerpo=C429)}),
+                 "11 estados 0": self.filas(cambios={i: fila_p5(0) for i in range(11)}),
+                 "299 filas": self.filas(n=299)}
+        for nombre, filas in casos.items():
+            self.assertFalse(self.control(filas)[0], nombre)
+        self.assertFalse(self.control(self.filas(), retraso_ok=False)[0])
+
+    def test_solo_vale_el_404_literal(self):
+        # C1: una respuesta rápida que no es el 404 esperado (421, 403, 200 o
+        # un 404 con otro cuerpo) dice que no se midió la ruta de P6.
+        for nombre, f in (("421", fila_p5(421, ms=10.0)), ("403", fila_p5(403, ms=10.0)),
+                          ("200", fila_p5(200, ms=10.0)), ("404 sin el cuerpo literal", fila_p5(404, cuerpo=b"{}"))):
+            ok, texto = self.control(self.filas(cambios={3: f}))
+            self.assertEqual((ok, texto), (False, "P5 de control: 1 de 300 respuestas no son el 404 literal de "
+                                                  "seguimiento"), nombre)
+
+    def test_inicio_del_p5_de_control(self):
+        hora = DIA + 21 * 3600
+        # Control: a las 21:51 y a las 22:30 (hora del servidor) cabe.
+        L.comprobar_inicio_p5_control(hora + 51 * 60, (0.0, 0.0))
+        L.comprobar_inicio_p5_control(hora + 90 * 60, (0.0, 0.0))
+        for minutos in (48, 97):   # 21:48:00 (acaba antes de las 22:00) y 22:37 (pasa de las 22:47)
+            with self.assertRaises(L.Parada, msg=minutos):
+                L.comprobar_inicio_p5_control(hora + minutos * 60, (0.0, 0.0))
+
+
+class SalidaConLineas:
+    """Como SalidaFalsa, pero el veredicto también va a las líneas, como en Salida."""
+
+    def __init__(self):
+        self.lineas, self.filas, self.resumen, self.veredictos = [], [], {}, {}
+
+    def p(self, texto):
+        self.lineas.append(texto)
+
+    def veredicto(self, prueba, v, texto):
+        self.veredictos[prueba] = (v, texto)
+        self.p(f"{prueba} {v}: {texto}")
+
+    def fila(self, *args, **kwargs):
+        self.filas.append(args)
+
+
+class RelojQueAvanza:
+    """Reloj falso: dormir_hasta lleva la hora al instante pedido."""
+
+    def __init__(self, t):
+        self.t = t
+
+    def ahora(self):
+        return self.t
+
+    def dormir_hasta(self, instante, evento=None):
+        self.t = max(self.t, instante)
+        return True
+
+
+class P5EnP6(unittest.TestCase):
+    """prueba_p6 con el P5 de control (plan tanda 4, §2, C6, C7 y C9)."""
+
+    def ctx(self, rol=None, revisado=False, hora=DIA + 21 * 3600 + 51 * 60, duracion_p5=600):
+        args = SimpleNamespace(rol=rol, p5_control_b_revisado=revisado, duracion_p5=duracion_p5)
+        return SimpleNamespace(produccion=True, args=args, reloj=RelojQueAvanza(hora), salida=SalidaConLineas(),
+                               conexion=lambda red, sitio="api": Falsa())
+
+    def parches(self, pila, orden, medida=None, respuesta=None):
+        """Parchea lo que no es del P5 de control. Con medida, medir_p5 es
+        falsa; sin ella corre la real con peticion falsa (respuesta)."""
+        def abrir(c, prueba):
+            orden.append(prueba)
+            # P6 se queda en abrir_prueba (None, como un A1 sin intervalo).
+            return {"a1": (0.0, 0.3), "ips": {}, "inicio_local": 0} if prueba == "p5" else None
+
+        def peticion(con, reloj, metodo, ruta, cuerpo=None, cabeceras=(), **k):
+            orden.append("peticion")
+            return dict(respuesta, inicio=reloj.ahora(), fin=reloj.ahora() + 0.04)
+
+        pila.enter_context(mock.patch.object(L, "comprobar_congelacion", lambda: True))
+        pila.enter_context(mock.patch.object(L, "comprobar_diff_p6", lambda: orden.append("diff") or "P3 previa"))
+        pila.enter_context(mock.patch.object(L, "preparar_vecinas", lambda c: []))
+        pila.enter_context(mock.patch.object(L, "relectura_api", lambda c: orden.append("relectura")))
+        pila.enter_context(mock.patch.object(L, "abrir_prueba", abrir))
+        pila.enter_context(mock.patch.object(L, "cerrar_prueba", lambda c, p, e: ((0.0, 0.3), "")))
+        pila.enter_context(mock.patch.object(L, "peticion", peticion))
+        if medida is not None:
+            pila.enter_context(mock.patch.object(L, "medir_p5", lambda c, d, control=False:
+                                                 orden.append(("medir_p5", d, control)) or medida))
+
+    def medida(self, filas):
+        return filas, True, "retraso maximo 0.000 s", 300, (0.0, 0.3), ""
+
+    def test_control_no_ok_no_abre_p6(self):
+        ctx, orden = self.ctx(), []
+        with contextlib.ExitStack() as pila:
+            self.parches(pila, orden, self.medida([fila_p5()] * 299 + [fila_p5(503)]))
+            L.prueba_p6(ctx)
+        self.assertEqual(orden, ["diff", "relectura", ("medir_p5", 600, True)])
+        self.assertEqual(ctx.salida.veredictos["P6"][0], "SIN CONCLUSION")
+        self.assertIs(ctx.salida.resumen["p5_control"]["ok"], False)
+
+    def test_control_ok_abre_p6_en_orden(self):
+        ctx, orden = self.ctx(), []
+        with contextlib.ExitStack() as pila:
+            self.parches(pila, orden, self.medida([fila_p5()] * 300))
+            L.prueba_p6(ctx)
+        self.assertEqual(orden, ["diff", "relectura", ("medir_p5", 600, True), "p6"])
+        self.assertEqual(ctx.salida.resumen["p5_control"],
+                         {"ok": True, "texto": "P5 de control: p50 642.000 ms <= 642.0, sin errores ni 429"})
+
+    def test_roles(self):
+        # Rol a sin la declaración de C6: no arranca (antes de la relectura).
+        ctx, orden = self.ctx(rol="a"), []
+        with contextlib.ExitStack() as pila:
+            self.parches(pila, orden, self.medida([fila_p5()] * 300))
+            with self.assertRaises(L.Parada):
+                L.prueba_p6(ctx)
+        self.assertEqual(orden, ["diff"])
+        # Control: con ella, no mide P5 (lo mide el rol b) y lo deja en el resumen.
+        ctx, orden = self.ctx(rol="a", revisado=True), []
+        with contextlib.ExitStack() as pila:
+            self.parches(pila, orden, self.medida([fila_p5()] * 300))
+            L.prueba_p6(ctx)
+        self.assertEqual(orden, ["diff", "relectura", "p6"])
+        self.assertIn("   P5 de control: lo mide el rol b", ctx.salida.lineas)
+        self.assertIs(ctx.salida.resumen["p5_control_b_revisado"], True)
+        # Rol b: mide el control, sin relectura.
+        ctx, orden = self.ctx(rol="b"), []
+        with contextlib.ExitStack() as pila:
+            self.parches(pila, orden, self.medida([fila_p5()] * 300))
+            L.prueba_p6(ctx)
+        self.assertEqual(orden, ["diff", ("medir_p5", 600, True), "p6"])
+
+    def test_medir_p5_real_dentro_de_p6(self):
+        # C9: el control dentro de P6 no imprime la línea de la congelación.
+        ctx, orden = self.ctx(), []
+        with contextlib.ExitStack() as pila:
+            self.parches(pila, orden, respuesta=fila_p5(ms=40.0))
+            L.prueba_p6(ctx)
+        self.assertEqual(orden.count("peticion"), 300)
+        self.assertEqual(orden[-1], "p6")
+        self.assertIn("   P5 de control: p50 40.000 ms <= 642.0, sin errores ni 429", ctx.salida.lineas)
+        self.assertFalse([x for x in ctx.salida.lineas if "para el commit de congelacion" in x], ctx.salida.lineas)
+        self.assertNotIn("P5", ctx.salida.veredictos)
+        # C1: un 421 rápido en todas da no ok y P6 no se abre.
+        ctx, orden = self.ctx(), []
+        with contextlib.ExitStack() as pila:
+            self.parches(pila, orden, respuesta=fila_p5(421, ms=10.0))
+            L.prueba_p6(ctx)
+        self.assertNotIn("p6", orden)
+        self.assertEqual(ctx.salida.veredictos["P6"], ("SIN CONCLUSION", "P5 de control: 300 de 300 respuestas no "
+                                                                         "son el 404 literal de seguimiento"))
+
+    def test_la_comprobacion_previa_va_antes_de_la_primera_peticion(self):
+        # C7: a las 21:48 la comprobación da Parada después de abrir P5 y sin
+        # ninguna petición de B.
+        ctx, orden = self.ctx(hora=DIA + 21 * 3600 + 48 * 60), []
+        with contextlib.ExitStack() as pila:
+            self.parches(pila, orden, respuesta=fila_p5(ms=40.0))
+            with self.assertRaises(L.Parada):
+                L.prueba_p6(ctx)
+        self.assertEqual(orden, ["diff", "relectura", "p5"])
+
+    def test_prueba_p5_imprime_lo_mismo(self):
+        # C9: regresión de la extracción de medir_p5. Literales de la salida de
+        # prueba_p5 antes de extraerla (cbc31d4), con 10 llegadas de 40 ms.
+        ctx, orden = self.ctx(duracion_p5=20), []
+        ctx.produccion = False
+        with contextlib.ExitStack() as pila:
+            self.parches(pila, orden, respuesta=fila_p5(ms=40.0))
+            L.prueba_p5(ctx)
+        self.assertEqual(ctx.salida.lineas, [
+            "   retraso del planificador: retraso maximo 0.000 s; 0 de 10 por encima de 0.5 s",
+            "P5 PASA: p50 40.0 ms, p95 40.0 ms, max 40.0 ms, 10 respuestas, 0 errores",
+            "   para el commit de congelacion: P5_P50_MS = 40.0, P5_P95_MS = 40.0, P5_MAX_MS = 40.0, "
+            "P6_P50_B_MAX_MS = 80.0"])
+        self.assertEqual(len(ctx.salida.filas), 10)
+        self.assertEqual(orden, ["p5"] + ["peticion"] * 10)
 
 
 class IpPublica(unittest.TestCase):
@@ -977,6 +1212,50 @@ class RolesYCombinar(unittest.TestCase):
                 with self.assertRaises(L.Parada, msg=cambios):
                     L.combinar(self.preparar(pathlib.Path(d), **cambios))
 
+    def preparar_p6(self, d, control_b, revisado):
+        """P6 con dos roles: A con 60 x 404 y 10 x 429 en una ventana, B con 60
+        x 404 de 50 ms. control_b es el p5_control del resumen de b (o None
+        para que no conste) y revisado, la declaración del rol a (C6)."""
+        a = [r404(62.0 + i * 0.05) for i in range(60)] + [r429(66.0 + i * 0.05) for i in range(10)]
+        b = [dict(r404(62.0 + i * 0.4, red="B"), ms=50.0) for i in range(60)]
+        for nombre, filas in (("a", a), ("b", b)):
+            (d / nombre).mkdir()
+            resumen = {"head": "abc", "porcelana_vacia": True, "rol": nombre, "prueba": "p6",
+                       "filas_combinar": L.filas_para_combinar(filas, (0.0, 0.0)),
+                       "p6": {"parada": None}, "p6_rol": {"descartes": 0, "retraso_ok": True}}
+            if nombre == "b" and control_b is not None:
+                resumen["p5_control"] = control_b
+            if nombre == "a" and revisado:
+                resumen["p5_control_b_revisado"] = True
+            (d / nombre / "resumen.json").write_text(json.dumps(resumen), encoding="utf-8")
+        (d / "ips_a.txt").write_text("2026-11-25T22:00:00 p6 A 198.51.100.10\n", encoding="utf-8")
+        (d / "ips_b.txt").write_text("2026-11-25T22:00:00 p6 B 203.0.113.20\n", encoding="utf-8")
+        args = SimpleNamespace(combinar=(str(d / "a"), str(d / "b")), ips_a=str(d / "ips_a.txt"),
+                               ips_b=str(d / "ips_b.txt"), p0_revisado=True)
+        return SimpleNamespace(args=args, salida=SalidaFalsa(), patrones_fuga=[])
+
+    def test_combinar_p6_exige_el_p5_de_control_del_rol_b(self):
+        ok = {"ok": True, "texto": "P5 de control: p50 400.000 ms <= 642.0, sin errores ni 429"}
+        # Control positivo: con el control de b en ok y la declaración de a,
+        # el veredicto de siempre (PASA con estas filas).
+        with tempfile.TemporaryDirectory() as d:
+            ctx = self.preparar_p6(pathlib.Path(d), ok, True)
+            L.combinar(ctx)
+            if ctx.salida.veredictos.get("P6", ("",))[0] != "PASA":
+                self.fail(f"SIN CONCLUSION: el control positivo no da PASA: {ctx.salida.veredictos}")
+        casos = {"b sin p5_control": (None, True),
+                 "b con ok False": ({"ok": False, "texto": "P5 de control: p50 700.000 ms > 642.0"}, True),
+                 "a sin --p5-control-b-revisado": (ok, False)}
+        for nombre, (control_b, revisado) in casos.items():
+            with tempfile.TemporaryDirectory() as d:
+                ctx = self.preparar_p6(pathlib.Path(d), control_b, revisado)
+                L.combinar(ctx)
+                self.assertEqual(ctx.salida.veredictos["P6"][0], "SIN CONCLUSION", nombre)
+
+    def test_p5_control_b_revisado_en_argumentos(self):
+        self.assertTrue(L.analizar_argumentos(["--prueba", "p6", "--p5-control-b-revisado"]).p5_control_b_revisado)
+        self.assertFalse(L.analizar_argumentos(["--prueba", "p6"]).p5_control_b_revisado)
+
 
 class RespuestaFalsa:
     status = 413
@@ -1254,25 +1533,41 @@ class ComprobacionPreviaP3(unittest.TestCase):
         al_body = PRINCIPAL_NUEVO.replace(H9, "").replace("        yield\n", H9 + "        yield\n")
         self.assertFalse(self.comparar(al_body)[0])
 
-    def git_falso(self, diff=(0, "", ""), viejo=None, nuevo=None):
+    def git_falso(self, diff=(0, "", ""), **cambios):
+        """git falso enrutado por (orden, ruta). cambios sustituye la
+        respuesta de una ruta: principal_viejo, principal_nuevo, rutas_viejo,
+        rutas_nuevo o blob. Una llamada no prevista hace fallar la prueba."""
+        respuestas = {("show", "5bd462a:app/principal.py"): (0, PRINCIPAL_VIEJO, ""),
+                      ("show", "HEAD:app/principal.py"): (0, PRINCIPAL_NUEVO, ""),
+                      ("show", "5bd462a:app/rutas_personal.py"): (0, RUTAS_VIEJO, ""),
+                      ("show", "HEAD:app/rutas_personal.py"): (0, RUTAS_NUEVO, ""),
+                      ("rev-parse", "HEAD:app/personal.py"): (0, BLOB_PERSONAL + "\n", "")}
+        claves = {"principal_viejo": ("show", "5bd462a:app/principal.py"),
+                  "principal_nuevo": ("show", "HEAD:app/principal.py"),
+                  "rutas_viejo": ("show", "5bd462a:app/rutas_personal.py"),
+                  "rutas_nuevo": ("show", "HEAD:app/rutas_personal.py"),
+                  "blob": ("rev-parse", "HEAD:app/personal.py")}
+        for nombre, valor in cambios.items():
+            respuestas[claves[nombre]] = valor
         llamadas = []
 
         def git(*args):
             llamadas.append(args)
-            if args[0] == "diff":
+            if args == ("diff", "--name-status", "--no-renames", "5bd462a", "HEAD"):
                 return diff
-            if args[1].startswith("HEAD:"):
-                return nuevo if nuevo is not None else (0, PRINCIPAL_NUEVO, "")
-            return viejo if viejo is not None else (0, PRINCIPAL_VIEJO, "")
+            if args not in respuestas:
+                raise AssertionError(f"llamada a git no prevista: {args}")
+            return respuestas[args]
         return git, llamadas
 
     def test_diff_vacio_no_es_parada_y_show_vacio_si(self):
         git, llamadas = self.git_falso()
         self.assertIn("P3 previa", L.comprobar_diff_p6(git))
-        self.assertEqual(llamadas[0], ("diff", "--name-status", "--no-renames", "5bd462a", "HEAD"))
-        self.assertIn(("show", "5bd462a:app/principal.py"), llamadas)
-        self.assertIn(("show", "HEAD:app/principal.py"), llamadas)
-        git, _ = self.git_falso(nuevo=(0, "", ""))
+        self.assertEqual(llamadas, [("diff", "--name-status", "--no-renames", "5bd462a", "HEAD"),
+                                    ("show", "5bd462a:app/principal.py"), ("show", "HEAD:app/principal.py"),
+                                    ("show", "5bd462a:app/rutas_personal.py"), ("show", "HEAD:app/rutas_personal.py"),
+                                    ("rev-parse", "HEAD:app/personal.py")])
+        git, _ = self.git_falso(principal_nuevo=(0, "", ""))
         with self.assertRaises(L.Parada):
             L.comprobar_diff_p6(git)
 
@@ -1280,18 +1575,201 @@ class ComprobacionPreviaP3(unittest.TestCase):
         git, _ = self.git_falso(diff=(128, "", "fatal: bad revision"))
         with self.assertRaises(L.Parada):
             L.comprobar_diff_p6(git)
-        git, _ = self.git_falso(viejo=(128, "", "fatal: path"))
+        git, _ = self.git_falso(principal_viejo=(128, "", "fatal: path"))
         with self.assertRaises(L.Parada):
             L.comprobar_diff_p6(git)
         # Control: con rc 0 y el diff de los tres ficheros permitidos, no hay Parada.
         git, _ = self.git_falso(diff=(0, "M\tapp/personal.py\nM\tapp/principal.py\nM\tapp/rutas_personal.py\n", ""))
-        L.comprobar_diff_p6(git)
+        self.assertIn("P3 previa", L.comprobar_diff_p6(git))
+
+    def test_diff_rutas_personal_y_blob_con_el_falso(self):
+        # Control positivo: todo bien da el texto, con las dos partes nuevas.
+        git, _ = self.git_falso()
+        texto = L.comprobar_diff_p6(git)
+        if "P3 previa" not in texto:
+            self.fail("SIN CONCLUSION: el control con todo bien no da P3 previa")
+        self.assertIn("rutas_personal: solo las 3 rutas de A2; personal.py: blob de cbc31d4", texto)
+        casos = {
+            "diff con app/rutas_web.py": {"diff": (0, "M\tapp/rutas_web.py\n", "")},
+            "instalar_errores cambiado en HEAD": {"rutas_nuevo": (0, RUTAS_NUEVO.replace(LINEA_SATURADO, LINEA_SATURADO
+                                                                                          + LINEA_EXTRA), "")},
+            "blob distinto": {"blob": (0, "0" * 40 + "\n", "")},
+            "blob vacio": {"blob": (0, "", "")},
+            "show de rutas con rc 128": {"rutas_viejo": (128, "", "fatal: path")},
+            "show de rutas vacio": {"rutas_nuevo": (0, "", "")},
+        }
+        for nombre, cambios in casos.items():
+            git, _ = self.git_falso(**cambios)
+            with self.assertRaises(L.Parada, msg=nombre):
+                L.comprobar_diff_p6(git)
+
+    def test_diff_real_de_cbc31d4(self):
+        # Sobre el repo, con HEAD cambiado por cbc31d4 (el commit de A2 con el
+        # que se escribieron los literales): no tiene que dar Parada.
+        rc, _, _ = L.git("rev-parse", "--verify", "cbc31d4^{commit}")
+        if rc != 0:
+            self.fail("SIN CONCLUSION: git no disponible")
+        texto = L.comprobar_diff_p6(lambda *a: L.git(*[x.replace("HEAD", "cbc31d4") for x in a]))
+        self.assertIn("rutas_personal: solo las 3 rutas de A2", texto)
 
     def test_ficheros_prohibidos(self):
-        for linea in ("M\tapp/bd.py", "D\tapp/cripto.py", "A\tapp/registro_nuevo.py", "M\tproxy/x.caddy", "X\tfoo"):
+        for linea in ("M\tapp/rutas_web.py", "M\tapp/invisibles.py", "A\tapp/plantillas/x.html", "M\tdb/Dockerfile",
+                      "M\tdespliegue/traefik/canario.yml", "M\t.dockerignore", "M\tproxy/x", "M\tREADME.md",
+                      "M\tspa/x.ts", "D\tapp/personal.py", "T\tapp/principal.py", "A\tapp/nuevo.py", "M\tdocsx/a",
+                      'M\t"app/\\303\\261.py"', "M\tCLAUDE.md", "X\tfoo"):
             self.assertTrue(L.ficheros_prohibidos([linea]), linea)
+        self.assertEqual(L.ficheros_prohibidos(["D\tapp/personal.py"]), ["D app/personal.py: solo se admite M"])
+        self.assertEqual(L.ficheros_prohibidos(["M\tREADME.md"]),
+                         ["M README.md: fuera de lo permitido desde 5bd462a"])
         # Control: lo permitido no da motivos.
-        self.assertEqual(L.ficheros_prohibidos(["M\tapp/personal.py", "M\tdocs/x.md", ""]), [])
+        self.assertEqual(L.ficheros_prohibidos(["M\tapp/personal.py", "M\tapp/principal.py", "M\tapp/rutas_personal.py",
+                                                "M\tdocs/x.md", "A\ttests/estres/n.py", "D\ttests/x.py", ""]), [])
+
+
+# Fuentes mínimas literales de app/rutas_personal.py para P3 (copiadas a mano de
+# 5bd462a y cbc31d4, recortadas; no se leen del repo ni de L.RUTAS_A2).
+BLOB_PERSONAL = "452d2fb078fc8397ded9b7a297de5240be9686f4"
+LINEA_SATURADO = "    aplicacion.add_exception_handler(personal.Saturado, _manejador(503, MENSAJE_SATURADO))\n"
+LINEA_EXTRA = "    aplicacion.add_exception_handler(Exception, _manejador(500, MENSAJE_SATURADO))\n"
+RUTAS_COMUN = '''
+
+def yo(peticion: Request, sesion: SesionPersonal):
+    return JSONResponse(content={"email": sesion.email})
+
+
+def instalar_errores(aplicacion):
+    aplicacion.add_exception_handler(personal.CredencialesNoValidas, _manejador(401, MENSAJE_CREDENCIALES))
+''' + LINEA_SATURADO
+RUTAS_VIEJO = '''"""Rutas del personal.
+
+Las rutas son síncronas (def).
+"""
+import logging
+
+from app import personal
+
+
+@router.post("/activacion")
+def activar(datos: Activacion, peticion: Request):
+    estado = peticion.app.state
+    pendiente = personal.activar(estado.pool, estado.claves, datos.token, datos.contrasena)
+    return JSONResponse(content={"secreto_totp": pendiente.secreto_totp, "uri_totp": pendiente.uri_totp})
+
+
+@router.post("/sesiones", status_code=201)
+def iniciar_sesion(datos: Login, peticion: Request):
+    estado = peticion.app.state
+    dispositivo = datos.token_dispositivo
+    if peticion.state.navegador:
+        if dispositivo is not None:
+            return _error(422)
+        dispositivo = peticion.state.cookies.get(COOKIE_DISPOSITIVO) or None
+    acceso = personal.iniciar_sesion(estado.pool, estado.claves, datos.empresa, datos.email, datos.contrasena,
+                                     datos.codigo_totp, dispositivo)
+    return respuesta_con_tokens(peticion, acceso, 201)
+
+
+@router.post("/contrasena")
+def cambiar_contrasena(datos: CambioContrasena, peticion: Request, sesion: SesionPersonal):
+    estado = peticion.app.state
+    return respuesta_con_tokens(peticion, personal.cambiar_contrasena(
+        estado.pool, estado.claves, sesion, datos.contrasena_actual, datos.contrasena_nueva, datos.codigo_totp))
+''' + RUTAS_COMUN
+ACTIVAR_NUEVO = '''@router.post("/activacion")
+async def activar(datos: Activacion, peticion: Request):
+    estado = peticion.app.state
+    # Calcula un Argon2: por el mamparo (ver la cabecera).
+    pendiente = await personal.en_mamparo(estado, personal.activar, estado.pool, estado.claves, datos.token,
+                                          datos.contrasena)
+    return JSONResponse(content={"secreto_totp": pendiente.secreto_totp, "uri_totp": pendiente.uri_totp})
+'''
+SESION_NUEVO = '''@router.post("/sesiones", status_code=201)
+async def iniciar_sesion(datos: Login, peticion: Request):
+    estado = peticion.app.state
+    dispositivo = datos.token_dispositivo
+    if peticion.state.navegador:
+        # En el navegador el dispositivo viaja en su cookie; en el cuerpo
+        # sería un segundo sitio del que leerlo.
+        if dispositivo is not None:
+            return _error(422)
+        dispositivo = peticion.state.cookies.get(COOKIE_DISPOSITIVO) or None
+    # Por el mamparo (ver la cabecera): un 503 por falta de turno sale aquí,
+    # antes de resolver la empresa y de reservar el intento.
+    acceso = await personal.en_mamparo(estado, personal.iniciar_sesion, estado.pool, estado.claves, datos.empresa,
+                                       datos.email, datos.contrasena, datos.codigo_totp, dispositivo)
+    return respuesta_con_tokens(peticion, acceso, 201)
+'''
+RUTAS_NUEVO = '''"""Rutas del personal.
+
+Las rutas son síncronas (def). Salvo las tres que calculan un hash de
+contraseña, que pasan por el mamparo global del login.
+"""
+import logging
+
+from app import personal
+
+
+''' + ACTIVAR_NUEVO + '''
+
+''' + SESION_NUEVO + '''
+
+@router.post("/contrasena")
+async def cambiar_contrasena(datos: CambioContrasena, peticion: Request, sesion: SesionPersonal):
+    estado = peticion.app.state
+    # Dos Argon2 (verificar la actual y crear la nueva) con un solo turno del
+    # mamparo: dentro van uno detrás de otro (ver la cabecera).
+    acceso = await personal.en_mamparo(estado, personal.cambiar_contrasena, estado.pool, estado.claves, sesion,
+                                       datos.contrasena_actual, datos.contrasena_nueva, datos.codigo_totp)
+    return respuesta_con_tokens(peticion, acceso)
+''' + RUTAS_COMUN
+
+
+class ComparadorRutasPersonal(unittest.TestCase):
+    def comparar(self, nuevo):
+        # Control "igual": el par literal (cambian el docstring y las 3 rutas)
+        # da igual. Si no, el comparador no es de fiar: SIN CONCLUSION.
+        if L.comparar_rutas_personal(RUTAS_VIEJO, RUTAS_NUEVO)[0] is not True:
+            self.fail("SIN CONCLUSION: el par de control de rutas_personal no da igual")
+        return L.comparar_rutas_personal(RUTAS_VIEJO, nuevo)
+
+    def test_control_viejo_frente_a_nuevo(self):
+        self.assertEqual(self.comparar(RUTAS_NUEVO), (True, "solo cambian las 3 rutas de A2 (y el docstring del modulo)"))
+
+    def test_solo_el_docstring_cambiado_da_igual(self):
+        # Decisión documentada: la cabecera de A2 no cambia la conducta y no se vigila.
+        nuevo = RUTAS_NUEVO.replace("pasan por el mamparo global del login.", "pasan por otro sitio.")
+        self.assertNotEqual(nuevo, RUTAS_NUEVO)
+        self.assertTrue(self.comparar(nuevo)[0])
+
+    def test_cambios_que_dan_distinto(self):
+        mutantes = {
+            "instalar_errores con una linea mas": RUTAS_NUEVO.replace(LINEA_SATURADO, LINEA_SATURADO + LINEA_EXTRA),
+            "Saturado con 500": RUTAS_NUEVO.replace("_manejador(503, MENSAJE_SATURADO)",
+                                                    "_manejador(500, MENSAJE_SATURADO)"),
+            "iniciar_sesion sin en_mamparo": RUTAS_NUEVO.replace(
+                "acceso = await personal.en_mamparo(estado, personal.iniciar_sesion, estado.pool, estado.claves, "
+                "datos.empresa,", "acceso = await personal.iniciar_sesion(estado.pool, estado.claves, datos.empresa,"),
+            "dos rutas en otro orden": RUTAS_NUEVO.replace(ACTIVAR_NUEVO + "\n\n" + SESION_NUEVO,
+                                                           SESION_NUEVO + "\n\n" + ACTIVAR_NUEVO),
+            "un import arriba": RUTAS_NUEVO.replace("import logging\n", "import anyio\nimport logging\n"),
+            "una cuarta ruta pasada a async": RUTAS_NUEVO.replace("\ndef yo(", "\nasync def yo("),
+            "una ruta duplicada": RUTAS_NUEVO + "\n\n" + ACTIVAR_NUEVO,
+        }
+        for nombre, nuevo in mutantes.items():
+            self.assertNotEqual(nuevo, RUTAS_NUEVO, f"el mutante no cambia nada: {nombre}")
+            igual, motivo = self.comparar(nuevo)
+            self.assertFalse(igual, nombre)
+        self.assertEqual(self.comparar(mutantes["dos rutas en otro orden"])[1], "las 3 rutas de A2 cambian de orden")
+        self.assertEqual(self.comparar(mutantes["iniciar_sesion sin en_mamparo"])[1],
+                         "la ruta iniciar_sesion no es la de A2")
+        self.assertEqual(self.comparar(mutantes["instalar_errores con una linea mas"])[1],
+                         "rutas_personal cambia fuera de las 3 rutas de A2")
+
+    def test_literales_del_lanzador(self):
+        self.assertEqual(L.NOMBRES_RUTAS_A2, ("activar", "iniciar_sesion", "cambiar_contrasena"))
+        self.assertEqual(L.BLOB_PERSONAL_P3, BLOB_PERSONAL)
+        self.assertEqual(L.LIBRES_P3, ("tests/", "docs/"))
+        self.assertEqual(L.COMPARADOS_P3, ("app/personal.py", "app/principal.py", "app/rutas_personal.py"))
 
 
 if __name__ == "__main__":

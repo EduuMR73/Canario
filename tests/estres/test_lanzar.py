@@ -1926,9 +1926,11 @@ class AgregarFases(unittest.TestCase):
         # Con las victimas caidas y el ataque inexistente sigue siendo FALLA: B2 no rebaja una FALLA.
         self.assertEqual(L.agregar_fases("l3b", self.l3b(400, 100), 3)["l3b-b"][0], "FALLA")
 
-    def test_la_linea_de_l3b_b_es_la_literal_de_e15_y_no_hay_punto_de_politica(self):
-        self.assertEqual(L.LINEA_L3B_B_FALLA, "L3b-b: FALLA (esperada por el diseño; NO OK; misma amenaza que L2, "
-                                              "threat-model §8, ABIERTA)")
+    def test_la_linea_de_falla_de_l3b_b_con_a2_y_no_hay_punto_de_politica(self):
+        # Con el mamparo de A2 la FALLA ya no es la esperada de E15 (plan tanda 4, §4).
+        self.assertEqual(L.LINEA_L3B_B_FALLA, "L3b-b: FALLA (NO OK; con el mamparo de A2 el diseño ya no la espera; "
+                                              "threat-model §8, \"Agotar los hilos de la API con logins\", sigue "
+                                              "ABIERTA)")
         fuente = pathlib.Path(L.__file__).read_text(encoding="utf-8")
         # E15: L3b-b entra en el resultado global como cualquier otra parte; no hay interruptor.
         self.assertNotIn("L3B_B_CUENTA_PARA_GLOBAL", fuente)
@@ -3890,8 +3892,9 @@ class AnalisisSintetico(unittest.TestCase):
     def analizar_rep(self, modo, rep, eventos):
         """analizar_repeticion_fases sin CSV ni T0 (todas las partes SIN CONCLUSION) y
         con los eventos dados: solo interesa qué entra en comun."""
+        # d2 como en Ejecucion (False por defecto): M1 lo lee en L2 y L3b.
         ej = types.SimpleNamespace(eventos=types.SimpleNamespace(copia=lambda: list(eventos)), mantenimientos=[],
-                                   reinicios={})
+                                   reinicios={}, d2=False)
         k6 = {"registro": "", "codigo": 0, "oom": False, "sin_conclusion": [], "desfase": None,
               "motivo_desfase": "sin medir", "inicio_vm": None, "fin_vm": None, "k6_id": ID_K6}
         with tempfile.TemporaryDirectory() as d:
@@ -4293,17 +4296,24 @@ class EventosPorRepeticion(unittest.TestCase):
 
 
 class LineasDeL3bB(unittest.TestCase):
-    def test_pasa_con_b2_es_el_literal_de_e17_sin_cifra_de_ips(self):
+    def test_pasa_con_b2_sin_cifra_de_ips_y_e17_intacto(self):
         esperado = ("L3b-b: PASA con B2 cumplido: en este montaje (IPv4, 102,04/s, 300 s) las víctimas no se degradaron; "
-                    "no se da cifra de coste (E15); no cierra threat-model §8 l.760-764, que sigue ABIERTA; la "
-                    "diferencia con L2 se explica en el informe")
+                    "no se da cifra de coste (E15); por sí sola no cierra threat-model §8, \"Agotar los hilos de la "
+                    "API con logins\": la mitigación exige además L2 y L3b-b 3 de 3 PASA; el personal entre empresas "
+                    "sigue ABIERTO")
         self.assertEqual(L.linea_l3b_b("PASA", [], True), esperado)
         self.assertEqual(L.LINEA_L3B_B_PASA, esperado)
-        self.assertNotIn("3402", esperado)
+        self.assertNotIn("3402", L.LINEA_L3B_B_PASA)
+        # El literal HISTÓRICO de E17 (el de antes de A2, escrito aquí) sigue en
+        # el informe, que no se toca, y ya no es el de la salida.
+        historico = ("L3b-b: PASA con B2 cumplido: en este montaje (IPv4, 102,04/s, 300 s) las víctimas no se degradaron; "
+                     "no se da cifra de coste (E15); no cierra threat-model §8 l.760-764, que sigue ABIERTA; la "
+                     "diferencia con L2 se explica en el informe")
+        self.assertNotEqual(L.LINEA_L3B_B_PASA, historico)
         docs = pathlib.Path(__file__).resolve().parents[2] / "docs" / "informe-pruebas.md"
         # La copia puede traer un docs/ anterior a E17: solo se compara si el texto ya la tiene.
         if docs.is_file() and "**E17." in docs.read_text(encoding="utf-8"):
-            self.assertIn(esperado, docs.read_text(encoding="utf-8"))
+            self.assertIn(historico, docs.read_text(encoding="utf-8"))
         # Con SIN CONCLUSION, o con PASA sin B2, no hay linea propia.
         self.assertIsNone(L.linea_l3b_b("SIN CONCLUSION", ["x"], True))
         self.assertIsNone(L.linea_l3b_b("PASA", [], False))
@@ -4311,7 +4321,10 @@ class LineasDeL3bB(unittest.TestCase):
 
     def test_falla_del_oraculo_y_falla_por_muerte(self):
         self.assertEqual(L.linea_l3b_b("FALLA", ["p95 degradado"], True), L.LINEA_L3B_B_FALLA)
-        self.assertIn("esperada por el diseño", L.LINEA_L3B_B_FALLA)
+        # Con A2 la FALLA ya no es "esperada", y sigue diciendo NO OK.
+        self.assertNotIn("esperada", L.LINEA_L3B_B_FALLA)
+        self.assertIn("NO OK", L.LINEA_L3B_B_FALLA)
+        # Control: la línea de la muerte no cambia.
         muerte = L.linea_l3b_b("FALLA", [L.MOTIVO_MUERTE, "CPU de k6 alta"], True)
         self.assertTrue(muerte.startswith("L3b-b: FALLA (murió un servicio de Canario; NO OK)"))
         self.assertIn("CPU de k6 alta", muerte)
@@ -7453,6 +7466,187 @@ class FranjaDeL7(GuardaSinProcesos, unittest.TestCase):
             finales = L.agregar_fases("l7", [self.repeticion(i) for i in (1, 2, 3)], 3)
         self.assertEqual(finales["l7"], ("PASA", []))
         self.assertTrue(any(x.startswith("   h4 (informacion): REFUTA") for x in lineas), lineas)
+
+
+class M1Informativo(GuardaSinProcesos, unittest.TestCase):
+    """M1 (plan tanda 4, §3, con C10 y la regla del hueco que sustituye a C2).
+    Fase "carga" de L2 con t0 = 1000: [1150; 1270] en hora de la VM. Desfase
+    0,5 s: docker stats escribe la hora del host, 0,5 s por delante."""
+
+    T0, DESFASE, DESDE, HASTA = 1000.0, 0.5, 1150.0, 1270.0
+
+    def test_literales(self):
+        self.assertEqual(L.UMBRAL_M1_CPU, 180.0)
+        self.assertEqual(L.HUECO_MAXIMO_M1_S, 10.0)
+        self.assertEqual(L.TEXTO_M1_HALLAZGO, "hallazgo nuevo de CPU (M1)")
+
+    def test_tabla_de_evaluar_m1(self):
+        # Control y frontera: FALLA con 180,0 da el hallazgo.
+        if L.evaluar_m1("FALLA", 180.0) != "hallazgo nuevo de CPU (M1)":
+            self.fail("SIN CONCLUSION: el control (FALLA y 180,0) no da el hallazgo")
+        self.assertEqual(L.evaluar_m1("FALLA", 179.9), "sin hallazgo de CPU")
+        self.assertEqual(L.evaluar_m1("PASA", 250.0), "no aplica (sin FALLA)")
+        self.assertEqual(L.evaluar_m1("SIN CONCLUSION", 250.0), "SIN CONCLUSION")
+        self.assertEqual(L.evaluar_m1("FALLA", None), "SIN CONCLUSION")
+        self.assertEqual(L.evaluar_m1("FALLA", 250.0, por_muerte=True), "SIN CONCLUSION")
+
+    def muestra(self, t, cpu, nombre="canario_estres-api-1"):
+        # t en hora de la VM; la marca del fichero va en hora del host.
+        return (t + self.DESFASE, {"Name": nombre, "CPUPerc": f"{cpu:.2f}%"})
+
+    def cada_2_s(self, desde, hasta, cpu=180.0):
+        return [self.muestra(desde + 2 * i, cpu) for i in range(int(round((hasta - desde) / 2)) + 1)]
+
+    def cpu(self, muestras, desfase=DESFASE, t0=T0):
+        with mock.patch.object(L, "leer_estadisticas", lambda ruta: list(muestras)):
+            return L.cpu_api_en_carga(pathlib.Path("stats_pila.txt"), desfase, t0, L.fases_de("l2"))
+
+    def control(self):
+        # Control positivo: cada 2 s, 190 y 170 alternados de 1150 a 1268, con
+        # 999 fuera de la ventana y de otro contenedor dentro: media 180,0.
+        muestras = [self.muestra(self.DESDE + 2 * i, 190.0 if i % 2 == 0 else 170.0) for i in range(60)]
+        muestras += [self.muestra(1140.0, 999.0), self.muestra(1280.0, 999.0),
+                     self.muestra(1200.0, 999.0, "canario_estres-postgres-1")]
+        cpu, huecos = self.cpu(muestras)
+        if cpu is None or abs(cpu - 180.0) > 1e-9 or huecos:
+            self.fail(f"SIN CONCLUSION: el control con muestras cada 2 s no da 180,0 ({cpu}, {huecos})")
+
+    def test_control_positivo(self):
+        self.control()
+
+    def test_frontera_de_10_s_vale(self):
+        self.control()
+        muestras = self.cada_2_s(self.DESDE, 1200.0) + self.cada_2_s(1210.0, self.HASTA)
+        self.assertEqual(self.cpu(muestras), (180.0, []))
+
+    def test_huecos_dan_none(self):
+        self.control()
+        casos = {
+            "hueco interior de 10,1 s": self.cada_2_s(self.DESDE, 1200.0) + [self.muestra(1210.1, 180.0)]
+            + self.cada_2_s(1212.0, self.HASTA),
+            "primera a desde + 10,1 s": [self.muestra(1160.1, 180.0)] + self.cada_2_s(1162.0, self.HASTA),
+            "ultima a hasta - 10,1 s": self.cada_2_s(self.DESDE, 1258.0) + [self.muestra(1259.9, 180.0)],
+            "ninguna muestra de la API": [self.muestra(t, 180.0, "canario_estres-postgres-1")
+                                          for t in range(1150, 1271, 2)],
+            "api fuera de la ventana no tapa el hueco del principio": [self.muestra(1149.0, 180.0)]
+            + self.cada_2_s(1162.0, self.HASTA),
+            "otro contenedor no tapa un hueco": self.cada_2_s(self.DESDE, 1200.0)
+            + [self.muestra(1206.0, 180.0, "canario_estres-postgres-1")] + self.cada_2_s(1212.0, self.HASTA),
+        }
+        for nombre, muestras in casos.items():
+            cpu, huecos = self.cpu(muestras)
+            self.assertIsNone(cpu, nombre)
+            self.assertTrue(huecos, nombre)
+            self.assertEqual(L.evaluar_m1("FALLA", cpu), "SIN CONCLUSION", nombre)
+        # Sin desfase o sin t0 tampoco hay CPU.
+        self.assertEqual(self.cpu(self.cada_2_s(self.DESDE, self.HASTA), desfase=None), (None, []))
+        self.assertEqual(self.cpu(self.cada_2_s(self.DESDE, self.HASTA), t0=None), (None, []))
+
+    def test_linea_de_la_repeticion_publica_el_hueco(self):
+        falla = L.veredicto_con_validez("FALLA", [], True, [])
+        linea = L.linea_m1_repeticion(2, "l2", falla, {"cpu_api_m1": None, "huecos_m1": [(1200.0, 1212.0)]})
+        self.assertIn("repeticion 2, M1 (informacion): SIN CONCLUSION", linea)
+        self.assertIn("hueco de docker stats: 12.0 s", linea)
+        # Control: con CPU y sin hueco, el hallazgo.
+        self.assertIn("M1 (informacion): hallazgo nuevo de CPU (M1) (CPU media de la API en la INUNDACION 200 %",
+                      L.linea_m1_repeticion(2, "l2", falla, {"cpu_api_m1": 200.0, "huecos_m1": []}))
+
+    @staticmethod
+    def detalle(cpu, con_m1=True):
+        # Víctimas a 400 ms con base 50: FALLA de B1; login a 2000 ms: el ataque existe (B2).
+        d = {"victimas": {r: {"base": {"p95_ms": 50}, "carga": {"peticiones": 600, "p95_ms": 400, "tasa_errores": 0.0},
+                              "descartes_aviso": 0} for r in L.SLO_VICTIMAS_MS},
+             "login": {"p95_ms": 2000, "tasa_errores": 0.0, "descartes_aviso": 0}}
+        if con_m1:
+            d.update(cpu_api_m1=cpu, huecos_m1=[] if cpu is not None else [(1200.0, 1212.0)])
+        return d
+
+    def repeticiones(self, modo, cpus, con_m1=True):
+        reps = []
+        for n, cpu in enumerate(cpus, 1):
+            if modo == "l2":
+                partes = {"l2": {"resultado": "PASA", "validez": [], "control_ataque": True,
+                                 "detalle": self.detalle(cpu, con_m1)}}
+            else:
+                partes = {"l3b-a": {"resultado": "PASA", "validez": [], "control_ataque": None, "detalle": {}},
+                          "l3b-b": {"resultado": "PASA", "validez": [], "control_ataque": None,
+                                    "detalle": self.detalle(cpu, con_m1)}}
+            reps.append({"modo": modo, "repeticion": n, "muertes": [], "reinicios": 0, "comun": [], "partes": partes,
+                         "veredictos": {k: ("PASA", []) for k in partes}})
+        return reps
+
+    def agregar(self, modo, cpus, con_m1=True):
+        lineas = []
+        with mock.patch.object(L, "p", lineas.append):
+            finales = L.agregar_fases(modo, self.repeticiones(modo, cpus, con_m1), 3)
+        return finales, [x for x in lineas if x.startswith("   M1: ")]
+
+    def test_agregado_en_l2_y_l3b_no_cambia_finales(self):
+        for modo, nombre in (("l2", "l2"), ("l3b", "l3b-b")):
+            sin_m1, lineas_sin = self.agregar(modo, [None] * 3, con_m1=False)
+            if sin_m1[nombre][0] != "FALLA":
+                self.fail(f"SIN CONCLUSION: las víctimas de control no dan FALLA en {nombre}")
+            con, lineas = self.agregar(modo, [200.0, 190.0, 100.0])
+            self.assertEqual(len(lineas), 1, lineas)
+            self.assertTrue(lineas[0].startswith("   M1: hallazgo nuevo de CPU (M1) (informacion; mediana de la CPU "
+                                                 f"media de la API en {L.FASE_M1[nombre]} 190 %"), lineas)
+            self.assertIn(f"; {nombre} FALLA;", lineas[0])
+            self.assertEqual(con, sin_m1, modo)
+            self.assertEqual(set(con), set(L.PARTES[modo]))
+            # Control: 100 en las tres, sin hallazgo.
+            _, lineas = self.agregar(modo, [100.0] * 3)
+            self.assertTrue(lineas[0].startswith("   M1: sin hallazgo de CPU"), lineas)
+            # Una repetición con hueco: SIN CONCLUSION, con el motivo, y finales igual.
+            con_none, lineas = self.agregar(modo, [200.0, None, 200.0])
+            self.assertTrue(lineas[0].startswith("   M1: SIN CONCLUSION"), lineas)
+            self.assertIn("hueco de docker stats en [2]", lineas[0])
+            self.assertEqual(con_none, sin_m1, modo)
+
+    def test_ni_en_l7_ni_en_l4(self):
+        lineas = []
+        l7 = [FranjaDeL7.repeticion(i) for i in (1, 2, 3)]
+        pico = [{"modo": "pico", "repeticion": i, "muertes": [], "reinicios": 0, "comun": [],
+                 "partes": {"pico": {"resultado": "PASA", "validez": [], "control_ataque": None,
+                                     "detalle": {"tiempo": 5, "humo_posterior": True}}},
+                 "veredictos": {"pico": ("PASA", [])}} for i in (1, 2, 3)]
+        with mock.patch.object(L, "p", lineas.append):
+            L.agregar_fases("l7", l7, 3)
+            L.agregar_fases("pico", pico, 3)
+        # Control: H4 sí sale (la captura funciona).
+        if not any("h4 (informacion)" in x for x in lineas):
+            self.fail("SIN CONCLUSION: no se capturan las líneas de agregar_fases")
+        self.assertFalse([x for x in lineas if "M1" in x], lineas)
+
+    def lineas_repeticion(self, modo, d2):
+        """analizar_repeticion_fases sin CSV ni t0 (todo SIN CONCLUSION)."""
+        lineas = []
+
+        def vigilar(*a):
+            return {"fallos": [], "muertes": [], "reinicios": 0, "etiquetados": {}, "eventos": []}
+        ej = types.SimpleNamespace(eventos=types.SimpleNamespace(copia=lambda: []), mantenimientos=[], reinicios={},
+                                   d2=d2)
+        k6 = {"registro": "", "codigo": 0, "oom": False, "sin_conclusion": [], "desfase": None,
+              "motivo_desfase": "sin medir", "inicio_vm": None, "fin_vm": None, "k6_id": ID_K6}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(L, "p", lineas.append), \
+                mock.patch.object(L, "evaluar_vigilancia", vigilar):
+            salida_rep = pathlib.Path(d)
+            L.analizar_repeticion_fases(ej, modo, 1, salida_rep, salida_rep / "no_existe", k6, L.fases_de(modo), None, [],
+                                        salida_rep / "stats_pila.txt", [], 1000.0, [], True, 1010.0, None)
+        return [x for x in lineas if "M1" in x]
+
+    def test_por_repeticion_solo_l2_y_l3b_b_y_nunca_en_d2(self):
+        lineas = self.lineas_repeticion("l2", False)
+        if len(lineas) != 1:
+            self.fail(f"SIN CONCLUSION: L2 sin D2 no imprime una línea de M1: {lineas}")
+        self.assertIn("repeticion 1, M1 (informacion): SIN CONCLUSION", lineas[0])
+        self.assertEqual(self.lineas_repeticion("l2", True), [])
+        l3b = self.lineas_repeticion("l3b", False)
+        self.assertEqual(len(l3b), 1, l3b)
+        self.assertIn("; l3b-b ", l3b[0])
+        self.assertNotIn("l3b-a", l3b[0])
+        for modo in ("l7", "pico"):
+            self.assertEqual(self.lineas_repeticion(modo, False), [], modo)
+        self.assertIn("linea_m1_repeticion(", inspect.getsource(L.analizar_repeticion_fases))
 
 
 if __name__ == "__main__":

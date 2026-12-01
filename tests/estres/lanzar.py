@@ -5633,6 +5633,22 @@ UMBRAL_INUNDACION_L7 = 17449
 # H4: la API llega a un núcleo si su CPU media en la INUNDACIÓN es de al menos
 # el 90 % de una CPU.
 UMBRAL_H4_CPU = 90.0
+# M1 (plan tanda 4, §3): información, no veredicto. Con L2 o L3b-b en FALLA,
+# si la CPU media de la API en la INUNDACIÓN (L2) o el ATAQUE (L3b) llega a
+# 1,8 CPU (D2, fila 3), la FALLA trae un hallazgo nuevo de CPU. En % de una
+# CPU, como docker stats.
+UMBRAL_M1_CPU = 180.0
+# Hueco máximo entre muestras de la API de docker stats dentro de la fase de
+# M1 (sustituye a C2). Se justifica por la ventana y no por un periodo de
+# docker stats, que lo pone Docker y el lanzador no fija: 10 s es 1/12 de la
+# INUNDACIÓN de L2 (120 s), así que ningún tramo sin medir pesa más que eso en
+# la media. Propio de M1: HUECO_MAXIMO_S (3,0 s) es del lector de cgroup. No
+# se encontró ninguna salida vieja de L2 o L3b con stats_pila.txt (ni en
+# %TEMP% ni en Documents) para citar el hueco observado de la API.
+HUECO_MAXIMO_M1_S = 10.0
+TEXTO_M1_HALLAZGO = "hallazgo nuevo de CPU (M1)"
+FASE_M1 = {"l2": "la INUNDACION", "l3b-b": "el ATAQUE"}
+MOTIVO_HUECO_M1 = "hueco de docker stats"
 
 
 def control_inundacion(respuestas_200):
@@ -5677,6 +5693,61 @@ def linea_h4_repeticion(rep, veredicto_l7, detalle):
     return (f"   repeticion {rep}, h4 (informacion): {h4} (CPU media de la API en la INUNDACION "
             f"{'sin medir' if cpu is None else f'{cpu:.0f} %'}; l7 {veredicto_l7[0]})"
             + (f"; {TEXTO_H4_MUERTE}" if por_muerte else ""))
+
+
+def evaluar_m1(veredicto, cpu, por_muerte=False):
+    """M1 (información, plan tanda 4, §3), con la tabla de H4: una FALLA por
+    muerte, la CPU sin medir (o con hueco) o un veredicto que no es PASA ni
+    FALLA dan SIN CONCLUSION; FALLA con CPU >= 180 %, el hallazgo; FALLA por
+    debajo, sin hallazgo; PASA, no aplica. La muerte se mira antes: contamina
+    la CPU y no es la degradación que M1 explica. Pura."""
+    if por_muerte or cpu is None or veredicto not in ("PASA", "FALLA"):
+        return "SIN CONCLUSION"
+    if veredicto == "PASA":
+        return "no aplica (sin FALLA)"
+    return TEXTO_M1_HALLAZGO if cpu >= UMBRAL_M1_CPU else "sin hallazgo de CPU"
+
+
+def cpu_api_en_carga(stats_ruta, desfase, t0, fases):
+    """(CPU media de la API en la fase "carga" o None, huecos) para M1. Pura
+    salvo la lectura del fichero. Toma las muestras de api con CPUPerc válido
+    en [t0 + desde_s; t0 + hasta_s], con la misma corrección del desfase (reloj
+    del host frente al de la VM) y el mismo nombre corto que cpu_en_ventana, y
+    exige que cubran la fase sin un hueco de más de HUECO_MAXIMO_M1_S
+    (huecos_de_serie con desde y hasta: también cuentan el principio y el
+    final). Con algún hueco, o sin desfase o t0, la CPU es None: una media de
+    pocas muestras no se da por la de la fase."""
+    if desfase is None or t0 is None:
+        return None, []
+    carga = fase_por_nombre(fases, "carga")
+    desde, hasta = t0 + carga["desde_s"], t0 + carga["hasta_s"]
+    serie = []
+    for marca, objeto in leer_estadisticas(stats_ruta):
+        if not desde + desfase <= marca <= hasta + desfase:
+            continue
+        if objeto.get("Name", "").removeprefix(f"{PROYECTO}-").removesuffix("-1") != "api":
+            continue
+        valor = porcentaje(objeto.get("CPUPerc", ""))
+        if valor is not None:
+            serie.append((marca - desfase, valor))
+    serie.sort()
+    huecos = huecos_de_serie(serie, HUECO_MAXIMO_M1_S, desde, hasta)
+    if huecos:
+        return None, huecos
+    return statistics.fmean(v for _, v in serie), []
+
+
+def linea_m1_repeticion(rep, nombre, veredicto, detalle):
+    """La línea de M1 de una repetición (información). veredicto es
+    (veredicto, motivos) de la parte ya con su validez; detalle lleva
+    cpu_api_m1 y huecos_m1. Pura."""
+    cpu, huecos = detalle.get("cpu_api_m1"), detalle.get("huecos_m1") or []
+    m1 = evaluar_m1(veredicto[0], cpu, MOTIVO_MUERTE in veredicto[1])
+    medida = "sin medir" if cpu is None else f"{cpu:.0f} %"
+    if huecos:
+        medida += f", {MOTIVO_HUECO_M1}: " + ", ".join(f"{b - a:.1f} s" for a, b in huecos)
+    return (f"   repeticion {rep}, M1 (informacion): {m1} (CPU media de la API en {FASE_M1[nombre]} {medida}; "
+            f"{nombre} {veredicto[0]})")
 
 
 # P-L7 (plan §5 l.210): L7 empieza entre las 13:00 y las 17:00 UTC (14:00-18:00
@@ -5741,23 +5812,32 @@ PARTES = {"l2": ("l2",), "pico": ("pico",), "l3": ("l3",), "l3b": ("l3b-a", "l3b
 # nunca cambian el RESULTADO GLOBAL (salud_l6, h5 y h4, plan v3.2, §3.8 y §4).
 PARTES_INFORMATIVAS = ("salud_l6", "h5", "h4")
 # Lo que dice la salida cuando L3b-b da FALLA por el oraculo de las victimas (B1)
-# (E15): cuenta para el RESULTADO GLOBAL como cualquier otra prueba, aunque el
-# diseño la espere. Si la FALLA sale de la muerte de un servicio de Canario, el
-# diseño NO la esperaba (E17): linea_l3b_b da otra linea.
-LINEA_L3B_B_FALLA = "L3b-b: FALLA (esperada por el diseño; NO OK; misma amenaza que L2, threat-model §8, ABIERTA)"
-# Con PASA y B2 cumplido (E17): literal, sin ninguna cifra de IPs para que no se
-# lea como una cota del coste.
+# (E15): cuenta para el RESULTADO GLOBAL como cualquier otra prueba. Antes de
+# A2 el diseño la esperaba (literal de E15); con el mamparo global del login de
+# A2 ya no: una FALLA dice que el mamparo no protege a las victimas. La amenaza
+# se cita por el titulo de su entrada del threat model, no por lineas, que se
+# mueven al crecer el documento. Si la FALLA sale de la muerte de un servicio
+# de Canario (E17), linea_l3b_b da otra linea.
+LINEA_L3B_B_FALLA = ("L3b-b: FALLA (NO OK; con el mamparo de A2 el diseño ya no la espera; threat-model §8, "
+                     "\"Agotar los hilos de la API con logins\", sigue ABIERTA)")
+# Con PASA y B2 cumplido (sustituye al literal de E17): sin ninguna cifra de
+# IPs para que no se lea como una cota del coste. Un PASA aislado no cierra la
+# amenaza: la mitigacion exige L2 y L3b-b 3 de 3 PASA, y el login del personal
+# entre empresas (el mamparo es global) sigue abierto aunque pasen.
 LINEA_L3B_B_PASA = ("L3b-b: PASA con B2 cumplido: en este montaje (IPv4, 102,04/s, 300 s) las víctimas no se degradaron; "
-                    "no se da cifra de coste (E15); no cierra threat-model §8 l.760-764, que sigue ABIERTA; la "
-                    "diferencia con L2 se explica en el informe")
+                    "no se da cifra de coste (E15); por sí sola no cierra threat-model §8, \"Agotar los hilos de la API "
+                    "con logins\": la mitigación exige además L2 y L3b-b 3 de 3 PASA; el personal entre empresas sigue "
+                    "ABIERTO")
 
 
 def linea_l3b_b(veredicto, motivos, control_ataque):
-    """Texto de la linea de L3b-b (E15, E17) o None si no hay linea propia:
-    FALLA del oraculo de las victimas = literal de E15; FALLA por la muerte de un
-    servicio de Canario = su propia linea con los motivos y sin cifra de coste;
-    PASA con B2 cumplido = el literal de E17; con SIN CONCLUSION (o con PASA sin
-    B2, que veredicto_con_validez ya rebaja) no se imprime ninguna linea propia."""
+    """Texto de la linea de L3b-b o None si no hay linea propia: FALLA del
+    oraculo de las victimas = LINEA_L3B_B_FALLA (con A2 ya no es una FALLA
+    que el diseño espere: sustituye al literal de E15); FALLA por la muerte de
+    un servicio de Canario = su propia linea con los motivos y sin cifra de
+    coste (E17); PASA con B2 cumplido = LINEA_L3B_B_PASA (sustituye al
+    literal de E17); con SIN CONCLUSION (o con PASA sin B2, que
+    veredicto_con_validez ya rebaja) no se imprime ninguna linea propia."""
     if veredicto == "FALLA":
         if MOTIVO_MUERTE in motivos:
             return "L3b-b: FALLA (murió un servicio de Canario; NO OK); motivos: " + "; ".join(motivos)
@@ -7120,6 +7200,16 @@ def analizar_repeticion_fases(ej, modo, rep, salida_rep, salida_k6, k6, fases, f
     # repetición, que ya incluye comun, la validez de la parte y las muertes.
     if modo == "l7" and "l7" in veredictos:
         p(linea_h4_repeticion(rep, veredictos["l7"], partes["l7"]["detalle"]))
+    # M1 por repetición (plan tanda 4, §3 y C10): solo en L2 y en L3b-b (nunca
+    # L3b-a), y nunca en D2, que tiene su propia tabla. Información: la CPU va
+    # al detalle de la parte y no toca ningún veredicto.
+    if modo in ("l2", "l3b") and not ej.d2:
+        nombre = "l2" if modo == "l2" else "l3b-b"
+        if nombre in partes and nombre in veredictos:
+            cpu_m1, huecos_m1 = cpu_api_en_carga(stats_ruta, k6["desfase"], t0, fases)
+            partes[nombre]["detalle"]["cpu_api_m1"] = cpu_m1
+            partes[nombre]["detalle"]["huecos_m1"] = huecos_m1
+            p(linea_m1_repeticion(rep, nombre, veredictos[nombre], partes[nombre]["detalle"]))
     # t_ini (el valor final, tras la espera de medianoche) y fin_reposo_vm: el
     # tramo en que el lanzador toca la pila, para la franja de L7 (P-L7).
     return {"modo": modo, "repeticion": rep, "muertes": vig["muertes"], "reinicios": vig["reinicios"], "comun": comun,
@@ -7606,6 +7696,21 @@ def agregar_fases(modo, repeticiones, tamano_pedido, fallos_globales=(), control
         finales[nombre] = veredicto_con_validez(resultado, validez, control, muertes)
         if controles is not None:
             controles[nombre] = control
+        if nombre in FASE_M1:
+            # M1 (información, plan tanda 4, §3): con la mediana de la CPU de la
+            # API de las repeticiones, solo si ninguna falta (como H4), y el
+            # veredicto FINAL de la parte. No entra en finales, PARTES,
+            # controles ni emitir: no puede cambiar el RESULTADO GLOBAL.
+            cpus = [r["partes"][nombre]["detalle"].get("cpu_api_m1") if nombre in r["partes"] else None
+                    for r in repeticiones]
+            cpu = statistics.median(cpus) if cpus and None not in cpus else None
+            con_hueco = [r["repeticion"] for r in repeticiones
+                         if nombre in r["partes"] and r["partes"][nombre]["detalle"].get("huecos_m1")]
+            m1 = evaluar_m1(finales[nombre][0], cpu, MOTIVO_MUERTE in finales[nombre][1])
+            medida = (f"{cpu:.0f} %" if cpu is not None else "sin medir en alguna repeticion"
+                      + (f" ({MOTIVO_HUECO_M1} en {con_hueco})" if con_hueco else ""))
+            p(f"   M1: {m1} (informacion; mediana de la CPU media de la API en {FASE_M1[nombre]} {medida}, umbral "
+              f"{UMBRAL_M1_CPU:.0f} %; {nombre} {finales[nombre][0]}; no cambia ningun veredicto ni la regla de parada)")
         # E15 y E17: sin cota de coste si la FALLA es de una muerte.
         if nombre == "l3b-b" and MOTIVO_MUERTE not in finales[nombre][1]:
             cota = texto_cota_ataque(finales[nombre][0], control, N_IPS_ATAQUE_CONGELADO)
