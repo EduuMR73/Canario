@@ -13,6 +13,7 @@ Canal de denuncias anónimo multi-empresa. Backend con API REST: FastAPI, Postgr
 ## Prohibido
 - `git add`, `git commit`, `git push`, `git stash`, `git checkout` y `git restore`. Los commits los hace Eduardo. Propón un mensaje corto, en castellano, sin tildes ni eñes, con prefijo (`feat:`, `docs:`, `chore:`) y espera su confirmación.
 - Abrir, leer o imprimir ficheros de `secrets/`. Para saber si existen, usa `is_file()`. Los secretos reales solo se montan en contenedores con `--mount`, nunca con `-v`.
+  - Excepción acotada: tests/security/ejecutar_ci.py lee secrets/*.txt solo dentro de la VM efímera de GitHub Actions y solo los secretos que genera ahí scripts/generar_secretos.py en ese mismo proceso, para el detector de fugas del log, y nunca en el PC: si secrets/ existe antes, PARADA. Claude sigue sin abrir, leer ni imprimir nada de secrets/.
 - Tocar ficheros que no sean los del bloque. Al terminar, comprueba con `git status --short -uall`.
 - Poner contraseñas o claves en el código, los logs, las variables de entorno o los mensajes de error.
 
