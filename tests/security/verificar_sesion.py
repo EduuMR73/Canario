@@ -65,13 +65,16 @@ import base64
 import hashlib
 import hmac
 import http.client
+import importlib.util
 import json
+import os
 import pathlib
 import re
 import secrets
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -79,6 +82,27 @@ import time
 import traceback
 
 RAIZ = pathlib.Path.cwd()
+
+# C1: fija y comprueba con stat los modos de lo que se monta en los
+# contenedores (tests/security/modos_montaje.py). Se carga desde la ruta de
+# este mismo fichero, y no con un import normal, para que funcione también con
+# python -I (que no añade el directorio del script a sys.path) y no dependa del
+# directorio actual. Se enlaza por atributo, no por import. Si la ruta es un
+# enlace simbólico o no es un fichero normal, se para: se ejecutaría código de
+# otro sitio.
+_RUTA_MODOS = pathlib.Path(__file__).resolve().parent / "modos_montaje.py"
+try:
+    _MODO_RUTA_MODOS = os.lstat(_RUTA_MODOS).st_mode
+except OSError:
+    _MODO_RUTA_MODOS = 0
+if not stat.S_ISREG(_MODO_RUTA_MODOS):
+    # Aún no existe p(): SystemExit escribe el mensaje en stderr, que
+    # ejecutar_ci.py junta con stdout, y sale con 1 (K5c).
+    raise SystemExit("PARADA: modos_montaje.py no existe o no es un fichero normal")
+_espec = importlib.util.spec_from_file_location("modos_montaje", _RUTA_MODOS)
+_modulo = importlib.util.module_from_spec(_espec)
+_espec.loader.exec_module(_modulo)
+fijar_modos = _modulo.fijar_modos
 PROYECTO = "canario_sesion"
 SALIDA = pathlib.Path(tempfile.gettempdir()) / "verificacion_sesion.txt"
 BASE = ["docker", "compose", "-p", PROYECTO, "-f", "docker-compose.yml"]
@@ -177,6 +201,9 @@ class Parada(Exception):
 
 
 def p(texto=""):
+    # Un salto de línea o un retorno de carro dentro de texto no puede crear
+    # otra línea en el log: el filtro del CI publica línea a línea (K5c).
+    texto = texto.replace("\r", "\\r").replace("\n", "\\n")
     print(texto, flush=True)
     lineas_salida.append(texto)
 
@@ -211,7 +238,12 @@ def sinc(texto):
 def negativo(nombre, cond, control_ok, detalle=""):
     """Prueba negativa con control: si el control falla, SIN CONCLUSION."""
     if not control_ok:
-        sinc(f"{nombre}: el control positivo fallo {detalle}".rstrip())
+        # El detalle va en una línea sangrada aparte, como en pasa(): el
+        # filtro del CI publica la línea SIN CONCLUSION y el detalle puede
+        # arrastrar la salida de una orden (tests/security/ejecutar_ci.py).
+        sinc(f"{nombre}: el control positivo fallo")
+        if detalle:
+            p(f"   {detalle}")
         return
     pasa(cond, nombre)
     if not cond and detalle:
@@ -332,15 +364,20 @@ def seccion_a():
     limites.write_text(f"services:\n  api:\n    environment:\n      CANARIO_LIMITES: \"{LIMITES_PRUEBA}\"\n",
                        encoding="utf-8", newline="\n")
     BASE.extend(["-f", str(limites)])
+    # C1: modos de db/ (binds de postgres) y de los secretos de redis, postgres
+    # y api que monta compose (secrets/ solo se comprueba).
+    fijar_modos([RAIZ / "db", RAIZ / "secrets"], excluir=("secrets",))
     r = dc("up", "-d", "--build", "--wait", "api", "caddy")
     p(f"up -d --build --wait api caddy -> codigo {r.rc}")
     if r.rc != 0:
-        p(r.todo.strip()[-1500:])
+        p(f"   {r.todo.strip()[-1500:]!r}")
         raise Parada("no arranca la pila")
     CA_LOCAL = TEMPORAL / "root.crt"
     r = dc("cp", f"caddy:{RAIZ_CA}", str(CA_LOCAL))
     if r.rc != 0 or not CA_LOCAL.is_file():
-        raise Parada(f"no se pudo copiar el certificado raiz del CA de Caddy: {r.err.strip()[:200]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:200]!r}")
+        raise Parada("no se pudo copiar el certificado raiz del CA de Caddy")
     r = dc("run", "--rm", "-T", "gestion", "alta-empresa", "--nombre", "Empresa Sesion", "--zona", "Europe/Madrid")
     alta = PATRON_ALTA.search(r.out)
     if r.rc != 0 or alta is None:
@@ -687,7 +724,9 @@ def main():
         terminar_con_parada()
     r = dc("config", "--quiet")
     if r.rc != 0:
-        p(f"PARADA: docker compose config falla (genere los secretos con scripts/generar_secretos.py): {r.err.strip()[:300]}")
+        p("PARADA: docker compose config falla (genere los secretos con scripts/generar_secretos.py)")
+        # La salida de la orden va aparte, sangrada y con !r: el filtro del CI no la publica (K5).
+        p(f"   {r.err.strip()[:300]!r}")
         terminar_con_parada()
     TEMPORAL = pathlib.Path(tempfile.mkdtemp(prefix="canario_sesion_"))
     parada = None
@@ -700,7 +739,10 @@ def main():
         p(f"PARADA: {parada}")
     except Exception:  # noqa: BLE001 - error inesperado del propio test: se informa y se limpia
         parada = "error inesperado en el test"
-        p("ERROR INESPERADO:\n" + traceback.format_exc())
+        # La cabecera sola, para que el filtro la publique; la traza, con !r
+        # y sangrada en otra línea que no se publica (K5c).
+        p("ERROR INESPERADO:")
+        p(f"   {traceback.format_exc()!r}")
     finally:
         if parada is not None:
             dc_con_gestion("down", "-v", "--rmi", "local")

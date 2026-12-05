@@ -36,15 +36,39 @@ código de salida es 0 solo si el resultado global es OK.
 
 Solo usa la biblioteca estándar.
 """
+import importlib.util
+import os
 import pathlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import traceback
 
 RAIZ = pathlib.Path.cwd()
+
+# C1: fija y comprueba con stat los modos de lo que se monta en los
+# contenedores (tests/security/modos_montaje.py). Se carga desde la ruta de
+# este mismo fichero, y no con un import normal, para que funcione también con
+# python -I (que no añade el directorio del script a sys.path) y no dependa del
+# directorio actual. Se enlaza por atributo, no por import. Si la ruta es un
+# enlace simbólico o no es un fichero normal, se para: se ejecutaría código de
+# otro sitio.
+_RUTA_MODOS = pathlib.Path(__file__).resolve().parent / "modos_montaje.py"
+try:
+    _MODO_RUTA_MODOS = os.lstat(_RUTA_MODOS).st_mode
+except OSError:
+    _MODO_RUTA_MODOS = 0
+if not stat.S_ISREG(_MODO_RUTA_MODOS):
+    # Aún no existe p(): SystemExit escribe el mensaje en stderr, que
+    # ejecutar_ci.py junta con stdout, y sale con 1 (K5c).
+    raise SystemExit("PARADA: modos_montaje.py no existe o no es un fichero normal")
+_espec = importlib.util.spec_from_file_location("modos_montaje", _RUTA_MODOS)
+_modulo = importlib.util.module_from_spec(_espec)
+_espec.loader.exec_module(_modulo)
+fijar_modos = _modulo.fijar_modos
 PROYECTO = "canario_unitarios"
 IMAGEN = f"{PROYECTO}-api:prueba"
 SALIDA = pathlib.Path(tempfile.gettempdir()) / "verificacion_unitarios.txt"
@@ -515,6 +539,9 @@ class Parada(Exception):
 
 
 def p(texto=""):
+    # Un salto de línea o un retorno de carro dentro de texto no puede crear
+    # otra línea en el log: el filtro del CI publica línea a línea (K5c).
+    texto = texto.replace("\r", "\\r").replace("\n", "\\n")
     print(texto, flush=True)
     lineas_salida.append(texto)
 
@@ -539,7 +566,12 @@ def sinc(texto):
 def negativo(nombre, cond, control_ok, detalle=""):
     """Prueba negativa con control: si el control falla, SIN CONCLUSION."""
     if not control_ok:
-        sinc(f"{nombre}: el control positivo fallo {detalle}".rstrip())
+        # El detalle va en una línea sangrada aparte, como en pasa(): el
+        # filtro del CI publica la línea SIN CONCLUSION y el detalle puede
+        # arrastrar la salida de una orden (tests/security/ejecutar_ci.py).
+        sinc(f"{nombre}: el control positivo fallo")
+        if detalle:
+            p(f"   {detalle}")
         return
     pasa(cond, nombre)
     if not cond and detalle:
@@ -555,6 +587,9 @@ def unittest_en_imagen(pruebas, app=None):
     if app is not None:
         orden += ["--mount", f"type=bind,src={app},dst=/srv/app,readonly"]
     orden += ["--entrypoint", "python", IMAGEN, "-m", "unittest", "discover", "-s", "/pruebas", "-t", "/pruebas", "-v"]
+    # C1: modos de las pruebas y, si se pasa, de la copia de app/ que se monta
+    # (las copias mutantes se escriben justo antes, así que va en cada montaje).
+    fijar_modos([pruebas, *([app] if app is not None else [])])
     return ejecutar(orden)
 
 
@@ -600,7 +635,10 @@ def seccion_b():
     if r.rc != 0:
         for nombre in sorted(pruebas_falladas(r.err)):
             p(f"   falla: {nombre}")
-        p("   " + "\n   ".join(r.err.strip().splitlines()[-40:]))
+        # Cada línea con !r y sangrada: la salida no puede formar una línea
+        # que el filtro del CI publique (K5b).
+        for linea in r.err.strip().splitlines()[-40:]:
+            p(f"   {linea!r}")
     pasa(f"Ran {TOTAL_PRUEBAS} tests" in r.err, f"b) se ejecutan exactamente {TOTAL_PRUEBAS} pruebas")
     pasa(cuentas == PRUEBAS_POR_FICHERO, "b) cada fichero ejecuta su numero exacto de pruebas")
     if cuentas != PRUEBAS_POR_FICHERO:
@@ -710,7 +748,9 @@ def main():
     try:
         r = ejecutar(["docker", "build", "-q", "-t", IMAGEN, "."])
         if r.rc != 0:
-            raise Parada(f"no se puede construir la imagen de la API: {r.err.strip()[-300:]}")
+            # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+            p(f"   {r.err.strip()[-300:]!r}")
+            raise Parada("no se puede construir la imagen de la API")
         seccion_a(temporal)
         base_ok = seccion_b()
         seccion_c(temporal, base_ok)
@@ -719,7 +759,10 @@ def main():
         p(f"PARADA: {parada}")
     except Exception:  # noqa: BLE001 - error inesperado del propio test: se informa y se limpia
         parada = "error inesperado en el test"
-        p("ERROR INESPERADO:\n" + traceback.format_exc())
+        # La cabecera sola, para que el filtro la publique; la traza, con !r
+        # y sangrada en otra línea que no se publica (K5c).
+        p("ERROR INESPERADO:")
+        p(f"   {traceback.format_exc()!r}")
     finally:
         seccion_s(estado_git_arranque)
         shutil.rmtree(temporal, ignore_errors=True)

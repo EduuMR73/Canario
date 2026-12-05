@@ -147,11 +147,14 @@ import base64
 import concurrent.futures
 import hashlib
 import hmac
+import importlib.util
 import json
+import os
 import pathlib
 import re
 import secrets
 import shutil
+import stat
 import statistics
 import subprocess
 import sys
@@ -161,6 +164,27 @@ import traceback
 import uuid
 
 RAIZ = pathlib.Path.cwd()
+
+# C1: fija y comprueba con stat los modos de lo que se monta en los
+# contenedores (tests/security/modos_montaje.py). Se carga desde la ruta de
+# este mismo fichero, y no con un import normal, para que funcione también con
+# python -I (que no añade el directorio del script a sys.path) y no dependa del
+# directorio actual. Se enlaza por atributo, no por import. Si la ruta es un
+# enlace simbólico o no es un fichero normal, se para: se ejecutaría código de
+# otro sitio.
+_RUTA_MODOS = pathlib.Path(__file__).resolve().parent / "modos_montaje.py"
+try:
+    _MODO_RUTA_MODOS = os.lstat(_RUTA_MODOS).st_mode
+except OSError:
+    _MODO_RUTA_MODOS = 0
+if not stat.S_ISREG(_MODO_RUTA_MODOS):
+    # Aún no existe p(): SystemExit escribe el mensaje en stderr, que
+    # ejecutar_ci.py junta con stdout, y sale con 1 (K5c).
+    raise SystemExit("PARADA: modos_montaje.py no existe o no es un fichero normal")
+_espec = importlib.util.spec_from_file_location("modos_montaje", _RUTA_MODOS)
+_modulo = importlib.util.module_from_spec(_espec)
+_espec.loader.exec_module(_modulo)
+fijar_modos = _modulo.fijar_modos
 PROYECTO = "canario_personal"
 SALIDA = pathlib.Path(tempfile.gettempdir()) / "verificacion_personal.txt"
 BASE = ["docker", "compose", "-p", PROYECTO, "-f", "docker-compose.yml"]
@@ -583,6 +607,9 @@ class Parada(Exception):
 
 
 def p(texto=""):
+    # Un salto de línea o un retorno de carro dentro de texto no puede crear
+    # otra línea en el log: el filtro del CI publica línea a línea (K5c).
+    texto = texto.replace("\r", "\\r").replace("\n", "\\n")
     print(texto, flush=True)
     lineas_salida.append(texto)
 
@@ -614,7 +641,9 @@ def sup(sql):
 def valor(sql):
     r = sup(sql)
     if r.rc != 0:
-        raise Parada(f"consulta como superusuario fallida: {r.err.strip()[:300]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:300]!r}")
+        raise Parada("consulta como superusuario fallida")
     return r.out.strip()
 
 
@@ -631,7 +660,12 @@ def sinc(texto):
 
 def negativo(nombre, cond, control_ok, detalle=""):
     if not control_ok:
-        sinc(f"{nombre}: el control positivo fallo {detalle}".rstrip())
+        # El detalle va en una línea sangrada aparte, como en pasa(): el
+        # filtro del CI publica la línea SIN CONCLUSION y el detalle puede
+        # arrastrar la salida de una orden (tests/security/ejecutar_ci.py).
+        sinc(f"{nombre}: el control positivo fallo")
+        if detalle:
+            p(f"   {detalle}")
         return
     pasa(cond, nombre)
     if not cond and detalle:
@@ -724,7 +758,9 @@ def http(peticiones, red="app", ip=None):
     try:
         respuestas = json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        raise Parada(f"el cliente HTTP no devolvio resultado: {r.err.strip()[-400:]!r}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        raise Parada("el cliente HTTP no devolvio resultado") from None
     for respuesta in respuestas:
         # Diagnóstico: una petición sin respuesta deja un control SIN
         # CONCLUSION; se imprime el tipo de error para que la causa sea
@@ -919,8 +955,9 @@ def preparar_totp(metodo, ruta, token, nombre, datos=None):
     """preparar() para una operación de admin con código: si falla, PARADA."""
     respuesta = una_totp(metodo, ruta, token, datos)
     if respuesta.get("estado") not in (200, 201, 204):
-        raise Parada(f"preparacion fallida ({nombre}): {respuesta.get('estado')} "
-                     f"{respuesta.get('cuerpo', b'')[:200]!r}")
+        # El cuerpo va en una línea sangrada: la PARADA la publica el filtro (K5a).
+        p(f"   {respuesta.get('cuerpo', b'')[:200]!r}")
+        raise Parada(f"preparacion fallida ({nombre}): {respuesta.get('estado')}")
     return respuesta
 
 
@@ -1043,10 +1080,13 @@ CUENTAS = {}
 def seccion_a():
     global IMAGEN_API
     p("=== a) arranque y empresas")
+    # C1: modos de db/, de los secretos falsos y de los secretos (y correo_ca.pem)
+    # que monta compose en todos los servicios sin perfil (secrets/ solo se comprueba).
+    fijar_modos([RAIZ / "db", RAIZ / "secrets", TEMPORAL / "secretos_compose"], excluir=("secrets",))
     r = dc("up", "-d", "--build", "--wait")
     p(f"up -d --build --wait -> codigo {r.rc}")
     if r.rc != 0:
-        p(r.todo.strip()[-2000:])
+        p(f"   {r.todo.strip()[-2000:]!r}")
         raise Parada("no arranca el proyecto")
     registro = "\n".join(lineas_log("api"))
     pasa(TEXTO_VERIFICADO in registro and TEXTO_BLOQUEADO not in registro, "a) la API arranca verificada")
@@ -1056,13 +1096,19 @@ def seccion_a():
         r = gestion("alta-empresa", "--nombre", nombre, "--zona", "Europe/Madrid")
         m = PATRON_ALTA.search(r.out)
         if r.rc != 0 or not m:
-            raise Parada(f"alta-empresa {etiqueta} fallo: {r.todo.strip()[-300:]!r}")
+            # Motivo y código de salida, nunca la salida de la orden: la PARADA la
+            # publica el filtro del CI (mismo patrón que tests/funcionales/lanzar.py:453-458).
+            # La salida va antes, en una línea sangrada que el filtro no publica.
+            p(f"   {r.todo.strip()[-300:]!r}")
+            raise Parada(f"alta-empresa {etiqueta} fallo (codigo {r.rc})")
         EMPRESAS[etiqueta] = (m.group(1), m.group(2))
     r = dc("exec", "-T", "api", "python", "-c", CRIPTO_DENTRO)
     try:
         res = json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        raise Parada(f"no se pudo ejecutar la prueba de cripto dentro de la API: {r.err.strip()[-400:]!r}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        raise Parada("no se pudo ejecutar la prueba de cripto dentro de la API") from None
     pasa(res["rfc6238"] == {str(t): c for t, c in RFC6238_VECTORES.items()},
          "a) cripto.codigo_totp coincide con los 6 vectores de RFC 6238 (apendice B)")
     pasa(all(totp(RFC6238_SECRETO, t // 30, 8) == c for t, c in RFC6238_VECTORES.items()),
@@ -1083,7 +1129,10 @@ def seccion_b():
     m1 = PATRON_INVITACION_GESTION.search(r1.out)
     pasa(r1.rc == 0 and m1 is not None, f"b) alta-admin emite la invitacion del primer admin (codigo {r1.rc})")
     if not m1:
-        raise Parada(f"alta-admin no devolvio la invitacion: {r1.todo.strip()[-300:]!r}")
+        # Motivo y código de salida, nunca la salida de la orden: la PARADA la
+        # publica el filtro del CI y esa salida lleva el token de la invitación
+        # (mismo patrón que tests/funcionales/lanzar.py:453-458).
+        raise Parada(f"alta-admin no devolvio la invitacion (codigo {r1.rc})")
     pasa(TEXTO_SEGUNDO_ADMIN in r1.out, "b) alta-admin recomienda un segundo admin al emitir la invitacion")
     # Repetirlo antes de activar sustituye la invitación: la anterior deja de valer.
     r2 = gestion("alta-admin", "--identificador", EMPRESAS["A"][1], "--email", admin.email)
@@ -1103,11 +1152,13 @@ def seccion_b():
     CUENTAS["admin_a"] = admin
     filas_antes = valor("select count(*) from canal.invitacion_personal;")
     r3 = gestion("alta-admin", "--identificador", EMPRESAS["A"][1], "--email", "intruso@alfa.test")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r3.todo.strip()[-300:]!r}")
     negativo("b) con un admin activado, alta-admin se niega, sale con 1 y no crea nada",
              r3.rc == 1 and TEXTO_YA_HAY_ADMIN in r3.err
              and valor("select count(*) from canal.invitacion_personal;") == filas_antes
              and valor("select count(*) from canal.usuario_personal where email = 'intruso@alfa.test';") == "0",
-             r1.rc == 0, f"salida: {r3.todo.strip()[-300:]!r}")
+             r1.rc == 0, "salida")
     filas = valor(f"select actor || '|' || accion || '|' || objeto_id from canal.registro_auditoria "
                   f"where empresa_id = '{EMPRESAS['A'][0]}' and actor = 'plataforma' order by secuencia;").split()
     pasa(filas == [f"plataforma|invitacion_admin_plataforma|{admin.usuario_id}"] * 2,
@@ -1167,7 +1218,12 @@ def seccion_c():
          "c) activar devuelve 200 con el secreto TOTP (160 bits en base32) y su URI")
     uri = (f"otpauth://totp/Canario:instructor@alfa.test?secret={instr.secreto}&issuer=Canario"
            f"&algorithm=SHA1&digits=6&period=30")
-    pasa(datos.get("uri_totp") == uri, f"c) la URI otpauth es la literal esperada ({datos.get('uri_totp')!r})")
+    # La URI lleva el secreto TOTP de la cuenta de prueba y el filtro del CI
+    # publica las líneas PASA: la línea solo dice su longitud. El oráculo no
+    # cambia, sigue comparando la URI entera.
+    recibida = datos.get("uri_totp")
+    forma = f"<secreto, {len(recibida)} caracteres>" if isinstance(recibida, str) else type(recibida).__name__
+    pasa(recibida == uri, f"c) la URI otpauth es la literal esperada ({forma})")
     pendiente = valor(f"select totp_activo || '|' || (hash_contrasena is null) from canal.usuario_personal "
                       f"where id = '{instr.usuario_id}';")
     # Un booleano concatenado con texto sale como true/false (no t/f).
@@ -1792,7 +1848,10 @@ def seccion_j():
     for nombre, (ok, detalle) in rechazos.items():
         negativo(f"j) reinvitar-admin con {nombre} sale con 1, lo explica y no cambia nada", ok, control, detalle)
     if not m:
-        raise Parada(f"reinvitar-admin no devolvio la invitacion: {r.todo.strip()[-300:]!r}")
+        # Motivo y código de salida, nunca la salida de la orden: la PARADA la
+        # publica el filtro del CI y esa salida lleva el token de la invitación
+        # (mismo patrón que tests/funcionales/lanzar.py:453-458).
+        raise Parada(f"reinvitar-admin no devolvio la invitacion (codigo {r.rc})")
     tras = http([yo(token_b), pt("DELETE", f"/v1/personal/usuarios/{admin_b.usuario_id}/invitacion", token=token_b),
                  login(admin_b, codigo=codigo_libre(admin_b.secreto)[0])])
     negativo("j) en el acto: la sesion anterior da 401 (tampoco puede anular la recuperacion) "
@@ -1895,7 +1954,9 @@ def preparar(peticion, nombre):
     PARADA (no es un resultado, y seguir daría una cascada de FALLA)."""
     r = una(peticion)
     if r.get("estado") not in (200, 201, 204):
-        raise Parada(f"preparacion fallida ({nombre}): {r.get('estado')} {r.get('cuerpo', b'')[:200]!r}")
+        # El cuerpo va en una línea sangrada: la PARADA la publica el filtro (K5a).
+        p(f"   {r.get('cuerpo', b'')[:200]!r}")
+        raise Parada(f"preparacion fallida ({nombre}): {r.get('estado')}")
     return r
 
 
@@ -2080,7 +2141,9 @@ def seccion_k():
     try:
         b = json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        raise Parada(f"no se pudo ejecutar la prueba de bloqueos dentro de la API: {r.err.strip()[-400:]!r}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        raise Parada("no se pudo ejecutar la prueba de bloqueos dentro de la API") from None
     control_den = b["escritura_propia"] == [1, False] and b["lectura_propia"] == [1, False]
     pasa(control_den, f"k3) control: con la asignacion, la escritura y la lectura bloquean la denuncia ({b})")
     negativo("k3) sin la asignacion, ni la escritura ni la lectura bloquean la denuncia (cero filas y libre)",
@@ -2431,7 +2494,9 @@ def seccion_k_no_veraz():
     esperado = [f"suprimidas: empresa_id={EMPRESAS['A'][0]} articulo=art32_3 denuncias=5", "total suprimidas: 5",
                 "solicitudes de registro podadas: 0"]
     control_sup = r.rc == 0 and r.out.strip().splitlines() == esperado
-    pasa(control_sup, f"k10f) gestion suprimir-caducadas suprime las 5 por art32_3 y sale con 0 ({r.out.strip()!r})")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.out.strip()!r}")
+    pasa(control_sup, "k10f) gestion suprimir-caducadas suprime las 5 por art32_3 y sale con 0")
     restos = valor(f"select (select count(*) from canal.denuncia where id in ({lista_sql})) || '|' || "
                    f"(select count(*) from canal.mensaje where denuncia_id in ({lista_sql})) || '|' || "
                    f"(select count(*) from canal.busqueda_seguimiento where denuncia_id in ({lista_sql})) || '|' || "
@@ -3067,7 +3132,9 @@ def seccion_l():
     try:
         res = json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        raise Parada(f"no se pudo ejecutar la prueba de gestion: {r.err.strip()[-400:]!r}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        raise Parada("no se pudo ejecutar la prueba de gestion") from None
     # Control: las transacciones de escritura de las mismas órdenes dan otro
     # modo, así que la consulta distingue uno de otro. Y las dos órdenes
     # llegaron hasta su final esperado sin escribir nada.
@@ -3175,7 +3242,11 @@ def seccion_h():
     guardar_log_api_anterior()
     r = dc_produccion("up", "-d", "--wait", "api")
     if r.rc != 0:
-        raise Parada(f"no arranca la API con los limites de produccion: {r.todo.strip()[-500:]}")
+        # Motivo y código de salida, nunca la salida de la orden: la PARADA la
+        # publica el filtro del CI (mismo patrón que tests/funcionales/lanzar.py:453-458).
+        # La salida va antes, en una línea sangrada que el filtro no publica.
+        p(f"   {r.todo.strip()[-500:]!r}")
+        raise Parada(f"no arranca la API con los limites de produccion (codigo {r.rc})")
     pasa(TEXTO_LIMITES_PRODUCCION in "\n".join(lineas_log("api")),
          f"h) la API arranca con los limites de produccion ({TEXTO_LIMITES_PRODUCCION!r})")
     maximo, ventana = LIMITE_ACCESO
@@ -3434,7 +3505,10 @@ def main():
         p(f"PARADA: {parada}")
     except Exception:  # noqa: BLE001 - error inesperado del propio test: se informa y se limpia
         parada = "error inesperado en el test"
-        p("ERROR INESPERADO:\n" + traceback.format_exc())
+        # La cabecera sola, para que el filtro la publique; la traza, con !r
+        # y sangrada en otra línea que no se publica (K5c).
+        p("ERROR INESPERADO:")
+        p(f"   {traceback.format_exc()!r}")
     finally:
         dc("start", "redis")
         if estado["falla"] or parada is not None:
