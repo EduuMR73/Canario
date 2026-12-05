@@ -582,6 +582,11 @@ def recrear_broker():
 # ---------------------------------------------------------------------------
 # Comprobaciones
 # ---------------------------------------------------------------------------
+def redes_de(servicios, nombre):
+    """Las redes de un servicio del compose, como conjunto de nombres."""
+    return set((servicios.get(nombre) or {}).get("networks") or {})
+
+
 def seccion_a():
     p("=== a) el compose real")
     r = dc("config", "--format", "json", override=False)
@@ -612,11 +617,31 @@ def seccion_a():
     config_canje = [(c.get("subnet"), c.get("ip_range")) for c in (canje.get("ipam") or {}).get("config", [])]
     pasa(canje.get("internal") is True and config_canje == [(SUBRED_CANJE, RANGO_CANJE)],
          f"a) canje: interna, {SUBRED_CANJE} y rango automatico {RANGO_CANJE} ({canje.get('internal')}, {config_canje})")
-    pasa(not redes.get("salida", {}).get("internal"), "a) salida no es interna (la salida a internet del broker)")
+    pasa(not redes.get("salida", {}).get("internal"),
+         "a) salida no es interna (la salida a internet del broker y el cartero)")
+    # salida es del broker y del cartero: docs/threat-model.md, 6.3 (l.100, el
+    # cartero tiene salida a internet por salida, con el patrón del broker) y
+    # l.803 (límite asumido: el cartero puede conectar a cualquier sitio por
+    # salida). Cualquier otro servicio en salida tendría internet sin haberlo
+    # decidido, y la API, que guarda las claves, nunca puede estar.
     en_salida = sorted(n for n, s in servicios.items() if "salida" in (s.get("networks") or {}))
-    pasa(en_salida == ["broker"], f"a) en salida solo esta el broker ({en_salida})")
+    pasa(en_salida == ["broker", "cartero"], f"a) en salida solo estan el broker y el cartero ({en_salida})")
     pasa("broker" not in [n for n, s in servicios.items() if "app" in (s.get("networks") or {})],
          "a) el broker no esta en la red app")
+    # El cartero tiene salida a internet y la credencial SMTP: si estuviera
+    # también en app, canje o data, sería un puente entre internet y la API,
+    # el broker o la base de datos. Las tres con su nombre real del compose
+    # (docker-compose.yml, cartero: correo y salida).
+    # Control positivo: el mismo cálculo sobre un compose sintético con el
+    # cartero también en app tiene que dar FALLA en las dos comprobaciones que
+    # lo ven. Si no la da, las cuatro líneas del cartero son SIN CONCLUSION.
+    sintetico = {"cartero": {"networks": {"correo": {}, "salida": {}, "app": {}}}}
+    control_cartero = redes_de(sintetico, "cartero") != {"correo", "salida"} and "app" in redes_de(sintetico, "cartero")
+    redes_cartero = redes_de(servicios, "cartero")
+    negativo('a) redes del cartero: exactamente {"correo", "salida"}', redes_cartero == {"correo", "salida"},
+             control_cartero, f"redes del cartero: {sorted(redes_cartero)!r}")
+    for red in ("app", "canje", "data"):
+        negativo(f"a) el cartero no esta en la red {red}", red not in redes_cartero, control_cartero)
     # La API es la única otra pieza de canje, con la IP a la que atiende el
     # broker: si la tuviera otra, el broker serviría a quien no debe.
     en_canje = sorted(n for n, s in servicios.items() if "canje" in (s.get("networks") or {}))
