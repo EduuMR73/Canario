@@ -1577,8 +1577,11 @@ def comprobar_version_postgres():
     # Igualdades positivas con literal: si no responden, FALLA, nunca un PASA vacío.
     pasa(entorno.get("PG_VERSION") == PG_VERSION,
          f"e) postgres: la imagen construida declara PG_VERSION={PG_VERSION} ({entorno.get('PG_VERSION')!r})")
+    # Sin el hash en el mensaje: un hex de 64 sin el prefijo sha256: tiene la
+    # forma de un secreto para el filtro del CI, que bloquearía la batería
+    # entera. La comparación es con el literal PG_SHA256 de esta batería.
     pasa(entorno.get("PG_SHA256") == PG_SHA256,
-         f"e) postgres: la imagen construida declara PG_SHA256={PG_SHA256}")
+         "e) postgres: la imagen construida declara el PG_SHA256 literal de la bateria")
     # Control: la misma función sobre JSON sintéticos. Una menor 18.99 con la
     # fecha de hace 30 días ya era elegible (FALLA); con la de hoy no (PENDIENTE).
     # Y 18.10 frente a 18.9 es mayor (tuplas de enteros, no cadenas).

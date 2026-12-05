@@ -668,7 +668,12 @@ def seccion_c(temporal, base_ok):
     pasa(control_rota, f"c) control: una copia que no se puede importar falla (codigo {r_rota.rc})")
     controles = base_ok and control_sana and control_rota
     for i, (nombre, viejo, nuevo, prueba, rompe) in enumerate(MUTANTES, 1):
-        etiqueta = f"c) mutante {i} ({nombre}: {rompe}) lo detecta {prueba}"
+        # El nombre de la prueba no va en la etiqueta: es un identificador
+        # largo con forma de base64url (43 o más de [A-Za-z0-9_-]) y la regla
+        # de forma del filtro del CI bloquearía la batería entera. Va en una
+        # línea sangrada con !r, que el filtro no publica.
+        etiqueta = f"c) mutante {i} ({nombre}: {rompe}) lo detecta su prueba"
+        p(f"   prueba del mutante {i}: {prueba!r}")
         app = copia_de_app(temporal, f"mutante_{i}")
         ruta = app / nombre
         texto = ruta.read_bytes().decode("utf-8")
