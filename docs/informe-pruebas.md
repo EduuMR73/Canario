@@ -386,6 +386,70 @@ No hay un mínimo de eventos por escalón: un solo escalón que refute refuta H7
 
 **Qué no es un arreglo.** Subir el plazo de 0,2 s o las 20 conexiones, reintentar el pool o filtrar los 503 no se plantea a partir de este resultado: serían parches. Si H7 se confirma, el arreglo de raíz es repartir la carga del bucle (otro bloque); si se refuta con el bucle sano, primero se descartan un Redis lento y la contención con los hilos, y después se discute el tamaño del pool con su propia medida; si se refuta por Redis, se investiga Redis.
 
+### H7-L2 y su criterio (05/12/2026, escrito antes de medir)
+
+Hipótesis nueva, fuera de las congelaciones anteriores (como H7). Sale del plan H7-L2 v5 (F1, fuera del repositorio), con el visto bueno de seguridad, QA y python-async. El apartado H7 no cambia.
+
+**H7-L2 (L2 × 3 diagnóstica, causa del limitador no disponible).** Es H7 llevada a la L2: los 503 del limitador de la fase `carga` los causa el bucle de eventos saturado, que agota el pool de 20 conexiones con Redis, y no un incidente de Redis. Se mide en F4, con una L2 × 3 desde la rama `diag/h7-l2` (sobre `40e1b88`, el commit medido el día 1, con el mismo `app/` que dio FALLA) y con la instrumentación de F2. Es diagnóstica, como H7 sobre la L1 × 1 (l.355): le basta este criterio, en un commit propio y con push antes de medir. No cambia ningún oráculo de L2 ni su RESULTADO GLOBAL: H7-L2 es información, con su propio veredicto.
+
+**Unidad.** La fase `carga` de cada repetición de L2 (`tests/estres/lanzar.py:4049`: `cal` 30 s, `base` 120 s, `carga` 120 s y `recup` 120 s). "INUNDACION" es solo la etiqueta de la consola (`:7239`). La ventana es `[t0 + desde_s, t0 + hasta_s]` de esa fase (`:6081`). N = eventos `limitador_no_disponible` en la ventana.
+
+**Datos.** Todo sale de `fases.csv` de la L2 × 3, que añade F2: una fila por repetición y fase, con las columnas de `COLUMNAS_LIMITADOR` (`lanzar.py:2544-2550`) más `repeticion`, `fase`, `limitador_no_disponible`, `sonda_salud_p95_ms`, `sonda_directa_p95_ms` y `cpu_redis_media`. No se usan `resultados.csv`, `cubierto` ni `no_evaluable`. N = `limitador_no_disponible` de la fila `carga` de cada repetición. Una fase `carga` **cuenta** si N ≥ 1. Las que no cuentan se informan aparte, con sus cifras y sin veredicto, y no entran en el de H7-L2, salvo `limitador_permiso >= 1`, que decide en el paso 2 (una ACL cambiada no depende de la carga). `sonda_salud_p95_ms` y `sonda_directa_p95_ms` van en milisegundos y `cpu_redis_media` en porcentaje de una CPU. Los cocientes son exactos, sin redondear.
+
+No hay ventana de arranque que exima nada: en L2 cada repetición levanta su pila, y el único `start` esperado de Redis es el de la preparación de la repetición, antes del alta de las empresas y de la fase `cal`; la API no arranca hasta que Redis está sano (`depends_on` con `service_healthy`, `docker-compose.yml:269-273`). Cualquier otro `start` de Redis es un reinicio por `restart: unless-stopped` tras una muerte. La pausa del control (i) no deja `start`: el detector solo trata `start` y `die` como arranque o muerte (`lanzar.py:804-824`). `arranques_redis_vistos` cuenta los `start` de Redis de toda la repetición, así que vale lo mismo en todas sus filas. Solo una fase `carga` con `arranques_redis_vistos = 1` llega a los pasos 3 y 4: el valor 0 lo para el paso 1 y un valor de 2 o más, el paso 2.
+
+**La sonda que decide.** Decide `sonda_salud`, la sonda que pasa por Caddy (`lanzar.py:7245-7248`), la misma que publica la consola de L2. `sonda_directa_p95_ms`, la de `/salud` sin pasar por Caddy, es información y no cambia el veredicto; es una desviación declarada.
+
+**Orden de evaluación.** Se aplica el primer paso que decide:
+
+1. **Validez del instrumento: SIN CONCLUSION** si se cumple cualquiera:
+   - la salida tiene alguna de estas líneas SIN CONCLUSION de la ejecución: `el control positivo final no se ve completo`, `lineas ilegibles en el stream de docker events`, `el stream de docker events murio durante la ejecucion` o `el detector no concilia`;
+   - aparece alguna línea `AVISO limitador` (imagen anterior al commit `2984072`, o log alterado), o `limitador_sin_dato`, `limitador_fuera_de_conjunto`, `limitador_espera_anomala`, `pool_espera_sin_dato` o `pool_espera_fuera_de_conjunto` es mayor que 0 en alguna fila de `fases.csv`;
+   - la fila `carga` de alguna repetición tiene vacía alguna celda del limitador o, si cuenta, `sonda_salud_p95_ms` o `cpu_redis_media`, o su N es distinto de la suma de `limitador_pool_agotado`, `limitador_permiso`, `limitador_plazo`, `limitador_conexion`, `limitador_otra`, `limitador_sin_dato` y `limitador_fuera_de_conjunto`;
+   - `arranques_redis_vistos = 0` (el detector no vio el arranque de Redis de la preparación);
+   - con `arranques_redis_vistos = 1`, `conexion_dentro_arranque` o `permiso_dentro_arranque` es mayor que 0 en alguna fila (el supuesto de que el único `start` es anterior a la carga es falso: se para y se explica, no se reinterpreta);
+   - en la fase `carga` de alguna repetición falta al menos una muestra de la sonda de Redis, una de `run_delay` del hilo del bucle o una de PSI; o alguna de esas columnas de `fases.csv` tiene un valor `None` o vacío; o la comprobación anti-fuga de F2.5 no da PASA;
+   - falla cualquiera de los controles positivos (i) y (ii) de abajo.
+
+   El "NO CUADRA" de H14 (`lanzar.py:4712`) NO cuenta en el paso 1: se publica al lado del veredicto, como información.
+2. **Permiso, muerte o reinicio de Redis.** Si alguna fila de `fases.csv`, cuente o no, tiene `limitador_permiso >= 1`, H7-L2 queda **REFUTADA, incidente de Redis**, aunque la muestra sea menor de 20. Si la puerta emite alguna línea `murio redis`, H7-L2 queda **REFUTADA, incidente de Redis**, salvo que la puerta atribuya esa muerte a "OOM global de la VM", que deja H7-L2 SIN CONCLUSION. Si `arranques_redis_vistos >= 2` sin ninguna línea `murio redis`, SIN CONCLUSION (el detector no cuadra).
+3. **Muestra mínima: SIN CONCLUSION** si la suma de N de las fases `carga` que cuentan es menor que 20.
+4. **Cada fase `carga` que cuenta**, en este orden, y vale el primero que se cumple:
+   - **REFUTA, incidente de Redis**, si `limitador_conexion / N >= 0,10` (`permiso` ya lo decide el paso 2).
+   - **CONFIRMA** si se cumplen todas: `limitador_pool_agotado / N >= 0,90`; `limitador_conexion = 0`, `limitador_permiso = 0` y `limitador_otra = 0`; `sonda_salud_p95_ms >= 200`; `cpu_redis_media <= 20`; y `pool_espera_025_a_05 + pool_espera_mas_05 > limitador_pool_agotado / 2`. (`limitador_otra` se exige a cero porque una causa desconocida impide afirmar el mecanismo; la rama que refuta no lo exige.)
+   - **REFUTA, pool agotado con el bucle sano** (pool insuficiente, Redis lento sin reinicio o contención entre el bucle y los hilos), si `limitador_pool_agotado / N >= 0,90`, `sonda_salud_p95_ms < 50` y `pool_espera_menos_025 > limitador_pool_agotado / 2`.
+   - **ZONA GRIS** en cualquier otro caso (por ejemplo, la sonda entre 50 y 200 ms o las esperas mezcladas). Se informa como tal, con sus cifras.
+
+No hay un mínimo de eventos por fase `carga`: una sola fase `carga` que refute refuta H7-L2, aunque tenga pocos eventos.
+
+**Veredicto de H7-L2:** REFUTADA si decide el paso 2 o si alguna fase `carga` que cuenta refuta; CONFIRMADA si hay al menos una fase `carga` que cuenta y todas las que cuentan confirman; ZONA GRIS en cualquier otro caso.
+
+Valen sin cambios, con "escalón" leído como "fase `carga`", estos párrafos de H7: "Límite del veredicto" (l.383), "Cómo se lee la espera" (l.385) y "Qué no es un arreglo" (l.387).
+
+**Evidencia conocida del día 1, declarada antes de medir** (L2 × 3 sobre `40e1b88`, consola `%TEMP%\canario_l2_1_salida.txt`, temporal):
+- `sonda_salud` p95 en `carga` de 12, 141 y 91 ms en las repeticiones 1, 2 y 3 (líneas 42, 83 y 124 de esa consola).
+- `TimeoutError` en 37 de 155 eventos en la repetición 2 (línea 86) y en 14 de 299 en la repetición 3 (línea 127). Ese `TimeoutError` se clasifica como `plazo` (`app/limitador.py:288`).
+- La repetición 1 no tiene eventos del limitador.
+- En la repetición 2, `pool_agotado / N` = 118/155 = 0,761, valor medido y no solo cota: en `rep2/log_api.txt` de esa ejecución (`%TEMP%\canario_estres_salida_lai61g7a`, temporal), los 155 eventos dan `causa=pool_agotado` en los 118 `ConnectionError` (103 con `espera=0.25-0.5` y 15 con `espera=<0.25`) y `causa=plazo` en los 37 `TimeoutError`, sin ningún `conexion`: con esos datos solo caben REFUTA o ZONA GRIS.
+- El criterio no se ajusta a estos datos: se escribió para la medida siguiente y se publica sin cambiar por ellos.
+
+**Límite declarado.** El p95 de la fase no ve ráfagas cortas (l.383): una saturación del bucle en ráfagas cortas puede no verse en `sonda_salud_p95_ms`. El `run_delay` del hilo del bucle, PSI y el retraso del bucle son información y no cambian el veredicto.
+
+**Controles positivos de F4.** Si cualquiera falla, H7-L2 da SIN CONCLUSION.
+- **Ventanas DISJUNTAS en la `cal` de la repetición 1** (`cal` dura 30 s, `lanzar.py:4049`). Literales, en segundos desde el inicio de `cal`: la pausa de Redis empieza en 4 y dura 2 s; la carga de CPU se lanza en 12 y su `die` debe llegar como tarde en 22. Quedan 8 s de margen antes de la BASE. Las ventanas REALES salen de docker events: `pause` y `unpause` de Redis, y `start` y `die` del contenedor de carga. Las muestras de CPU de la carga se toman de docker stats dentro de su `[start, die]`. SIN CONCLUSION si falta alguna de esas marcas, si las ventanas reales se solapan o si el `die` llega después de los 22 s.
+- **(i) Pausa de Redis de 2 s.** Su ventana sale de las marcas `pause` y `unpause` de docker events (`lanzar.py:740-752`), y las dos marcas tienen que existir. Dentro de ella tiene que haber al menos 1 evento `plazo` o `conexion` y al menos una muestra de la sonda de Redis por encima de 1000 ms. El detector solo trata `start` y `die` como arranque o muerte (`:804-824`), así que la pausa no dispara el paso 2.
+- **(ii) Presión de CPU real.** Un contenedor de carga con la imagen de k6 fijada por digest, en el cpuset 2,4, con `--network none` y el endurecimiento de los demás contenedores efímeros. Corre un script literal, un bucle de CPU sin red y de iteraciones cortas, para que pare a tiempo:
+  ```
+  export const options = { scenarios: { carga: { executor: "constant-vus", vus: 3, duration: "8s", gracefulStop: "0s" } } }; export default function () { let x = 0; for (let i = 0; i < 1e6; i++) { x += i; } }
+  ```
+  Lleva 3 VUs para no depender de GOMAXPROCS = 2; si se reduce a 2, la salida lo declara. La duración de 8 s deja margen para el arranque de k6, y la ventana que vale es la de docker events, no la del script. Vale si en su ventana la CPU media del contenedor de carga supera el 80 % de los 2 núcleos (`CPUPerc` > 160 en docker stats), el `total` de PSI diferenciado es mayor que 0 y el `run_delay` del hilo del bucle es mayor que 0.
+
+**Literal `g` de F3.** g = 1,0 s, fijado aquí antes de medir L3. Es la banda de guarda de L3 alrededor de cada frontera de minuto: el VU no lanza una llegada cuya hora de inicio caiga en `[F - g, F + g]`. Cubre el p99 más alto del día 1 (657 ms, repetición 3), y nunca se saca de la propia medida, porque L3 no tiene BASE.
+
+**Si H7-L2 sale ZONA GRIS**, se lanza una L2 × 1 con `--d2` en una consola aparte. No cuenta para el veredicto y no forma parte de F4.
+
+El veredicto vale para la L2 de F4 y no reinterpreta la del día 1.
+
 ### Congelación de P6 (25/11/2026, escrita antes de medir)
 
 Producción en `e2bd349` con PostgreSQL 18.7, desplegada el 25/11/2026 a las 18:49 UTC. Las cifras salen de P5 en producción, desde la red B, a las 19:33 UTC (300 respuestas, 0 errores), y se congelan como literales en `tests/produccion/lanzar.py`: `P5_P50_MS = 428.0`, `P5_P95_MS = 634.4`, `P5_MAX_MS = 961.7` y `P6_P50_B_MAX_MS = 856.0` (2 × p50). La latencia de B es sobre todo la de la red móvil; por eso P6 se compara con esta línea base y no con un umbral absoluto. Las vecinas son 5, con el HMAC `210d0bba62fb47aca06fded4221abf56685b24cf31f2c17c84740b040abd16d2`.
