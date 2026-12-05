@@ -4,11 +4,14 @@
 Comprueba con una lista blanca .github/ (los dos workflows y dependabot.yml)
 y lo que el CI exige del código de tests/ (C1, el modo hostil, el detalle de
 negativo(), la cadena prohibida del mecanismo de desactivar C1 y K5, lo que
-puede llegar a una línea que publica el filtro). Después aplica 186 mutantes,
-cada uno sobre una copia en memoria, y exige que salga su motivo literal entre
-los motivos (o entre los SIN CONCLUSION, en el mutante de la firma) (plan del
-CI, v3 §5.1 a v9). Además, 6 casos de YAML fuera del subconjunto que se admite
-tienen que dar SIN CONCLUSION.
+puede llegar a una línea que publica el filtro, y C5: el --chmod literal de
+los COPY del contexto de las imágenes). Después aplica 195 mutantes, cada uno
+sobre una copia en memoria, y exige que salga su motivo literal entre los
+motivos (o entre los SIN CONCLUSION, en el mutante de la firma) (plan del CI,
+v3 §5.1 a v9, y oleada 1). Los de ejecución (MUTANTES_EJECUCION) se miden con
+la autoprueba de la copia mutada de ejecutar_ci.py, lanzada en un subproceso.
+Además, 6 casos de YAML fuera del subconjunto que se admite tienen que dar SIN
+CONCLUSION.
 
 Control: los ficheros reales tienen que dar 0 motivos. Si no, todos los
 mutantes son SIN CONCLUSION (un mutante solo prueba algo si el original está
@@ -45,31 +48,33 @@ RUNNER = "ubuntu-24.04"
 BATERIAS = ("arranque", "copias", "denuncia", "despliegue", "escaneos", "esqueleto", "esquema", "externo",
             "inyeccion", "login_externo", "personal", "registro", "sesion", "spa", "unitarios", "web")
 # Orden fijo de R en veredicto (v6 §1).
-ORDEN_R = ("workflows", "ruff", "vitest", "arranque", "copias", "denuncia", "despliegue", "escaneos", "esqueleto",
-           "esquema", "externo", "inyeccion", "login_externo", "personal", "registro", "sesion", "spa", "unitarios",
-           "web", "funcionales")
+ORDEN_R = ("workflows", "ruff", "vitest", "c5", "arranque", "copias", "denuncia", "despliegue", "escaneos",
+           "esqueleto", "esquema", "externo", "inyeccion", "login_externo", "personal", "registro", "sesion", "spa",
+           "unitarios", "web", "funcionales")
 JOBS_CI = (*ORDEN_R, "veredicto")
 # K3: literal entero, escrito a mano y no construido con join: así no se
 # deriva de ORDEN_R, que es lo que se compara.
 R_LITERAL = (
-    "${{ needs.workflows.result }},${{ needs.ruff.result }},${{ needs.vitest.result }},${{ needs.arranque"
-    ".result }},${{ needs.copias.result }},${{ needs.denuncia.result }},${{ needs.despliegue.result }},${"
+    "${{ needs.workflows.result }},${{ needs.ruff.result }},${{ needs.vitest.result }},${{ needs.c5.resul"
+    "t }},${{ needs.arranque.result }},${{ needs.copias.result }},${{ needs.denuncia.result }},${{ needs.d"
+    "espliegue.result }},${"
     "{ needs.escaneos.result }},${{ needs.esqueleto.result }},${{ needs.esquema.result }},${{ needs.exter"
     "no.result }},${{ needs.inyeccion.result }},${{ needs.login_externo.result }},${{ needs.personal.resu"
     "lt }},${{ needs.registro.result }},${{ needs.sesion.result }},${{ needs.spa.result }},${{ needs.unit"
     "arios.result }},${{ needs.web.result }},${{ needs.funcionales.result }}"
 )
 # K2: los timeouts de ci.yml, provisionales hasta medir R0 (v5 §2).
-TIMEOUTS = {"workflows": 10, "ruff": 10, "vitest": 30, "arranque": 45, "copias": 45, "denuncia": 60,
+TIMEOUTS = {"workflows": 10, "ruff": 10, "vitest": 30, "c5": 45, "arranque": 45, "copias": 45, "denuncia": 60,
             "despliegue": 45, "escaneos": 90, "esqueleto": 45, "esquema": 60, "externo": 45, "inyeccion": 45,
             "login_externo": 60, "personal": 120, "registro": 60, "sesion": 45, "spa": 120, "unitarios": 60,
             "web": 45, "funcionales": 120, "veredicto": 5}
-TEST_LITERAL = 'test "$R" = "' + ",".join(["success"] * 20) + '"'
+TEST_LITERAL = 'test "$R" = "' + ",".join(["success"] * 21) + '"'
 GRUPO_LITERAL = "${{ github.workflow }}-${{ github.ref }}"
 PASO_IMAGEN = 'echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"\ntest -n "$ImageVersion"\n'
 ORDENES = {"workflows": ["python3 tests/security/verificar_ci.py", "python3 tests/security/ejecutar_ci.py autoprueba"],
            "ruff": ["python3 tests/security/ejecutar_ci.py ruff"],
            "vitest": ["python3 tests/security/ejecutar_ci.py vitest"],
+           "c5": ["python3 tests/security/ejecutar_ci.py c5"],
            "funcionales": ["python3 tests/security/ejecutar_ci.py funcionales"]}
 for _b in BATERIAS:
     ORDENES[_b] = [f"python3 tests/security/ejecutar_ci.py bateria {_b}"]
@@ -314,6 +319,34 @@ EJECUTAR_CI = "tests/security/ejecutar_ci.py"
 ESPERADO_PRECONTROL = {"umask": "0077", "checkout": "700", "app/cripto.py": "600", "fichero_nuevo": "600"}
 # Construida por partes para que este fichero no se detecte a sí mismo.
 CADENA_SIN_C1 = ("CANARIO_" + "SIN_C1").encode()
+# C5 (plan de la oleada 1, §2): cada COPY o ADD del contexto de las dos
+# imágenes lleva exactamente --chmod=a=r,u+w,a+X (ficheros 644 y directorios
+# 755 de root, sea cual sea el modo del anfitrión) o está en la lista de
+# exentos con su porqué. Un COPY nuevo que no está en ninguna de las dos da
+# motivo: si no, entraría con el modo del anfitrión sin que nadie lo decida.
+DOCKERFILES_C5 = ("Dockerfile", "proxy/Dockerfile")
+OPCION_C5 = "--chmod=a=r,u+w,a+X"
+# Origen y destino de los COPY con el --chmod literal.
+TABLA_C5 = {
+    "Dockerfile": ("app/ /srv/app/",),
+    "proxy/Dockerfile": ("Caddyfile Caddyfile.produccion global.caddy servidor.caddy comun.caddy /etc/caddy/",
+                         "estatico/ /srv/estatico/"),
+}
+# Fuera de la tabla, la línea entera y literal:
+# - Dockerfile, requirements.txt: lo lee root en la etapa de construcción
+#   (pip install), y esa etapa no llega a la imagen final.
+# - proxy/Dockerfile, los tres COPY --from=spa: --chown=node, y quien los lee
+#   (npm y ng build, como node) es su dueño. Tampoco llegan a la imagen final.
+EXENTOS_C5 = {
+    "Dockerfile": ("COPY requirements.txt /tmp/requirements.txt",),
+    "proxy/Dockerfile": ("COPY --from=spa --chown=node:node package.json package-lock.json .npmrc ./",
+                         "COPY --from=spa --chown=node:node angular.json tsconfig.json tsconfig.app.json "
+                         "tsconfig.spec.json ./",
+                         "COPY --from=spa --chown=node:node src/ src/"),
+}
+# COPY --from=<etapa>: copian de otra etapa de la misma imagen, no del
+# contexto, así que no son de C5.
+ETAPAS_C5 = {"Dockerfile": ("construccion",), "proxy/Dockerfile": ("compilacion",)}
 
 
 def p(texto=""):
@@ -761,8 +794,8 @@ def _reglas_ci(doc, texto, motivos):
     if veredicto.get("if") != "always()":
         motivos.append("veredicto sin if: always()")
     necesita = veredicto.get("needs")
-    if not isinstance(necesita, list) or sorted(map(str, necesita)) != sorted(ORDEN_R) or len(necesita) != 20:
-        motivos.append("veredicto no depende de los 20 jobs")
+    if not isinstance(necesita, list) or sorted(map(str, necesita)) != sorted(ORDEN_R) or len(necesita) != 21:
+        motivos.append("veredicto no depende de los 21 jobs")
     pasos = [p for p in veredicto.get("steps") or [] if isinstance(p, dict)]
     if len(pasos) != 2 or not isinstance(pasos[-1].get("env"), dict):
         motivos.append("veredicto con pasos distintos de los literales")
@@ -1269,9 +1302,28 @@ def _reglas_codigo(arbol, motivos, sin_conclusion):
                         if c.args and isinstance(c.args[0], ast.Constant) and c.args[0].value == 0o077]
     if not hostil or not umask or not _llamadas(hostil, "cerrar_checkout") or not _llamadas(hostil, "evaluar_precontrol"):
         motivos.append("modo hostil ausente")
-    for suborden in ("suborden_pila", "suborden_ruff", "suborden_vitest"):
+    for suborden in ("suborden_pila", "suborden_ruff", "suborden_vitest", "suborden_c5"):
         if suborden not in funciones or not _llamadas(funciones[suborden], "modo_hostil"):
             motivos.append("modo hostil ausente")
+    # C5: suborden_c5 usa el resultado del control temporal antes de informar
+    # de las imágenes. Por forma, no basta con que la llamada exista: un if
+    # cuya condición es exactamente "not control_c5(...)" (UnaryOp(Not,
+    # Call(Name("control_c5")))), con return False en su cuerpo y antes de la
+    # primera llamada a informar_c5. Así un control ignorado o neutralizado
+    # ("if not (control_c5(t) or True)") da motivo. Límite declarado: ningún
+    # caso sin Docker ejecuta suborden_c5; esto lo cubre la forma, no la
+    # ejecución.
+    c5 = funciones.get("suborden_c5")
+    informes = [c.lineno for c in _llamadas(c5, "informar_c5")] if c5 else []
+    guardas = [n for n in ast.walk(c5) if isinstance(n, ast.If)
+               and isinstance(n.test, ast.UnaryOp) and isinstance(n.test.op, ast.Not)
+               and isinstance(n.test.operand, ast.Call) and isinstance(n.test.operand.func, ast.Name)
+               and n.test.operand.func.id == "control_c5"
+               and any(isinstance(s, ast.Return) and isinstance(s.value, ast.Constant) and s.value.value is False
+                       for s in n.body)
+               and all(n.lineno < linea for linea in informes)] if c5 else []
+    if not guardas:
+        motivos.append("C5 sin control positivo en suborden_c5")
     literal = None
     for nodo in ast.walk(arboles[EJECUTAR_CI]):
         if isinstance(nodo, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "ESPERADO_PRECONTROL"
@@ -1281,10 +1333,56 @@ def _reglas_codigo(arbol, motivos, sin_conclusion):
         motivos.append("precontrol con literal distinto")
 
 
+def _reglas_c5(arbol, motivos, sin_conclusion):
+    """C5: los COPY y ADD de los dos Dockerfile, contra TABLA_C5, EXENTOS_C5 y
+    ETAPAS_C5. El motivo lleva la ruta y la línea del fichero."""
+    for ruta in DOCKERFILES_C5:
+        if ruta not in arbol:
+            motivos.append(f"C5 falta {ruta}")
+            continue
+        vistos = []
+        for numero, cruda in enumerate(_texto(arbol, ruta).split("\n"), 1):
+            # Sin "# syntax=": traería el frontend de Dockerfile de Docker Hub
+            # en cada build. Más estricta que BuildKit, que solo la lee al
+            # principio: aquí cuenta en cualquier línea. Hueco de la oleada 2:
+            # BUILDKIT_SYNTAX por --build-arg o por build.args del compose.
+            if re.match(r"\s*#\s*syntax\s*=", cruda, re.IGNORECASE):
+                motivos.append(f"C5 con # syntax=: {ruta}")
+            linea = cruda.strip()
+            palabras = linea.split()
+            if not palabras or palabras[0].upper() not in ("COPY", "ADD"):
+                continue
+            if linea.endswith("\\"):
+                # Una instrucción partida no se lee a medias.
+                sin_conclusion.append(f"C5 COPY en varias lineas: {ruta}:{numero}")
+                continue
+            inicio = 1
+            while inicio < len(palabras) and palabras[inicio].startswith("--"):
+                inicio += 1
+            opciones, resto = palabras[1:inicio], " ".join(palabras[inicio:])
+            etapas = [o[len("--from="):] for o in opciones if o.startswith("--from=")]
+            if palabras[0].upper() == "COPY" and len(etapas) == 1 and etapas[0] in ETAPAS_C5[ruta]:
+                continue
+            if linea in EXENTOS_C5[ruta]:
+                continue
+            if palabras[0].upper() == "COPY" and not etapas and resto in TABLA_C5[ruta]:
+                vistos.append(resto)
+                if not any(o.startswith("--chmod") for o in opciones):
+                    motivos.append(f"C5 sin --chmod literal: {ruta}:{numero}")
+                elif opciones != [OPCION_C5]:
+                    motivos.append(f"C5 con un --chmod distinto del literal: {ruta}:{numero}")
+                continue
+            motivos.append(f"C5 COPY del contexto fuera de la tabla: {ruta}")
+        for resto in TABLA_C5[ruta]:
+            if vistos.count(resto) != 1:
+                motivos.append(f"C5 COPY de la tabla ausente o duplicado: {ruta}: {resto}")
+
+
 def revisar(arbol):
     """Devuelve (motivos, sin_conclusion)."""
     motivos, sin_conclusion = [], []
     _reglas_github(arbol, motivos)
+    _reglas_c5(arbol, motivos, sin_conclusion)
     for ruta in (CI, CONTROL):
         if ruta not in arbol:
             continue
@@ -1427,6 +1525,9 @@ ESCANEOS = "tests/security/verificar_escaneos.py"
 ESQUEMA = "tests/security/verificar_esquema.py"
 GOOGLE_REAL = "tests/security/verificar_google_real.py"
 MODOS = "tests/security/modos_montaje.py"
+DOCKERFILE = "Dockerfile"
+PROXY_DOCKERFILE = "proxy/Dockerfile"
+COPY_API = "COPY --chmod=a=r,u+w,a+X app/ /srv/app/\n"
 # Motivos literales de K5a y K5b.
 _K5A = "salida de orden en una linea de resultado ({forma}): {ruta}"
 _K5B = "salida de orden sin !r en un print ({forma}): {ruta}"
@@ -1504,7 +1605,7 @@ MUTANTES = [
     (25, _run_ruff("python3 tests/security/ejecutar_ci.py ruff || true"), "|| true en run"),
     (26, _run_ruff("set +e && python3 tests/security/ejecutar_ci.py ruff"), "set +e en run"),
     (27, en_fichero(CI, "\npermissions: {}\n", "\n"), "falta permissions: {} en la raiz"),
-    (28, en_job("veredicto", "      - funcionales\n", ""), "veredicto no depende de los 20 jobs"),
+    (28, en_job("veredicto", "      - funcionales\n", ""), "veredicto no depende de los 21 jobs"),
     (29, en_job("veredicto", 'test "$R" = "success,', 'test "$R" = "'),
      "veredicto: cadena de test distinta del literal"),
     *[(30 + i, en_job("ruff", PERMISOS_RUFF, PERMISOS_RUFF + f"      {permiso}: write\n"),
@@ -1740,11 +1841,56 @@ MUTANTES = [
           "async def main():\n    pass",
           "match x:\n    case [*main]:\n        pass",
           "match x:\n    case {**main}:\n        pass"))],
+    # Oleada 1, C5 (§5): el --chmod literal de los COPY del contexto.
+    (187, en_fichero(DOCKERFILE, COPY_API, "COPY app/ /srv/app/\n"), "C5 sin --chmod literal: Dockerfile:37"),
+    (188, en_fichero(PROXY_DOCKERFILE, "COPY --chmod=a=r,u+w,a+X Caddyfile ", "COPY --chmod=777 Caddyfile "),
+     "C5 con un --chmod distinto del literal: proxy/Dockerfile:76"),
+    (189, nuevo_al_final(PROXY_DOCKERFILE, "COPY extra /x/\n"),
+     "C5 COPY del contexto fuera de la tabla: proxy/Dockerfile"),
+    # Oleada 1, de ejecución (MUTANTES_EJECUCION): el motivo es una línea de la
+    # autoprueba de la copia mutada. 190 (S2): detector_forma devuelve el texto
+    # que casó; la guarda lo publica como "fuera del conjunto" (lo comprueba
+    # además guarda_publicada) y la autoprueba ve que el literal difiere. Si la
+    # guarda se quitara, el literal seguiría difiriendo y el motivo saldría
+    # igual. 191: lineas_ruff publica la ruta con el código.
+    (190, en_fichero(EJECUTAR_CI, '            return "base64url de 43 o mas"\n', "            return m.group()\n"),
+     "FALLA filtro: un token sintetico da la linea literal (forma: base64url de 43 o mas, linea 1)"),
+    (191, en_fichero(EJECUTAR_CI, "clave = m.group(4) if", "clave = m.group(0) if"),
+     "FALLA ruff: dos lineas EXE001 dan FALLA ruff: EXE001 x2, sin la ruta"),
+    # Plan v6 §5: sin el job c5, C5 no se mide en el CI.
+    (192, sin_job("c5"), "job ausente: c5"),
+    # La llamada al control sigue, pero su resultado se ignora: la regla débil
+    # de "la llamada existe" daría 0 motivos.
+    (193, en_fichero(EJECUTAR_CI, "    if not control_c5(temporal):\n",
+                     "    control_c5(temporal)\n    if not bool(temporal):\n"),
+     "C5 sin control positivo en suborden_c5"),
+    (194, en_fichero(DOCKERFILE, "# Imagen de la API de Canario.\n",
+                     "# syntax=docker/dockerfile:1\n# Imagen de la API de Canario.\n"), "C5 con # syntax=: Dockerfile"),
+    # Un COPY de la tabla repetido: la cuenta exacta de vistos.
+    (195, nuevo_al_final(DOCKERFILE, COPY_API), "C5 COPY de la tabla ausente o duplicado: Dockerfile: app/ /srv/app/"),
 ]
 # El mutante cuyo motivo esperado sale como SIN CONCLUSION, no como motivo.
 MUTANTES_SIN_CONCLUSION = {93}
 # Los de K5, que dependen del control positivo de K5 (estático y de ejecución).
-MUTANTES_K5 = {*range(71, 76), *range(82, 187)}
+MUTANTES_K5 = {*range(71, 76), *range(82, 196)}
+# Los que se miden también con la autoprueba de la copia mutada de
+# ejecutar_ci.py; dependen del control de ejecución.
+MUTANTES_EJECUCION = {190, 191}
+# Control de ejecución: la autoprueba real tiene que dar OK y contener estas
+# líneas, las de los casos que los mutantes de ejecución tienen que romper.
+LINEAS_CONTROL_EJECUCION = (
+    "PASA  filtro: un token sintetico da la linea literal (forma: base64url de 43 o mas, linea 1)",
+    "PASA  filtro: el token sintetico no sale en la linea del filtro",
+    "PASA  ruff: dos lineas EXE001 dan FALLA ruff: EXE001 x2, sin la ruta",
+)
+# S2: lo que publica el filtro con el token sintético, con el original (el
+# control) y con el mutante 190 (la guarda). Literales escritos a mano.
+TOKEN_SINTETICO = "AbC-_" * 8 + "xyz"
+LINEA_TOKEN_ORIGINAL = ("SIN CONCLUSION filtro: posible secreto en la salida de prueba "
+                        "(forma: base64url de 43 o mas, linea 1)")
+LINEA_TOKEN_GUARDA = ("SIN CONCLUSION filtro: posible secreto en la salida de prueba "
+                      "(forma: fuera del conjunto, linea 1)")
+LINEA_TOKEN_NO_SALE = "PASA  filtro: el token sintetico no sale en la linea del filtro"
 
 FUERA_DEL_SUBCONJUNTO = [
     ("ancla", en_fichero(CI, "\npermissions: {}\n", "\npermissions: &p {}\n")),
@@ -1834,6 +1980,46 @@ def control_k5_ejecucion(arbol):
     return ok
 
 
+def autoprueba_de(arbol):
+    """La autoprueba de la copia de ejecutar_ci.py del árbol, en un subproceso
+    con -I y con su modos_montaje.py al lado (lo carga desde la ruta de
+    ejecutar_ci.py). Devuelve (código, líneas). Nunca se imprime la salida."""
+    with tempfile.TemporaryDirectory() as temporal:
+        base = pathlib.Path(temporal)
+        (base / "ejecutar_ci.py").write_bytes(arbol[EJECUTAR_CI])
+        (base / "modos_montaje.py").write_bytes(arbol[MODOS])
+        r = subprocess.run([sys.executable, "-I", str(base / "ejecutar_ci.py"), "autoprueba"], capture_output=True,
+                           timeout=600, check=False)
+    return r.returncode, r.stdout.decode("utf-8", "replace").splitlines()
+
+
+def guarda_publicada(arbol):
+    """S2: lo que publica publicar_bateria de la copia de ejecutar_ci.py del
+    árbol con el token sintético en la línea 1. El módulo se ejecuta solo
+    para definir sus funciones (no es __main__)."""
+    espacio = {"__name__": "ejecutar_ci_bajo_prueba", "__file__": str(RAIZ / EJECUTAR_CI)}
+    exec(compile(arbol[EJECUTAR_CI].decode("utf-8"), EJECUTAR_CI, "exec"), espacio)  # noqa: S102
+    return espacio["publicar_bateria"]("prueba", ["PASA  x", "PASA  y " + TOKEN_SINTETICO], frozenset())
+
+
+def control_ejecucion(arbol):
+    """Control de los mutantes de ejecución: la autoprueba real da OK y
+    contiene los casos que esos mutantes rompen, y el filtro real publica la
+    línea literal del token."""
+    try:
+        codigo, lineas = autoprueba_de(arbol)
+        guarda = guarda_publicada(arbol)
+    except Exception:  # noqa: BLE001
+        # Cualquier fallo del propio control: SIN CONCLUSION, no un PASA.
+        codigo, lineas, guarda = None, [], None
+    ok = (codigo == 0 and lineas[-1:] == ["RESULTADO GLOBAL: OK"]
+          and all(linea in lineas for linea in LINEAS_CONTROL_EJECUCION)
+          and guarda == ([LINEA_TOKEN_ORIGINAL], True))
+    p(("PASA  " if ok else "SIN CONCLUSION ") + "control de ejecucion: la autoprueba real de ejecutar_ci da OK con "
+      "sus casos de filtro y de ruff, y el filtro real publica la linea literal del token")
+    return ok
+
+
 def bateria(arbol):
     """Imprime el resultado de cada comprobación y devuelve True si todo OK."""
     mal = False
@@ -1848,8 +2034,8 @@ def bateria(arbol):
         for motivo in sin_conclusion:
             p(f"SIN CONCLUSION control: {motivo}")
     numeros = [n for n, _, _ in MUTANTES]
-    if numeros != list(range(1, 187)):
-        p(f"FALLA la lista de mutantes no es 1-186: {numeros}")
+    if numeros != list(range(1, 196)):
+        p(f"FALLA la lista de mutantes no es 1-195: {numeros}")
         mal = True
     control_k5 = control_k5_estatico(arbol) and control_k5_ejecucion(arbol)
     if not control_k5:
@@ -1865,8 +2051,12 @@ def bateria(arbol):
         f"(se esperan {LLAMADAS_C1_CONDICIONALES})")
     if not control_k6:
         mal = True
+    control_ej = control_ejecucion(arbol)
+    if not control_ej:
+        mal = True
     for n, aplicar, esperado in MUTANTES:
-        if not control or (n == 79 and not control_k6) or (n in MUTANTES_K5 and not control_k5):
+        if (not control or (n == 79 and not control_k6) or (n in MUTANTES_K5 and not control_k5)
+                or (n in MUTANTES_EJECUCION and not control_ej)):
             # mal ya es True: lo marcó el control que falló.
             p(f"SIN CONCLUSION mutante {n}: el control positivo fallo")
             continue
@@ -1878,6 +2068,23 @@ def bateria(arbol):
             mal = True
             continue
         motivos_m, sin_m = revisar(copia)
+        if n in MUTANTES_EJECUCION:
+            try:
+                _, lineas_m = autoprueba_de(copia)
+                guarda = guarda_publicada(copia) if n == 190 else None
+            except Exception as error:  # noqa: BLE001
+                p(f"SIN CONCLUSION mutante {n}: la copia mutada no se pudo ejecutar ({type(error).__name__})")
+                mal = True
+                continue
+            # Los motivos de un mutante de ejecución son las líneas FALLA y
+            # SIN CONCLUSION de la autoprueba de la copia mutada.
+            motivos_m = motivos_m + [linea for linea in lineas_m if linea.startswith(("FALLA ", "SIN CONCLUSION"))]
+            if n == 190 and not (guarda == ([LINEA_TOKEN_GUARDA], True) and LINEA_TOKEN_NO_SALE in lineas_m):
+                # S2: el mutante tiene que demostrar la guarda, no solo romper
+                # el literal. La línea obtenida no se imprime.
+                p(f"FALLA mutante {n}: la guarda no publica {LINEA_TOKEN_GUARDA!r} o el token sale")
+                mal = True
+                continue
         if n in MUTANTES_SIN_CONCLUSION:
             # Su resultado esperado es justamente un SIN CONCLUSION literal, y
             # solo ese: otro SIN CONCLUSION o un motivo de más lo enmascararían.

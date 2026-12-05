@@ -82,6 +82,26 @@ jobs:
       - name: vitest
         run: python3 tests/security/ejecutar_ci.py vitest
 
+  # C5: los COPY del contexto llevan --chmod, y en modo hostil las imágenes de
+  # la API y del proxy tienen que dar el stat literal, después de un control
+  # temporal con un Dockerfile propio.
+  c5:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: ImageOS e ImageVersion
+        run: |
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          test -n "$ImageVersion"
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: c5
+        run: python3 tests/security/ejecutar_ci.py c5
+
   arranque:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -373,7 +393,7 @@ jobs:
       - name: funcionales
         run: python3 tests/security/ejecutar_ci.py funcionales
 
-  # veredicto corre siempre (if: always()) y falla salvo que los 20 jobs den
+  # veredicto corre siempre (if: always()) y falla salvo que los 21 jobs den
   # success: un job cancelado, saltado o fallido lo pone en rojo. Es la única
   # excepción a "sin expresiones en env", con el orden fijo de R.
   veredicto:
@@ -382,6 +402,7 @@ jobs:
       - workflows
       - ruff
       - vitest
+      - c5
       - arranque
       - copias
       - denuncia
@@ -409,5 +430,5 @@ jobs:
           test -n "$ImageVersion"
       - name: veredicto
         env:
-          R: ${{ needs.workflows.result }},${{ needs.ruff.result }},${{ needs.vitest.result }},${{ needs.arranque.result }},${{ needs.copias.result }},${{ needs.denuncia.result }},${{ needs.despliegue.result }},${{ needs.escaneos.result }},${{ needs.esqueleto.result }},${{ needs.esquema.result }},${{ needs.externo.result }},${{ needs.inyeccion.result }},${{ needs.login_externo.result }},${{ needs.personal.result }},${{ needs.registro.result }},${{ needs.sesion.result }},${{ needs.spa.result }},${{ needs.unitarios.result }},${{ needs.web.result }},${{ needs.funcionales.result }}
-        run: test "$R" = "success,success,success,success,success,success,success,success,success,success,success,success,success,success,success,success,success,success,success,success"
+          R: ${{ needs.workflows.result }},${{ needs.ruff.result }},${{ needs.vitest.result }},${{ needs.c5.result }},${{ needs.arranque.result }},${{ needs.copias.result }},${{ needs.denuncia.result }},${{ needs.despliegue.result }},${{ needs.escaneos.result }},${{ needs.esqueleto.result }},${{ needs.esquema.result }},${{ needs.externo.result }},${{ needs.inyeccion.result }},${{ needs.login_externo.result }},${{ needs.personal.result }},${{ needs.registro.result }},${{ needs.sesion.result }},${{ needs.spa.result }},${{ needs.unitarios.result }},${{ needs.web.result }},${{ needs.funcionales.result }}
+        run: test "$R" = "success,success,success,success,success,success,success,success,success,success,success,success,success,success,success,success,success,success,success,success,success"

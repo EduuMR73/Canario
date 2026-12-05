@@ -73,13 +73,22 @@ RUN setcap -r /usr/bin/caddy \
 # compose.produccion.yaml) y lo que comparten, nombrados uno a uno: la misma
 # imagen sirve para los dos entornos, así que lo que se prueba en local es lo
 # que se despliega.
-COPY Caddyfile Caddyfile.produccion global.caddy servidor.caddy comun.caddy /etc/caddy/
+COPY --chmod=a=r,u+w,a+X Caddyfile Caddyfile.produccion global.caddy servidor.caddy comun.caddy /etc/caddy/
 
 # Estáticos del sitio del denunciante, por el mismo motivo: dentro de la imagen,
 # de root (COPY sin --chown) y, con el sistema de ficheros raíz de solo lectura,
 # nadie los puede cambiar en caliente. /srv solo contiene estatico/ y spa/, que
 # es lo único que file_server puede servir.
-COPY estatico/ /srv/estatico/
+COPY --chmod=a=r,u+w,a+X estatico/ /srv/estatico/
+# --chmod (C5), en los dos COPY del contexto de arriba: ficheros 644 y
+# directorios 755, sea cual sea el modo con que llegue el contexto (600 y 700
+# con la umask 077 del CI, 755 desde Windows). Sin él, COPY conserva el modo
+# del anfitrión y el usuario 10002 no podría leer un fichero 600 de root. Con
+# las cláusulas en orden, como en chmod(1), a=r quita todo lo demás, u+w
+# devuelve la escritura a root y a+X solo da x a los directorios; lo comprueba
+# el control temporal de C5 en el CI (tests/security/ejecutar_ci.py). Sin
+# "# syntax=": traería el frontend de Docker Hub. Los COPY --from=spa de la
+# etapa 1 no lo llevan: --chown=node, y quien los lee es su dueño.
 
 # La SPA compilada, igual: de root y de solo lectura. --chown=0:0 es necesario:
 # COPY --from conserva el dueño de la etapa de origen (node, 1000:1000;

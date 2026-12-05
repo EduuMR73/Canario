@@ -12,11 +12,14 @@ Subórdenes:
     funcionales         tests/funcionales/lanzar.py
     ruff                ruff en su imagen fijada, sin red
     vitest              las pruebas unitarias de la SPA, sin red
+    c5                  C5: los modos de los COPY del contexto en las imágenes
+                        de la API y del proxy, con su control temporal
     diagnostico         solo las precondiciones del runner
     comprobar <fichero> <codigo> [--vitest]
                         el comprobador de resultado sobre una salida guardada
     autoprueba          los casos del filtro, los detectores, los
-                        comprobadores, el precontrol y C1, sin Docker ni red
+                        comprobadores (también el stat de C5), el precontrol
+                        y C1, sin Docker ni red
 
 Orden de una suborden con pila (plan del CI, v6 §3 y v7 §3):
     1. comprueba que corre en la VM efímera de GitHub (protege contra un
@@ -44,9 +47,12 @@ de órdenes) no pasan nunca. Sobre lo que pasa actúan dos detectores: el exacto
 (otpauth://, secret=, token_invitacion=, -----BEGIN, base64url de 43 o más,
 base32 de 32 o más y hex de 64 fuera de sha256:). Si salta cualquiera, no se
 publica ninguna línea de la batería, solo
-"SIN CONCLUSION filtro: posible secreto en la salida de <nombre>", y el job
-sale en rojo. No es una garantía contra todo formato de secreto: los secretos
-que nacen durante la prueba solo los cubre la regla de forma.
+"SIN CONCLUSION filtro: posible secreto en la salida de <nombre>
+(<detector>: <motivo>, linea <n>)", y el job sale en rojo. detector es exacto
+o forma, motivo es uno del conjunto cerrado MOTIVOS_FILTRO (o "fuera del
+conjunto") y n el índice entre las líneas publicables: nunca texto de la
+línea. No es una garantía contra todo formato de secreto: los secretos que
+nacen durante la prueba solo los cubre la regla de forma.
 """
 
 import base64
@@ -75,7 +81,10 @@ CON_VENV = ("spa", "funcionales")
 PREFIJOS_PUBLICABLES = ("PASA  ", "FALLA ", "SIN CONCLUSION", "PARADA: ", "RESULTADO GLOBAL: ")
 CABECERA_SECCION = "=== "
 CABECERA_ERROR = "ERROR INESPERADO:"
-LINEA_FILTRO = "SIN CONCLUSION filtro: posible secreto en la salida de {nombre}"
+# La línea fija del filtro. "linea {n}" es el índice entre las líneas
+# publicables y cuenta desde 0 (el enumerate de publicar_bateria): la primera
+# línea publicable es la linea 0.
+LINEA_FILTRO ="SIN CONCLUSION filtro: posible secreto en la salida de {nombre} ({detector}: {motivo}, linea {n})"
 
 # Detector de forma.
 SUBCADENAS_SECRETO = ("otpauth://", "secret=", "token_invitacion=", "-----BEGIN")
@@ -84,6 +93,16 @@ PATRON_HEX = re.compile(r"[0-9a-fA-F]{64,}")
 PATRON_BASE32 = re.compile(r"[A-Z2-7]{32,}")
 PATRON_DIGEST = re.compile(r"[0-9a-f]{64}")
 PREFIJO_DIGEST = "sha256:"
+# Diagnóstico sin fuga (plan de la oleada 1, §4): la línea del filtro dice qué
+# detector saltó, con un motivo de este conjunto cerrado (las 4 subcadenas y
+# los 3 literales de detector_forma, escritos a mano) y el índice de la línea.
+# Cualquier otro motivo se publica como MOTIVO_FUERA: así un motivo que lleve
+# texto de la línea (un cambio en detector_forma) nunca llega al log. El
+# detector exacto no tiene motivo propio y sale siempre como MOTIVO_FUERA: su
+# valor es un secreto del runner y no se dice nada de él.
+MOTIVOS_FILTRO = ("otpauth://", "secret=", "token_invitacion=", "-----BEGIN", "hex de 64 fuera de sha256:",
+                  "base64url de 43 o mas", "base32 de 32 o mas")
+MOTIVO_FUERA = "fuera del conjunto"
 
 # Resultado de una batería: código 0 y esta última línea, exacta.
 ULTIMA_LINEA_OK = b"RESULTADO GLOBAL: OK"
@@ -103,6 +122,13 @@ IMAGEN_RUFF = ("ghcr.io/astral-sh/ruff:0.16.9"
                "@sha256:fd4a00e8f586c07495822a1c93702737b9a98d826b76d460caa514df7794f259")
 FICHERO_F401 = "tests/unit/test_cripto.py"
 PATRON_F401 = re.compile(r"tests/unit/test_cripto\.py:[0-9]+:[0-9]+: F401 ")
+# Códigos de los hallazgos (plan de la oleada 1, §4): de cada línea concise
+# (<ruta>:<fila>:<columna>: <código> ...) solo se publica el código y la
+# cuenta, nunca la ruta ni el texto. Un código que no casa con la forma de los
+# de ruff se publica como FORMA_DESCONOCIDA_RUFF.
+PATRON_HALLAZGO_RUFF = re.compile(r"([^\s:][^:]*):([0-9]+):([0-9]+): (\S+)")
+PATRON_CODIGO_RUFF = re.compile(r"[A-Z]{1,4}[0-9]{3,4}")
+FORMA_DESCONOCIDA_RUFF = "hallazgo con forma desconocida"
 
 # Modo hostil y precontrol (v6 §3): literales, no derivados de lo medido.
 ESPERADO_PRECONTROL = {"umask": "0077", "checkout": "700", "app/cripto.py": "600", "fichero_nuevo": "600"}
@@ -121,6 +147,36 @@ OBLIGADOS_C1 = (*BATERIAS, "funcionales", "ruff")
 # y el marcador tiene que salir de un fallo de LECTURA (un uid del contenedor
 # que no puede leer lo montado), no de otra causa (plan v8, enmienda E).
 MARCADORES_C8A = {}
+
+# C5 (plan de la oleada 1, §2, §3 y §5): los COPY del contexto de las dos
+# imágenes llevan --chmod=a=r,u+w,a+X, así que en la imagen los ficheros son
+# 644 y los directorios 755, de root, sea cual sea el modo con que llegue el
+# contexto (600 y 700 en el modo hostil del runner, 755 en Windows). Si el
+# modo del anfitrión pasara a la imagen, el usuario sin privilegios de la API
+# (10001) o de Caddy (10002) no podría leer un 600 de root y la pila no
+# arrancaría. Literales escritos a mano, nunca derivados de lo medido.
+CHMOD_C5 = "a=r,u+w,a+X"
+UID_C5 = "0"
+ESPERADO_C5 = {
+    "api": (("755", "/srv/app"), ("755", "/srv/app/plantillas"), ("644", "/srv/app/principal.py"),
+            ("644", "/srv/app/plantillas/base.html")),
+    # Límite declarado (Q3): estatico/ no tiene subdirectorios, así que este
+    # literal no discrimina los directorios del proxy (/srv/estatico lo crea el
+    # builder). Eso lo prueban el control temporal y plantillas en la API.
+    "proxy": (("644", "/etc/caddy/Caddyfile"), ("644", "/etc/caddy/comun.caddy"), ("755", "/srv/estatico"),
+              ("644", "/srv/estatico/canario.css")),
+}
+IMAGENES_C5 = {"api": "canario_ci_c5_api", "proxy": "canario_ci_c5_proxy"}
+# Control temporal de C5 (S1 y Q2): un Dockerfile propio, con el contexto en
+# modo hostil, sobre la misma base fijada que la API (trae stat). Un fichero
+# en 600 y otro en 755 (el caso de Windows) tienen que salir 644, y un
+# subdirectorio en 700 tiene que salir 755 (el directorio destino lo crea el
+# builder y no discrimina: por eso se mira un subdirectorio del origen). Si
+# falla, C5 es SIN CONCLUSION, nunca PASA.
+IMAGEN_BASE_CONTROL_C5 = ("python:3.12-slim"
+                          "@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1")
+IMAGEN_CONTROL_C5 = "canario_ci_c5_control"
+ESPERADO_CONTROL_C5 = (("644", "/c/f600"), ("644", "/c/f755"), ("755", "/c/sub"))
 
 # Precondiciones del diagnóstico.
 PUERTOS_PILA = ("8443", "8444", "8445")
@@ -239,12 +295,23 @@ def detector_forma(linea):
     return None
 
 
+def linea_filtro(nombre, detector, motivo, indice):
+    """La línea fija del filtro. Guarda: un motivo que no es del conjunto
+    cerrado se publica como MOTIVO_FUERA, nunca tal cual."""
+    publicable = motivo if motivo in MOTIVOS_FILTRO else MOTIVO_FUERA
+    return LINEA_FILTRO.format(nombre=nombre, detector=detector, motivo=publicable, n=indice)
+
+
 def publicar_bateria(nombre, publicables, formas):
     """Lo que se imprime de una batería. Si un detector salta en cualquier
-    línea, nada de la batería: solo la línea fija del filtro."""
-    for linea in publicables:
-        if detector_exacto(linea, formas) or detector_forma(linea):
-            return [LINEA_FILTRO.format(nombre=nombre)], True
+    línea, nada de la batería: solo la línea fija del filtro, con el detector,
+    el motivo cerrado y el índice de la primera línea que lo hizo saltar."""
+    for indice, linea in enumerate(publicables):
+        if detector_exacto(linea, formas):
+            return [linea_filtro(nombre, "exacto", None, indice)], True
+        motivo = detector_forma(linea)
+        if motivo is not None:
+            return [linea_filtro(nombre, "forma", motivo, indice)], True
     return list(publicables), False
 
 
@@ -317,6 +384,14 @@ def lineas_ruff(texto, codigo):
         lineas.append("FALLA ruff: All checks passed! no aparece")
     if any(PATRON_F401.match(linea) for linea in texto.splitlines()):
         lineas.append(f"FALLA ruff: F401 en {FICHERO_F401}")
+    cuentas = {}
+    for linea in texto.splitlines():
+        m = PATRON_HALLAZGO_RUFF.match(linea)
+        if m:
+            clave = m.group(4) if PATRON_CODIGO_RUFF.fullmatch(m.group(4)) else FORMA_DESCONOCIDA_RUFF
+            cuentas[clave] = cuentas.get(clave, 0) + 1
+    for clave in sorted(cuentas, key=lambda c: (c == FORMA_DESCONOCIDA_RUFF, c)):
+        lineas.append(f"FALLA ruff: {clave} x{cuentas[clave]}")
     return lineas
 
 
@@ -612,6 +687,112 @@ def suborden_vitest():
     return True
 
 
+def faltas_stat(salida, esperado):
+    """Lo que no cuadra de una salida de stat -c "%a %u %n" con el literal:
+    [(ruta, motivo)], con la ruta y el modo tomados del literal, nunca de la
+    salida. Una ruta que falta en la salida no es su modo."""
+    medidos = {}
+    for linea in salida.splitlines():
+        partes = linea.split(" ", 2)
+        if len(partes) == 3:
+            medidos[partes[2]] = (partes[0], partes[1])
+    faltas = []
+    for modo, ruta in esperado:
+        modo_medido, uid_medido = medidos.get(ruta, (None, None))
+        if modo_medido != modo:
+            faltas.append((ruta, f"no es {modo}"))
+        elif uid_medido != UID_C5:
+            # De root: el usuario de la imagen puede leerlo, no modificarlo.
+            faltas.append((ruta, f"no es de uid {UID_C5}"))
+    return faltas
+
+
+def informar_c5(imagen, codigo, salida):
+    """Las líneas de resultado de C5 de una imagen. Devuelve True si PASA."""
+    faltas = faltas_stat(salida, ESPERADO_C5[imagen])
+    for ruta, motivo in faltas:
+        p(f"FALLA C5 {imagen}: {ruta} {motivo}")
+    if codigo != 0:
+        p(f"FALLA C5 {imagen}: stat salio con {codigo}")
+    if faltas or codigo != 0:
+        return False
+    p(f"PASA  C5 {imagen}: modos literales")
+    return True
+
+
+def stat_en_imagen(etiqueta, rutas):
+    """stat dentro de la imagen, sin red y sin capacidades. --entrypoint: la
+    orden es solo stat, no el servicio de la imagen."""
+    return ejecutar(["docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
+                     "--security-opt", "no-new-privileges", "--entrypoint", "stat", etiqueta, "-c", "%a %u %n",
+                     *rutas], timeout=300)
+
+
+def control_c5(temporal):
+    """El control temporal de C5 (S1 y Q2). Devuelve True si los tres casos
+    cuadran; si no, imprime SIN CONCLUSION y devuelve False."""
+    contexto = temporal / "contexto_c5"
+    arbol = contexto / "arbol"
+    (arbol / "sub").mkdir(parents=True)
+    (arbol / "f600").write_bytes(b"control")
+    (arbol / "f755").write_bytes(b"control")
+    (arbol / "sub" / "g").write_bytes(b"control")
+    # Modos explícitos, no los de la umask: son los casos que se prueban.
+    os.chmod(arbol / "f600", 0o600)
+    os.chmod(arbol / "f755", 0o755)
+    os.chmod(arbol / "sub" / "g", 0o600)
+    os.chmod(arbol / "sub", 0o700)
+    dockerfile = temporal / "Dockerfile.control_c5"
+    dockerfile.write_text(f"FROM {IMAGEN_BASE_CONTROL_C5}\nCOPY --chmod={CHMOD_C5} arbol/ /c/\n", encoding="utf-8")
+    codigo, salida = ejecutar(["docker", "build", "-q", "-f", str(dockerfile), "-t", IMAGEN_CONTROL_C5,
+                               str(contexto)], timeout=1800)
+    (temporal / "control_c5_build.salida").write_text(salida, encoding="utf-8")
+    if codigo != 0:
+        p(f"SIN CONCLUSION C5 control: no se pudo construir la imagen de control (codigo {codigo})")
+        return False
+    codigo, salida = stat_en_imagen(IMAGEN_CONTROL_C5, [ruta for _, ruta in ESPERADO_CONTROL_C5])
+    (temporal / "control_c5_stat.salida").write_text(salida, encoding="utf-8")
+    ejecutar(["docker", "image", "rm", "-f", IMAGEN_CONTROL_C5])
+    faltas = dict(faltas_stat(salida, ESPERADO_CONTROL_C5))
+    for modo, ruta in ESPERADO_CONTROL_C5:
+        if ruta in faltas:
+            p(f"SIN CONCLUSION C5 control: {ruta} {faltas[ruta]}")
+        else:
+            p(f"PASA  C5 control: {ruta} es {modo}")
+    if codigo != 0:
+        p(f"SIN CONCLUSION C5 control: stat salio con {codigo}")
+    return not faltas and codigo == 0
+
+
+def suborden_c5():
+    """C5 en modo hostil: el control temporal y, si cuadra, las dos imágenes
+    construidas desde el checkout con el stat literal de ESPERADO_C5."""
+    comprobar_runner(os.environ)
+    diagnostico(RAIZ)
+    temporal = temporal_del_runner("c5")
+    modo_hostil(RAIZ, temporal)
+    if not control_c5(temporal):
+        p("SIN CONCLUSION C5 api: el control positivo fallo")
+        p("SIN CONCLUSION C5 proxy: el control positivo fallo")
+        return False
+    construir = {
+        "api": ["docker", "build", "-q", "-f", str(RAIZ / "Dockerfile"), "-t", IMAGENES_C5["api"], str(RAIZ)],
+        "proxy": ["docker", "build", "-q", "--build-context", f"spa={RAIZ / 'spa'}", "-f",
+                  str(RAIZ / "proxy" / "Dockerfile"), "-t", IMAGENES_C5["proxy"], str(RAIZ / "proxy")],
+    }
+    ok = True
+    for imagen, orden in construir.items():
+        codigo, salida = ejecutar(orden, timeout=1800)
+        (temporal / f"{imagen}_build.salida").write_text(salida, encoding="utf-8")
+        if codigo != 0:
+            raise Parada(f"no se pudo construir la imagen {imagen} de C5 (codigo {codigo})")
+        codigo, salida = stat_en_imagen(IMAGENES_C5[imagen], [ruta for _, ruta in ESPERADO_C5[imagen]])
+        (temporal / f"{imagen}_stat.salida").write_text(salida, encoding="utf-8")
+        ejecutar(["docker", "image", "rm", "-f", IMAGENES_C5[imagen]])
+        ok = informar_c5(imagen, codigo, salida) and ok
+    return ok
+
+
 def suborden_comprobar(fichero, codigo, vitest):
     datos = pathlib.Path(fichero).read_bytes()
     if vitest:
@@ -697,8 +878,34 @@ def autoprueba():
     control_n6 = publicar_bateria("prueba", filtrar(limpia), sin_formas) == (filtrar(limpia), False)
     con_secreto = limpia.replace(b"PASA  a) uno\n", b"PASA  a) uno otpauth://totp/x\n")
     negativo(publicar_bateria("prueba", filtrar(con_secreto), sin_formas)
-             == (["SIN CONCLUSION filtro: posible secreto en la salida de prueba"], True), control_n6,
-             "N6: un secreto en una linea PASA no imprime nada mas y da SIN CONCLUSION")
+             == (["SIN CONCLUSION filtro: posible secreto en la salida de prueba (forma: otpauth://, linea 1)"], True),
+             control_n6, "N6: un secreto en una linea PASA no imprime nada mas y da SIN CONCLUSION")
+
+    # -- Diagnóstico sin fuga: detector, motivo cerrado e índice (oleada 1) --
+    control_limpia = publicar_bateria("prueba", ["PASA  x", "PASA  y"], sin_formas) == (["PASA  x", "PASA  y"], False)
+    caso(control_limpia, "filtro: una bateria limpia sale intacta")
+    # Token sintético generado aquí, nunca leído del PC ni impreso.
+    token = secrets.token_urlsafe(32)
+    lineas_token, filtrada = publicar_bateria("prueba", ["PASA  x", f"PASA  y {token}"], sin_formas)
+    negativo(filtrada and lineas_token == ["SIN CONCLUSION filtro: posible secreto en la salida de prueba "
+                                           "(forma: base64url de 43 o mas, linea 1)"], control_limpia,
+             "filtro: un token sintetico da la linea literal (forma: base64url de 43 o mas, linea 1)")
+    negativo(filtrada and not any(token in linea for linea in lineas_token), control_limpia,
+             "filtro: el token sintetico no sale en la linea del filtro")
+    negativo(linea_filtro("prueba", "forma", f"PASA  y {token}", 1)
+             == "SIN CONCLUSION filtro: posible secreto en la salida de prueba (forma: fuera del conjunto, linea 1)",
+             control_limpia, "filtro: un motivo fuera del conjunto se publica como fuera del conjunto")
+    # Cada motivo de detector_forma está en el conjunto cerrado y sale tal cual.
+    hex_forma = "a" * 32 + "0123456789abcdef" * 2
+    for linea_forma, motivo in (("PASA  a) otpauth://x", "otpauth://"), ("PASA  a) secret=x", "secret="),
+                                ("PASA  a) token_invitacion=x", "token_invitacion="),
+                                ("PASA  a) -----BEGIN x", "-----BEGIN"),
+                                (f"PASA  a) {hex_forma}", "hex de 64 fuera de sha256:"),
+                                (f"PASA  a) {token}", "base64url de 43 o mas"),
+                                ("PASA  a) ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", "base32 de 32 o mas")):
+        negativo(publicar_bateria("prueba", [linea_forma], sin_formas)
+                 == ([f"SIN CONCLUSION filtro: posible secreto en la salida de prueba (forma: {motivo}, linea 0)"],
+                     True), control_limpia, f"filtro: el motivo {motivo} se publica tal cual")
 
     # -- Detector exacto, con secretos sintéticos de la autoprueba ---------
     with tempfile.TemporaryDirectory() as temporal:
@@ -716,6 +923,10 @@ def autoprueba():
         negativo(publicar_bateria("prueba", [f"PASA  x {hmac_sintetico}"], formas)[1], control_exacto,
                  "exacto: el hex de clave_hmac_codigos en una linea PASA se bloquea")
         negativo(detector_exacto(f"PASA  x {corto}", formas), control_exacto, "exacto: un secreto en claro se bloquea")
+        negativo(publicar_bateria("prueba", ["PASA  a", f"PASA  x {corto}"], formas)
+                 == (["SIN CONCLUSION filtro: posible secreto en la salida de prueba (exacto: fuera del conjunto, "
+                      "linea 1)"], True), control_exacto,
+                 "exacto: la linea del filtro dice exacto, sin motivo de forma y sin el valor")
         negativo(detector_exacto(f"PASA  x {corto.encode().hex()}", formas), control_exacto,
                  "exacto: un secreto en hex se bloquea")
         negativo(detector_exacto("PASA  x " + base64.b64encode(corto.encode()).decode(), formas), control_exacto,
@@ -903,8 +1114,43 @@ def autoprueba():
     control_ruff = lineas_ruff("All checks passed!\n", 0) == ["PASA  ruff: All checks passed!"]
     caso(control_ruff, "ruff: All checks passed! con 0 da PASA")
     negativo(lineas_ruff("tests/unit/test_cripto.py:1:8: F401 [*] `os` imported but unused\nFound 1 error.\n", 1)
-             == ["FALLA ruff: All checks passed! no aparece", "FALLA ruff: F401 en tests/unit/test_cripto.py"],
+             == ["FALLA ruff: All checks passed! no aparece", "FALLA ruff: F401 en tests/unit/test_cripto.py",
+                 "FALLA ruff: F401 x1"],
              control_ruff, "ruff: un F401 en tests/unit/test_cripto.py da su literal")
+    # Códigos de los hallazgos (oleada 1, §4): el código y la cuenta, nunca la ruta.
+    negativo(lineas_ruff("tests/a.py:1:1: EXE001 Shebang is present but file is not executable\n"
+                         "scripts/b.py:1:1: EXE001 Shebang is present but file is not executable\nFound 2 errors.\n", 1)
+             == ["FALLA ruff: All checks passed! no aparece", "FALLA ruff: EXE001 x2"], control_ruff,
+             "ruff: dos lineas EXE001 dan FALLA ruff: EXE001 x2, sin la ruta")
+    negativo(lineas_ruff("tests/a.py:1:1: codigo-raro mensaje\n", 1)
+             == ["FALLA ruff: All checks passed! no aparece", "FALLA ruff: hallazgo con forma desconocida x1"],
+             control_ruff, "ruff: un codigo con otra forma sale como hallazgo con forma desconocida")
+
+    # -- C5: el stat literal de las imágenes (oleada 1, §3 y §5) --------------
+    def informe_c5(imagen, codigo, salida):
+        capturada = io.StringIO()
+        with contextlib.redirect_stdout(capturada):
+            resultado = informar_c5(imagen, codigo, salida)
+        return resultado, capturada.getvalue().splitlines()
+
+    salida_api = ("755 0 /srv/app\n755 0 /srv/app/plantillas\n644 0 /srv/app/principal.py\n"
+                  "644 0 /srv/app/plantillas/base.html\n")
+    control_c5 = informe_c5("api", 0, salida_api) == (True, ["PASA  C5 api: modos literales"])
+    caso(control_c5, "C5: la salida literal esperada de la API da PASA")
+    caso(informe_c5("proxy", 0, "644 0 /etc/caddy/Caddyfile\n644 0 /etc/caddy/comun.caddy\n755 0 /srv/estatico\n"
+                                "644 0 /srv/estatico/canario.css\n") == (True, ["PASA  C5 proxy: modos literales"]),
+         "C5: la salida literal esperada del proxy da PASA")
+    negativo(informe_c5("api", 0, salida_api.replace("644 0 /srv/app/principal.py", "600 0 /srv/app/principal.py"))
+             == (False, ["FALLA C5 api: /srv/app/principal.py no es 644"]), control_c5,
+             "C5: con 600 /srv/app/principal.py da exactamente FALLA C5 api: /srv/app/principal.py no es 644")
+    negativo(informe_c5("api", 0, salida_api.replace("644 0 /srv/app/plantillas/base.html\n", ""))
+             == (False, ["FALLA C5 api: /srv/app/plantillas/base.html no es 644"]), control_c5,
+             "C5: con una linea de menos da FALLA y no PASA")
+    negativo(informe_c5("api", 0, salida_api.replace("644 0 /srv/app/principal.py", "644 1000 /srv/app/principal.py"))
+             == (False, ["FALLA C5 api: /srv/app/principal.py no es de uid 0"]), control_c5,
+             "C5: un fichero que no es de root da FALLA")
+    negativo(informe_c5("api", 1, salida_api) == (False, ["FALLA C5 api: stat salio con 1"]), control_c5,
+             "C5: stat con un codigo distinto de 0 da FALLA")
 
     # -- C1: modos_montaje (W2, W3, S2, S4, .git, enlace duro, D14 y el
     # escritor de datos.json del plan v8) --------------------------------------
@@ -922,7 +1168,7 @@ def autoprueba():
 
 # ---------------------------------------------------------------------------
 
-USO = ("uso: ejecutar_ci.py bateria <nombre> | funcionales | ruff | vitest | diagnostico | "
+USO = ("uso: ejecutar_ci.py bateria <nombre> | funcionales | ruff | vitest | c5 | diagnostico | "
        "comprobar <fichero> <codigo> [--vitest] | autoprueba")
 
 
@@ -940,6 +1186,8 @@ def main(argv):
             ok = suborden_ruff()
         elif orden == "vitest" and not resto:
             ok = suborden_vitest()
+        elif orden == "c5" and not resto:
+            ok = suborden_c5()
         elif orden == "diagnostico" and not resto:
             comprobar_runner(os.environ)
             diagnostico(RAIZ)
