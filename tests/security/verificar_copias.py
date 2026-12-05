@@ -307,10 +307,15 @@ class ServidorB2:
     de los eventos, con su cuerpo). Registra todo."""
 
     def __init__(self, capacidades=("writeFiles",), buckets=1, prefijo=None, clave=B2_CLAVE, latido_estado=200,
-                 subida_estado=None, sha1_confirmado=None):
+                 subida_estado=None, sha1_confirmado=None, retraso_autorizar=0):
         self.capacidades, self.buckets, self.prefijo = list(capacidades), buckets, prefijo
         self.clave, self.latido_estado = clave, latido_estado
         self.subida_estado, self.sha1_confirmado = subida_estado, sha1_confirmado
+        # Segundos que espera b2_authorize_account antes de responder (solo esa
+        # ruta). Con más que el presupuesto, el presupuesto se agota siempre en
+        # la autorización (despliegue/copias.py, autorizar_b2), sea cual sea la
+        # velocidad del anfitrión. Con 0, el servidor responde al momento.
+        self.retraso_autorizar = retraso_autorizar
         self.peticiones = []    # (metodo, ruta sin consulta)
         self.subidas = []       # {"nombre", "cuerpo", "cabeceras"}
         self.latidos = []       # latido de la base: "ok" | "fail"
@@ -349,6 +354,10 @@ class ServidorB2:
                     lista.append("fail" if fallo else "ok")
                     return self.responder(servidor.latido_estado, b"OK", "text/plain")
                 if metodo == "GET" and ruta == "/b2api/v4/b2_authorize_account":
+                    # ThreadingHTTPServer: mientras esta petición duerme, otro
+                    # hilo atiende el /fail del latido.
+                    if servidor.retraso_autorizar:
+                        time.sleep(servidor.retraso_autorizar)
                     esperado = "Basic " + base64.b64encode(f"{B2_ID}:{servidor.clave}".encode()).decode()
                     servidor.autorizaciones.append(cab.get("authorization") == esperado)
                     if cab.get("authorization") != esperado:
@@ -1041,8 +1050,12 @@ def seccion_j():
              r.rc == RC_SUBIDA and "distinta" in r.err and sv.latidos == ["fail"], control,
              f"codigo {r.rc} latidos {sv.latidos}")
 
-    # Presupuesto de tiempo agotado (1 s, imposible para docker exec + pg_dump + age).
-    sv = ServidorB2()
+    # Presupuesto de tiempo agotado: 1 s de presupuesto y b2_authorize_account,
+    # la primera operación (despliegue/copias.py, hacer_base), tarda 3. Así se
+    # agota siempre en el mismo sitio, sin depender de lo rápido que sea el
+    # anfitrión. La rama de docker exec fuera de presupuesto (copias.py:287)
+    # queda sin probar aquí: es un hueco declarado, asignado a la oleada 2.
+    sv = ServidorB2(retraso_autorizar=3)
     r = correr("base", sv, bd=IDS["bd"], presupuesto=1)
     # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
     p(f"   {r.err.strip()[-200:]!r}")
