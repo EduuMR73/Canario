@@ -148,14 +148,17 @@ OBLIGADOS_C1 = (*BATERIAS, "funcionales", "ruff")
 # que no puede leer lo montado), no de otra causa (plan v8, enmienda E).
 MARCADORES_C8A = {}
 
-# C5 (plan de la oleada 1, §2, §3 y §5): los COPY del contexto de las dos
-# imágenes llevan --chmod=a=r,u+w,a+X, así que en la imagen los ficheros son
-# 644 y los directorios 755, de root, sea cual sea el modo con que llegue el
-# contexto (600 y 700 en el modo hostil del runner, 755 en Windows). Si el
-# modo del anfitrión pasara a la imagen, el usuario sin privilegios de la API
-# (10001) o de Caddy (10002) no podría leer un 600 de root y la pila no
-# arrancaría. Literales escritos a mano, nunca derivados de lo medido.
-CHMOD_C5 = "a=r,u+w,a+X"
+# C5 (plan de la oleada 1b, §2): tras cada COPY del contexto de las dos
+# imágenes va un RUN, como root y antes de USER, con esta orden sobre su
+# destino (DESTINO), así que en la imagen los ficheros son 644 y los
+# directorios 755, de root, sea cual sea el modo con que llegue el contexto
+# (600 y 700 en el modo hostil del runner, 755 en Windows). Si el modo del
+# anfitrión pasara a la imagen, el usuario sin privilegios de la API (10001) o
+# de Caddy (10002) no podría leer un 600 de root y la pila no arrancaría. Sin
+# X: con COPY --chmod=a=r,u+w,a+X, un fichero en 755 salió 755 en el run 2.
+# verificar_ci.py exige que esta orden sea la misma de los Dockerfile.
+# Literales escritos a mano, nunca derivados de lo medido.
+ORDEN_CHMOD_C5 = "find DESTINO -type d -exec chmod 0755 {} + && find DESTINO -type f -exec chmod 0644 {} +"
 UID_C5 = "0"
 ESPERADO_C5 = {
     "api": (("755", "/srv/app"), ("755", "/srv/app/plantillas"), ("644", "/srv/app/principal.py"),
@@ -168,15 +171,20 @@ ESPERADO_C5 = {
 }
 IMAGENES_C5 = {"api": "canario_ci_c5_api", "proxy": "canario_ci_c5_proxy"}
 # Control temporal de C5 (S1 y Q2): un Dockerfile propio, con el contexto en
-# modo hostil, sobre la misma base fijada que la API (trae stat). Un fichero
-# en 600 y otro en 755 (el caso de Windows) tienen que salir 644, y un
+# modo hostil, sobre cada una de las dos bases finales (la de la API trae el
+# stat y el find de coreutils y findutils; la del proxy, los de busybox). Un
+# fichero en 600 y otro en 755 (el caso de Windows) tienen que salir 644, un
 # subdirectorio en 700 tiene que salir 755 (el directorio destino lo crea el
-# builder y no discrimina: por eso se mira un subdirectorio del origen). Si
-# falla, C5 es SIN CONCLUSION, nunca PASA.
-IMAGEN_BASE_CONTROL_C5 = ("python:3.12-slim"
-                          "@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1")
+# builder y no discrimina: por eso se mira un subdirectorio del origen) y el
+# fichero en 600 de ese subdirectorio, 644. Si falla, C5 es SIN CONCLUSION,
+# nunca PASA. verificar_ci.py exige que cada base sea el FROM de la última
+# etapa de su Dockerfile.
+BASES_CONTROL_C5 = {
+    "api": "python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1",
+    "proxy": "caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0",
+}
 IMAGEN_CONTROL_C5 = "canario_ci_c5_control"
-ESPERADO_CONTROL_C5 = (("644", "/c/f600"), ("644", "/c/f755"), ("755", "/c/sub"))
+ESPERADO_CONTROL_C5 = (("644", "/c/f600"), ("644", "/c/f755"), ("755", "/c/sub"), ("644", "/c/sub/g"))
 
 # Precondiciones del diagnóstico.
 PUERTOS_PILA = ("8443", "8444", "8445")
@@ -728,9 +736,16 @@ def stat_en_imagen(etiqueta, rutas):
                      *rutas], timeout=300)
 
 
+def dockerfile_control_c5(base):
+    """El Dockerfile del control de C5 sobre una base: el mismo COPY y el mismo
+    RUN que los Dockerfile de las imágenes, con /c de destino."""
+    return f"FROM {base}\nCOPY arbol/ /c/\nRUN {ORDEN_CHMOD_C5.replace('DESTINO', '/c')}\n"
+
+
 def control_c5(temporal):
-    """El control temporal de C5 (S1 y Q2). Devuelve True si los tres casos
-    cuadran; si no, imprime SIN CONCLUSION y devuelve False."""
+    """El control temporal de C5 (S1 y Q2), en las dos bases. Devuelve True si
+    los cuatro casos cuadran en las dos; si no, imprime SIN CONCLUSION y
+    devuelve False."""
     contexto = temporal / "contexto_c5"
     arbol = contexto / "arbol"
     (arbol / "sub").mkdir(parents=True)
@@ -742,26 +757,31 @@ def control_c5(temporal):
     os.chmod(arbol / "f755", 0o755)
     os.chmod(arbol / "sub" / "g", 0o600)
     os.chmod(arbol / "sub", 0o700)
-    dockerfile = temporal / "Dockerfile.control_c5"
-    dockerfile.write_text(f"FROM {IMAGEN_BASE_CONTROL_C5}\nCOPY --chmod={CHMOD_C5} arbol/ /c/\n", encoding="utf-8")
-    codigo, salida = ejecutar(["docker", "build", "-q", "-f", str(dockerfile), "-t", IMAGEN_CONTROL_C5,
-                               str(contexto)], timeout=1800)
-    (temporal / "control_c5_build.salida").write_text(salida, encoding="utf-8")
-    if codigo != 0:
-        p(f"SIN CONCLUSION C5 control: no se pudo construir la imagen de control (codigo {codigo})")
-        return False
-    codigo, salida = stat_en_imagen(IMAGEN_CONTROL_C5, [ruta for _, ruta in ESPERADO_CONTROL_C5])
-    (temporal / "control_c5_stat.salida").write_text(salida, encoding="utf-8")
-    ejecutar(["docker", "image", "rm", "-f", IMAGEN_CONTROL_C5])
-    faltas = dict(faltas_stat(salida, ESPERADO_CONTROL_C5))
-    for modo, ruta in ESPERADO_CONTROL_C5:
-        if ruta in faltas:
-            p(f"SIN CONCLUSION C5 control: {ruta} {faltas[ruta]}")
-        else:
-            p(f"PASA  C5 control: {ruta} es {modo}")
-    if codigo != 0:
-        p(f"SIN CONCLUSION C5 control: stat salio con {codigo}")
-    return not faltas and codigo == 0
+    ok = True
+    for base, imagen_base in BASES_CONTROL_C5.items():
+        dockerfile = temporal / f"Dockerfile.control_c5_{base}"
+        dockerfile.write_text(dockerfile_control_c5(imagen_base), encoding="utf-8")
+        etiqueta = f"{IMAGEN_CONTROL_C5}_{base}"
+        codigo, salida = ejecutar(["docker", "build", "-q", "-f", str(dockerfile), "-t", etiqueta, str(contexto)],
+                                  timeout=1800)
+        (temporal / f"control_c5_{base}_build.salida").write_text(salida, encoding="utf-8")
+        if codigo != 0:
+            p(f"SIN CONCLUSION C5 control {base}: no se pudo construir la imagen de control (codigo {codigo})")
+            ok = False
+            continue
+        codigo, salida = stat_en_imagen(etiqueta, [ruta for _, ruta in ESPERADO_CONTROL_C5])
+        (temporal / f"control_c5_{base}_stat.salida").write_text(salida, encoding="utf-8")
+        ejecutar(["docker", "image", "rm", "-f", etiqueta])
+        faltas = dict(faltas_stat(salida, ESPERADO_CONTROL_C5))
+        for modo, ruta in ESPERADO_CONTROL_C5:
+            if ruta in faltas:
+                p(f"SIN CONCLUSION C5 control {base}: {ruta} {faltas[ruta]}")
+            else:
+                p(f"PASA  C5 control {base}: {ruta} es {modo}")
+        if codigo != 0:
+            p(f"SIN CONCLUSION C5 control {base}: stat salio con {codigo}")
+        ok = ok and not faltas and codigo == 0
+    return ok
 
 
 def suborden_c5():
@@ -1133,6 +1153,10 @@ def autoprueba():
             resultado = informar_c5(imagen, codigo, salida)
         return resultado, capturada.getvalue().splitlines()
 
+    # El Dockerfile del control de C5 (oleada 1b, §2.6): literal escrito a mano.
+    caso(dockerfile_control_c5("B") == "FROM B\nCOPY arbol/ /c/\nRUN find /c -type d -exec chmod 0755 {} + && "
+                                       "find /c -type f -exec chmod 0644 {} +\n",
+         "C5: el Dockerfile del control es el literal, con la orden de los Dockerfile sobre /c")
     salida_api = ("755 0 /srv/app\n755 0 /srv/app/plantillas\n644 0 /srv/app/principal.py\n"
                   "644 0 /srv/app/plantillas/base.html\n")
     control_c5 = informe_c5("api", 0, salida_api) == (True, ["PASA  C5 api: modos literales"])

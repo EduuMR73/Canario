@@ -867,11 +867,16 @@ def seccion_b():
     # C1: modos de db/ (binds de postgres), de los secretos falsos del fichero
     # adicional y de los reales que monta compose (secrets/ solo se comprueba).
     fijar_modos([RAIZ / "db", RAIZ / "secrets", TEMPORAL / "secretos_compose"], excluir=("secrets",))
-    r = dc("up", "-d", "--build", "--wait")
-    p(f"up -d --build --wait -> codigo {r.rc}")
+    r = dc("up", "-d", "--build", "--wait", "postgres", "redis", "api", "caddy")
+    p(f"up -d --build --wait postgres redis api caddy -> codigo {r.rc}")
     if r.rc != 0:
         p(f"   {r.todo.strip()[-2000:]!r}")
         raise Parada("no arranca el proyecto")
+    # El up de arriba nombra solo los servicios que usa la batería
+    # (docstring): sin lista levantaría también el broker y el cartero, y el
+    # cartero monta secrets/correo_ca.pem, que no existe en el CI ni en un
+    # clon limpio. El comentario va aquí para no mover la línea del up, que
+    # citan los mutantes 199 y 200 de verificar_ci.py.
     registro = "\n".join(lineas_log("api"))
     pasa(TEXTO_VERIFICADO in registro and TEXTO_BLOQUEADO not in registro, "b) la API arranca verificada")
     pasa(TEXTO_LIMITES_PRUEBA in registro, "b) las secciones usan los limites de prueba")

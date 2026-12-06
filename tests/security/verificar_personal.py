@@ -219,6 +219,21 @@ LIMITE_CUENTA = (60, 60)
 TEXTO_EVENTO_CUENTA = "EVENTO limite_cuenta: "
 IP_CLIENTE_A = "10.88.1.3"
 IP_CLIENTE_B = "10.88.1.4"
+# CA del cartero (plan de la oleada 1b, §5.2, S1): el compose monta
+# secrets/correo_ca.pem en MONTAJE_CA_CARTERO, y ese fichero lo genera
+# scripts/generar_tls_desarrollo.py, no generar_secretos.py: no existe en el
+# CI ni en un clon limpio. La batería genera su propia CA con generar() de ese
+# guion, en la imagen de la API, sin red, de solo lectura y sin capacidades.
+# Del contenedor solo sale el certificado de la CA: el certificado y la clave
+# de Mailpit se quedan dentro y la clave de la CA no se guarda nunca. Un
+# override sustituye el montaje del repo (compose fusiona volumes por target):
+# nunca se recurre al almacén del sistema o de la imagen.
+MONTAJE_CA_CARTERO = "/usr/lib/ssl/cert.pem"
+GENERADOR_CA = r'''
+import runpy, sys
+generar = runpy.run_path(sys.argv[1])["generar"]
+print(generar()[0].decode("ascii"))
+'''
 
 PATRON_ALTA = re.compile(r"empresa creada: empresa_id=([0-9a-f-]{36}) identificador_publico=([0-9a-f]{32})")
 PATRON_INVITACION_GESTION = re.compile(r"invitacion creada: empresa_id=([0-9a-f-]{36}) usuario_id=([0-9a-f-]{36})\n"
@@ -1077,14 +1092,67 @@ EMPRESAS = {}
 CUENTAS = {}
 
 
+def preparar_ca_cartero():
+    """Construye la imagen de la API, genera con ella la CA de la batería (solo
+    su certificado) en TEMPORAL / "ca_cartero" y añade a BASE y a
+    BASE_PRODUCCION el override que la monta en el cartero."""
+    r = dc("build", "api")
+    p(f"build api -> codigo {r.rc}")
+    if r.rc != 0:
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.todo.strip()[-1500:]!r}")
+        raise Parada("no se construye la imagen de la API")
+    guion = RAIZ / "scripts" / "generar_tls_desarrollo.py"
+    # C1: modo del guion de scripts/ que el contenedor monta en solo lectura.
+    fijar_modos([guion])
+    r = ejecutar(["docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
+                  "--security-opt", "no-new-privileges:true", "--mount",
+                  f"type=bind,src={guion},dst=/prueba/generar_tls_desarrollo.py,readonly",
+                  "--entrypoint", "python", f"{PROYECTO}-api", "-I", "-c", GENERADOR_CA,
+                  "/prueba/generar_tls_desarrollo.py"])
+    ca = r.out.strip()
+    # Un solo bloque PEM y de certificado: nada de una clave sale del contenedor.
+    if not (r.rc == 0 and ca.startswith("-----BEGIN CERTIFICATE-----") and ca.endswith("-----END CERTIFICATE-----")
+            and ca.count("-----BEGIN") == 1):
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        raise Parada("no se genera la CA de la bateria para el cartero")
+    directorio = TEMPORAL / "ca_cartero"
+    directorio.mkdir()
+    (directorio / "correo_ca.pem").write_bytes((ca + "\n").encode("ascii"))
+    override = TEMPORAL / "ca_cartero.yml"
+    override.write_text("services:\n  cartero:\n    volumes:\n      - type: bind\n"
+                        f"        source: \"{(directorio / 'correo_ca.pem').as_posix()}\"\n"
+                        f"        target: {MONTAJE_CA_CARTERO}\n        read_only: true\n",
+                        encoding="utf-8", newline="\n")
+    BASE.extend(["-f", str(override)])
+    BASE_PRODUCCION.extend(["-f", str(override)])
+
+
+def montaje_ca_cartero():
+    """[(origen, escritura)] de lo montado en MONTAJE_CA_CARTERO del cartero,
+    según docker inspect."""
+    r = ejecutar(["docker", "inspect", "--format", "{{json .Mounts}}", contenedor("cartero")])
+    if r.rc != 0:
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:200]!r}")
+        raise Parada("docker inspect del cartero fallo")
+    return [(m.get("Source", ""), m.get("RW")) for m in json.loads(r.out) if m.get("Destination") == MONTAJE_CA_CARTERO]
+
+
 def seccion_a():
     global IMAGEN_API
     p("=== a) arranque y empresas")
-    # C1: modos de db/, de los secretos falsos y de los secretos (y correo_ca.pem)
-    # que monta compose en todos los servicios sin perfil (secrets/ solo se comprueba).
-    fijar_modos([RAIZ / "db", RAIZ / "secrets", TEMPORAL / "secretos_compose"], excluir=("secrets",))
-    r = dc("up", "-d", "--build", "--wait")
-    p(f"up -d --build --wait -> codigo {r.rc}")
+    preparar_ca_cartero()
+    # C1: modos de db/, de los secretos falsos, de los secretos que monta
+    # compose (secrets/ solo se comprueba) y de la CA de la batería que el
+    # override monta en el cartero.
+    fijar_modos([RAIZ / "db", RAIZ / "secrets", TEMPORAL / "secretos_compose", TEMPORAL / "ca_cartero"],
+                excluir=("secrets",))
+    # Solo los servicios que usa la batería, con el cartero (kl4) y sin
+    # Mailpit (perfil desarrollo).
+    r = dc("up", "-d", "--build", "--wait", "postgres", "redis", "api", "caddy", "cartero")
+    p(f"up -d --build --wait postgres redis api caddy cartero -> codigo {r.rc}")
     if r.rc != 0:
         p(f"   {r.todo.strip()[-2000:]!r}")
         raise Parada("no arranca el proyecto")
@@ -1092,6 +1160,14 @@ def seccion_a():
     pasa(TEXTO_VERIFICADO in registro and TEXTO_BLOQUEADO not in registro, "a) la API arranca verificada")
     pasa(TEXTO_LIMITES_PRUEBA in registro, f"a) las secciones funcionales usan los limites de prueba ({TEXTO_LIMITES_PRUEBA!r})")
     IMAGEN_API = json.loads(ejecutar(["docker", "inspect", contenedor("api")]).out)[0]["Config"]["Image"]
+    # S1: un solo montaje en ese destino, con origen en el directorio temporal
+    # de esta ejecución (su nombre es aleatorio) y de solo lectura. La ruta va
+    # en la línea sangrada, no en la etiqueta.
+    montaje = montaje_ca_cartero()
+    p(f"   montaje del cartero en {MONTAJE_CA_CARTERO}: {montaje!r}")
+    origen = f"{TEMPORAL.name}/ca_cartero/correo_ca.pem"
+    pasa(len(montaje) == 1 and montaje[0][0].replace("\\", "/").endswith(origen) and montaje[0][1] is False,
+         "a) cartero: /usr/lib/ssl/cert.pem es la CA de la bateria, de solo lectura")
     for etiqueta, nombre in (("A", "Empresa Alfa S.L."), ("B", "Empresa Beta S.L.")):
         r = gestion("alta-empresa", "--nombre", nombre, "--zona", "Europe/Madrid")
         m = PATRON_ALTA.search(r.out)

@@ -4,8 +4,8 @@
 Comprueba con una lista blanca .github/ (los dos workflows y dependabot.yml)
 y lo que el CI exige del código de tests/ (C1, el modo hostil, el detalle de
 negativo(), la cadena prohibida del mecanismo de desactivar C1 y K5, lo que
-puede llegar a una línea que publica el filtro, y C5: el --chmod literal de
-los COPY del contexto de las imágenes). Después aplica 195 mutantes, cada uno
+puede llegar a una línea que publica el filtro, y C5: el RUN chmod literal
+tras los COPY del contexto de las imágenes). Después aplica 200 mutantes, cada uno
 sobre una copia en memoria, y exige que salga su motivo literal entre los
 motivos (o entre los SIN CONCLUSION, en el mutante de la firma) (plan del CI,
 v3 §5.1 a v9, y oleada 1). Los de ejecución (MUTANTES_EJECUCION) se miden con
@@ -166,7 +166,8 @@ TABLA_C1 = {
         "PRUEBA / 'certificados' / 'mailpit_clave.pem']",
     ],
     "tests/security/verificar_personal.py": [
-        "[RAIZ / 'db', RAIZ / 'secrets', TEMPORAL / 'secretos_compose']",
+        "[guion]",
+        "[RAIZ / 'db', RAIZ / 'secrets', TEMPORAL / 'secretos_compose', TEMPORAL / 'ca_cartero']",
     ],
     "tests/security/verificar_registro.py": [
         "[guion]",
@@ -317,21 +318,32 @@ LANZAR = "tests/funcionales/lanzar.py"
 EXCLUSIONES_PERMITIDAS = ("secrets",)
 EJECUTAR_CI = "tests/security/ejecutar_ci.py"
 ESPERADO_PRECONTROL = {"umask": "0077", "checkout": "700", "app/cripto.py": "600", "fichero_nuevo": "600"}
+# Regla de up (oleada 1b, §5.3): las opciones de "docker compose up" que usa
+# hoy el árbol, en dos conjuntos literales cerrados.
+OPCIONES_CON_VALOR_UP = ("--wait-timeout",)
+OPCIONES_SIN_VALOR_UP = ("-d", "--build", "--wait", "--force-recreate", "--no-deps")
 # Construida por partes para que este fichero no se detecte a sí mismo.
 CADENA_SIN_C1 = ("CANARIO_" + "SIN_C1").encode()
-# C5 (plan de la oleada 1, §2): cada COPY o ADD del contexto de las dos
-# imágenes lleva exactamente --chmod=a=r,u+w,a+X (ficheros 644 y directorios
-# 755 de root, sea cual sea el modo del anfitrión) o está en la lista de
-# exentos con su porqué. Un COPY nuevo que no está en ninguna de las dos da
-# motivo: si no, entraría con el modo del anfitrión sin que nadie lo decida.
+# C5 (plan de la oleada 1b, §2): cada COPY o ADD del contexto de las dos
+# imágenes es de la tabla, sin --chmod y seguido de su RUN con ORDEN_C5 sobre
+# su destino (ficheros 644 y directorios 755 de root, sea cual sea el modo del
+# anfitrión), o está en la lista de exentos con su porqué. Un COPY nuevo que
+# no está en ninguna de las dos da motivo: si no, entraría con el modo del
+# anfitrión sin que nadie lo decida. Sin --chmod: con a=r,u+w,a+X un fichero
+# en 755 salió 755 en el run 2 (BuildKit da x con X si ya tenía alguna).
 DOCKERFILES_C5 = ("Dockerfile", "proxy/Dockerfile")
-OPCION_C5 = "--chmod=a=r,u+w,a+X"
-# Origen y destino de los COPY con el --chmod literal.
+# Literal propio, escrito a mano; DESTINO es el destino de cada COPY.
+ORDEN_C5 = "find DESTINO -type d -exec chmod 0755 {} + && find DESTINO -type f -exec chmod 0644 {} +"
+# Origen y destino de cada COPY de la tabla, y el destino de su RUN.
 TABLA_C5 = {
-    "Dockerfile": ("app/ /srv/app/",),
-    "proxy/Dockerfile": ("Caddyfile Caddyfile.produccion global.caddy servidor.caddy comun.caddy /etc/caddy/",
-                         "estatico/ /srv/estatico/"),
+    "Dockerfile": {"app/ /srv/app/": "/srv/app"},
+    "proxy/Dockerfile": {"Caddyfile Caddyfile.produccion global.caddy servidor.caddy comun.caddy /etc/caddy/":
+                         "/etc/caddy",
+                         "estatico/ /srv/estatico/": "/srv/estatico"},
 }
+# El control de C5 de ejecutar_ci.py (BASES_CONTROL_C5) se construye sobre la
+# base final de cada imagen: la última etapa de su Dockerfile.
+DOCKERFILE_DE_BASE_C5 = {"api": "Dockerfile", "proxy": "proxy/Dockerfile"}
 # Fuera de la tabla, la línea entera y literal:
 # - Dockerfile, requirements.txt: lo lee root en la etapa de construcción
 #   (pip install), y esa etapa no llega a la imagen final.
@@ -830,6 +842,8 @@ _CACHE_K5 = {}
 # es una tupla, para que nadie pueda modificar lo guardado.
 _CACHE_LLAMADAS = {}
 _CACHE_C1 = {}
+# Regla de up (oleada 1b, §5.3), con la misma caché por fichero y contenido.
+_CACHE_UP = {}
 
 
 def _condicion_literal(nodo):
@@ -1220,6 +1234,57 @@ def _reglas_k5(ruta, arbol_ast, motivos, sin_conclusion):
         motivos.append(f"p() con un primer trozo no literal: {ruta}")
 
 
+def _reglas_up(ruta, arbol_ast):
+    """199 y 200: en toda llamada o lista con la constante "up", los
+    elementos posicionales que la siguen nombran al menos un servicio. Un up
+    sin servicios levanta todo el compose, también lo que monta ficheros que
+    el CI no tiene (el cartero y secrets/correo_ca.pem). Servicio es una
+    constante de texto que no empieza por "-" y no es el valor de una opción
+    de OPCIONES_CON_VALOR_UP. Falla cerrada: una opción fuera de los dos
+    conjuntos literales da motivo (si no, su valor pasaría por servicio), y
+    un elemento que no es constante ni *NOMBRE de una lista de constantes de
+    módulo también. Los argumentos con nombre no cuentan. Límite declarado: un
+    up construido sin la constante "up" en la llamada o en su lista (una
+    variable con la orden) no lo ve esta regla."""
+    listas = {}
+    for nodo in arbol_ast.body:
+        if (isinstance(nodo, ast.Assign) and len(nodo.targets) == 1 and isinstance(nodo.targets[0], ast.Name)
+                and isinstance(nodo.value, (ast.List, ast.Tuple))):
+            constantes = all(isinstance(e, ast.Constant) and isinstance(e.value, str) and not e.value.startswith("-")
+                             for e in nodo.value.elts)
+            listas[nodo.targets[0].id] = len(nodo.value.elts) if constantes else 0
+    motivos = []
+    for nodo in ast.walk(arbol_ast):
+        if isinstance(nodo, ast.Call):
+            elementos = nodo.args
+        elif isinstance(nodo, ast.List):
+            elementos = nodo.elts
+        else:
+            continue
+        posiciones = [i for i, e in enumerate(elementos) if isinstance(e, ast.Constant) and e.value == "up"]
+        if not posiciones:
+            continue
+        servicios, cerrada, i = 0, False, posiciones[0] + 1
+        while i < len(elementos):
+            elemento = elementos[i]
+            i += 1
+            if isinstance(elemento, ast.Constant) and isinstance(elemento.value, str):
+                if not elemento.value.startswith("-"):
+                    servicios += 1
+                elif elemento.value in OPCIONES_CON_VALOR_UP:
+                    i += 1
+                elif elemento.value not in OPCIONES_SIN_VALOR_UP:
+                    motivos.append(f"up con una opcion desconocida: {ruta}:{nodo.lineno}: {elemento.value}")
+            elif (isinstance(elemento, ast.Starred) and isinstance(elemento.value, ast.Name)
+                  and listas.get(elemento.value.id)):
+                servicios += listas[elemento.value.id]
+            else:
+                cerrada = True
+        if servicios == 0 or cerrada:
+            motivos.append(f"up sin lista de servicios: {ruta}:{nodo.lineno}")
+    return motivos
+
+
 def _reglas_codigo(arbol, motivos, sin_conclusion):
     # 65: el mecanismo para desactivar C1 no existe en ningún fichero.
     for ruta, contenido in sorted(arbol.items()):
@@ -1258,6 +1323,13 @@ def _reglas_codigo(arbol, motivos, sin_conclusion):
                 _CACHE_K5[clave] = (motivos_k5, sin_k5)
             motivos.extend(_CACHE_K5[clave][0])
             sin_conclusion.extend(_CACHE_K5[clave][1])
+    # 199 y 200: todo up de compose nombra sus servicios (oleada 1b, §5.3).
+    for ruta, arbol_ast in arboles.items():
+        if (ruta.startswith("tests/security/") and ruta.count("/") == 2) or ruta == LANZAR:
+            clave = (ruta, arbol[ruta])
+            if clave not in _CACHE_UP:
+                _CACHE_UP[clave] = tuple(_reglas_up(ruta, arbol_ast))
+            motivos.extend(_CACHE_UP[clave])
     # 67, 69, 78, 79, 80 y K6: las llamadas a fijar_modos de la tabla literal.
     for ruta, nombre in OBLIGADOS_C1.items():
         if ruta not in arboles:
@@ -1324,6 +1396,26 @@ def _reglas_codigo(arbol, motivos, sin_conclusion):
                and all(n.lineno < linea for linea in informes)] if c5 else []
     if not guardas:
         motivos.append("C5 sin control positivo en suborden_c5")
+    # C5: el control de ejecutar_ci.py prueba la misma orden que los
+    # Dockerfile, sobre la misma base final de cada imagen; si no, su PASA no
+    # diría nada de las imágenes.
+    constantes = {}
+    for nodo in ast.walk(arboles[EJECUTAR_CI]):
+        if isinstance(nodo, ast.Assign):
+            for objetivo in nodo.targets:
+                if isinstance(objetivo, ast.Name) and objetivo.id in ("ORDEN_CHMOD_C5", "BASES_CONTROL_C5"):
+                    try:
+                        constantes[objetivo.id] = ast.literal_eval(nodo.value)
+                    except ValueError:
+                        constantes[objetivo.id] = None
+    if constantes.get("ORDEN_CHMOD_C5") != ORDEN_C5:
+        motivos.append("C5 control con una orden distinta de la de los Dockerfile")
+    bases = constantes.get("BASES_CONTROL_C5")
+    for imagen, dockerfile in DOCKERFILE_DE_BASE_C5.items():
+        froms = [linea.split()[1] for linea in _texto(arbol, dockerfile).split("\n")
+                 if len(linea.split()) > 1 and linea.split()[0].upper() == "FROM"] if dockerfile in arbol else []
+        if not isinstance(bases, dict) or not froms or bases.get(imagen) != froms[-1]:
+            motivos.append(f"C5 control sobre una base distinta de la imagen: {imagen}")
     literal = None
     for nodo in ast.walk(arboles[EJECUTAR_CI]):
         if isinstance(nodo, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "ESPERADO_PRECONTROL"
@@ -1341,7 +1433,8 @@ def _reglas_c5(arbol, motivos, sin_conclusion):
             motivos.append(f"C5 falta {ruta}")
             continue
         vistos = []
-        for numero, cruda in enumerate(_texto(arbol, ruta).split("\n"), 1):
+        lineas = _texto(arbol, ruta).split("\n")
+        for numero, cruda in enumerate(lineas, 1):
             # Sin "# syntax=": traería el frontend de Dockerfile de Docker Hub
             # en cada build. Más estricta que BuildKit, que solo la lee al
             # principio: aquí cuenta en cualquier línea. Hueco de la oleada 2:
@@ -1367,10 +1460,15 @@ def _reglas_c5(arbol, motivos, sin_conclusion):
                 continue
             if palabras[0].upper() == "COPY" and not etapas and resto in TABLA_C5[ruta]:
                 vistos.append(resto)
-                if not any(o.startswith("--chmod") for o in opciones):
-                    motivos.append(f"C5 sin --chmod literal: {ruta}:{numero}")
-                elif opciones != [OPCION_C5]:
-                    motivos.append(f"C5 con un --chmod distinto del literal: {ruta}:{numero}")
+                if any(o.startswith("--chmod") for o in opciones):
+                    motivos.append(f"C5 COPY de la tabla con --chmod: {ruta}:{numero}")
+                # La primera línea no vacía y no comentario tras el COPY tiene
+                # que ser su RUN literal: entre los dos no cabe nada que lea
+                # los ficheros con el modo del anfitrión.
+                siguiente = next((x.strip() for x in lineas[numero:] if x.strip() and not x.strip().startswith("#")),
+                                 None)
+                if siguiente != "RUN " + ORDEN_C5.replace("DESTINO", TABLA_C5[ruta][resto]):
+                    motivos.append(f"C5 sin RUN chmod literal tras el COPY: {ruta}:{numero}")
                 continue
             motivos.append(f"C5 COPY del contexto fuera de la tabla: {ruta}")
         for resto in TABLA_C5[ruta]:
@@ -1523,11 +1621,18 @@ FIN_EJECUTAR_CI = '\nif __name__ == "__main__":\n'
 VERIFICAR_CI = "tests/security/verificar_ci.py"
 ESCANEOS = "tests/security/verificar_escaneos.py"
 ESQUEMA = "tests/security/verificar_esquema.py"
+INYECCION = "tests/security/verificar_inyeccion.py"
+UP_INYECCION = 'dc("up", "-d", "--build", "--wait", "postgres", "redis", "api", "caddy")'
 GOOGLE_REAL = "tests/security/verificar_google_real.py"
 MODOS = "tests/security/modos_montaje.py"
 DOCKERFILE = "Dockerfile"
 PROXY_DOCKERFILE = "proxy/Dockerfile"
-COPY_API = "COPY --chmod=a=r,u+w,a+X app/ /srv/app/\n"
+COPY_API = "COPY app/ /srv/app/\n"
+# Las dos bases finales, para el mutante 198.
+BASE_CADDY = "caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0"
+BASE_PYTHON = "python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1"
+BASE_PROXY_CONTROL = f'    "proxy": "{BASE_CADDY}",\n'
+RUN_API = "RUN find /srv/app -type d -exec chmod 0755 {} + && find /srv/app -type f -exec chmod 0644 {} +\n"
 # Motivos literales de K5a y K5b.
 _K5A = "salida de orden en una linea de resultado ({forma}): {ruta}"
 _K5B = "salida de orden sin !r en un print ({forma}): {ruta}"
@@ -1841,10 +1946,13 @@ MUTANTES = [
           "async def main():\n    pass",
           "match x:\n    case [*main]:\n        pass",
           "match x:\n    case {**main}:\n        pass"))],
-    # Oleada 1, C5 (§5): el --chmod literal de los COPY del contexto.
-    (187, en_fichero(DOCKERFILE, COPY_API, "COPY app/ /srv/app/\n"), "C5 sin --chmod literal: Dockerfile:37"),
-    (188, en_fichero(PROXY_DOCKERFILE, "COPY --chmod=a=r,u+w,a+X Caddyfile ", "COPY --chmod=777 Caddyfile "),
-     "C5 con un --chmod distinto del literal: proxy/Dockerfile:76"),
+    # Oleada 1, C5 (§5), con los oráculos de la oleada 1b (§2.5): el RUN chmod
+    # literal tras los COPY del contexto.
+    # Oleada 1b (§2.5): 187 y 188 cambian de oráculo frente a la v6; las
+    # líneas son las del COPY en los Dockerfile ya editados (37 y 76).
+    (187, en_fichero(DOCKERFILE, COPY_API + RUN_API, COPY_API), "C5 sin RUN chmod literal tras el COPY: Dockerfile:37"),
+    (188, en_fichero(PROXY_DOCKERFILE, "\nCOPY Caddyfile ", "\nCOPY --chmod=a=r,u+w,a+X Caddyfile "),
+     "C5 COPY de la tabla con --chmod: proxy/Dockerfile:76"),
     (189, nuevo_al_final(PROXY_DOCKERFILE, "COPY extra /x/\n"),
      "C5 COPY del contexto fuera de la tabla: proxy/Dockerfile"),
     # Oleada 1, de ejecución (MUTANTES_EJECUCION): el motivo es una línea de la
@@ -1868,11 +1976,27 @@ MUTANTES = [
                      "# syntax=docker/dockerfile:1\n# Imagen de la API de Canario.\n"), "C5 con # syntax=: Dockerfile"),
     # Un COPY de la tabla repetido: la cuenta exacta de vistos.
     (195, nuevo_al_final(DOCKERFILE, COPY_API), "C5 COPY de la tabla ausente o duplicado: Dockerfile: app/ /srv/app/"),
+    # Oleada 1b (§2.5): el RUN con otro modo, la orden del control distinta y
+    # el control sobre otra base. 86 es la línea del COPY de estatico/.
+    (196, en_fichero(PROXY_DOCKERFILE, "find /srv/estatico -type f -exec chmod 0644",
+                     "find /srv/estatico -type f -exec chmod 0666"),
+     "C5 sin RUN chmod literal tras el COPY: proxy/Dockerfile:86"),
+    (197, en_fichero(EJECUTAR_CI, "find DESTINO -type f -exec chmod 0644 {} +\"\n",
+                     "find DESTINO -type f -exec chmod 0640 {} +\"\n"),
+     "C5 control con una orden distinta de la de los Dockerfile"),
+    (198, en_fichero(EJECUTAR_CI, BASE_PROXY_CONTROL, BASE_PROXY_CONTROL.replace(BASE_CADDY, BASE_PYTHON)),
+     "C5 control sobre una base distinta de la imagen: proxy"),
+    # Oleada 1b (§5.3): el up de inyeccion sin servicios y con una opción
+    # desconocida. 870 es la línea del up tras el commit 3.
+    (199, en_fichero(INYECCION, UP_INYECCION, 'dc("up", "-d", "--build", "--wait")'),
+     "up sin lista de servicios: tests/security/verificar_inyeccion.py:870"),
+    (200, en_fichero(INYECCION, UP_INYECCION, UP_INYECCION.replace('"--wait", ', '"--wait", "--scale", "api=2", ')),
+     "up con una opcion desconocida: tests/security/verificar_inyeccion.py:870: --scale"),
 ]
 # El mutante cuyo motivo esperado sale como SIN CONCLUSION, no como motivo.
 MUTANTES_SIN_CONCLUSION = {93}
 # Los de K5, que dependen del control positivo de K5 (estático y de ejecución).
-MUTANTES_K5 = {*range(71, 76), *range(82, 196)}
+MUTANTES_K5 = {*range(71, 76), *range(82, 201)}
 # Los que se miden también con la autoprueba de la copia mutada de
 # ejecutar_ci.py; dependen del control de ejecución.
 MUTANTES_EJECUCION = {190, 191}
@@ -2034,8 +2158,8 @@ def bateria(arbol):
         for motivo in sin_conclusion:
             p(f"SIN CONCLUSION control: {motivo}")
     numeros = [n for n, _, _ in MUTANTES]
-    if numeros != list(range(1, 196)):
-        p(f"FALLA la lista de mutantes no es 1-195: {numeros}")
+    if numeros != list(range(1, 201)):
+        p(f"FALLA la lista de mutantes no es 1-200: {numeros}")
         mal = True
     control_k5 = control_k5_estatico(arbol) and control_k5_ejecucion(arbol)
     if not control_k5:
