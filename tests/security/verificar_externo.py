@@ -738,7 +738,13 @@ def seccion_d():
     p("=== d) URL de autorizacion")
     r = cliente([autorizar()])[0]
     url = json.loads(r.get("cuerpo", "{}")).get("url") if r.get("estado") == 200 else None
-    pasa(url == URL_AUTORIZACION, f"d) la URL de autorizacion es la exacta ({url})")
+    # Sin la URL en la etiqueta: lleva state, code_challenge y nonce de 43
+    # caracteres (base64url), y la regla de forma del filtro del CI bloquearía
+    # la batería entera (falso positivo: son sintéticos). Si no cuadra, el
+    # valor va en una línea sangrada con !r, que el filtro no publica.
+    pasa(url == URL_AUTORIZACION, "d) la URL de autorizacion es la exacta")
+    if url != URL_AUTORIZACION:
+        p(f"   url: {url!r}")
     if url:
         consulta = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
         pasa(consulta.get("scope") == "openid" and consulta.get("code_challenge_method") == "S256"
