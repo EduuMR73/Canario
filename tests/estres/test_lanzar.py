@@ -4142,6 +4142,10 @@ class EventosPorRepeticion(unittest.TestCase):
         ejecutar_k6 y time.sleep por falsos que anotan."""
         original = L.guardar_eventos
         falso = types.SimpleNamespace(parar=lambda: None, copia_ticks=lambda: [])
+        # H7-L2 (F2): la instrumentación de L2 TAMBIÉN tiene que estar sustituida,
+        # como la sonda del login de B: si no, L2 la lanzaría con Docker de verdad.
+        falso_h7 = types.SimpleNamespace(iniciar=lambda *a: None, parar_sondas=lambda: None,
+                                         guardar_psi=lambda ticks: None, parar=lambda: None)
 
         def contar(destino, eventos):
             llamadas.append(destino)
@@ -4153,6 +4157,7 @@ class EventosPorRepeticion(unittest.TestCase):
                        mock.patch.object(L, "Registro", lambda *a: falso),
                        mock.patch.object(L, "iniciar_lector", lambda *a: falso),
                        mock.patch.object(L, "Estadisticas", lambda *a: falso),
+                       mock.patch.object(L, "InstrumentoH7L2", lambda *a: falso_h7),
                        mock.patch.object(L, "SondaLoginB", sonda or (lambda *a: falso)),
                        mock.patch.object(L, "escribir_datos_k6", lambda *a: None),
                        mock.patch.object(L, "ejecutar_k6", k6 or (lambda *a: {"registro": ""})),
@@ -6250,8 +6255,10 @@ class EtiquetasDeComposeVacias(unittest.TestCase):
             resultados[nombre] = sitios_docker_api(arbol)
         # Control positivo: la guarda ve los sitios (Lector, control, cliente_control y,
         # desde la tanda 3, la sonda del login de B en lanzar.py; el servidor lento en
-        # sonda_descartes.py). Si no, no prueba nada.
-        if (resultados["lanzar.py"][0], resultados["sonda_descartes.py"][0]) != (4, 1):
+        # sonda_descartes.py). Desde H7-L2 (F2), dos más en lanzar.py: el lector de
+        # /proc (orden_lector_proc) y la sonda de Redis (orden_sonda_redis). Si no, no
+        # prueba nada.
+        if (resultados["lanzar.py"][0], resultados["sonda_descartes.py"][0]) != (6, 1):
             self.fail(f"SIN CONCLUSION: la guarda no ve los sitios ({resultados})")
         self.assertEqual(resultados["lanzar.py"][1], [])
         self.assertEqual(resultados["sonda_descartes.py"][1], [])
@@ -7873,6 +7880,862 @@ class OrigenGitAlArrancar(unittest.TestCase):
         if head is None:
             self.fail("SIN CONCLUSION: git no disponible")
         self.assertTrue(L.PATRON_HEAD.fullmatch(head), head)
+
+
+# =============================================================================
+# H7-L2, plan v5, F2 (instrumentación). Los oráculos son los literales del plan
+# (C:\Users\ASUS\Documents\Canario_planes\plan-h7-l2-v5.md, F2, "Unitarias") y
+# del criterio de F1 (commit 6dd9e14), escritos aquí; ninguno sale del código
+# que se prueba. Cada negativa lleva su control; si el control falla, la
+# prueba falla con "SIN CONCLUSION".
+# =============================================================================
+# Columnas que F1 nombra (docs/informe-pruebas.md, "H7-L2 y su criterio").
+COLUMNAS_F1 = ["repeticion", "fase", "limitador_no_disponible", "sonda_salud_p95_ms", "sonda_directa_p95_ms",
+               "cpu_redis_media"]
+# Las cinco primeras columnas del fichero (COLUMNAS_LIMITADOR, :2544-2550).
+CINCO_PRIMERAS = ["limitador_pool_agotado", "limitador_permiso", "limitador_plazo", "limitador_conexion",
+                  "limitador_otra"]
+# Script de la carga del control (ii), copiado del plan (F1, control (ii)).
+SCRIPT_CARGA_PLAN = ('export const options = { scenarios: { carga: { executor: "constant-vus", vus: 3, duration: "8s", '
+                     'gracefulStop: "0s" } } }; export default function () { let x = 0; for (let i = 0; i < 1e6; '
+                     'i++) { x += i; } }')
+# Ficheros nuevos de F2 en la salida (F2.5): la unitaria anti-fuga siembra en todos.
+FICHEROS_F2_LITERALES = ("fases.csv", "sonda_redis.jsonl", "sonda_redis.err", "proc_api.jsonl", "proc_redis.jsonl",
+                         "proc_api.err", "proc_redis.err", "psi_api.jsonl", "sonda_directa/k6.csv",
+                         "sonda_directa/k6_salida.txt", "sonda_directa/estado.json", "controles_h7l2.json",
+                         "stats_carga_cpu.txt", "carga_cpu_salida.txt")
+# Cabecera COMPLETA de fases.csv (condición QA 2): COLUMNAS_LIMITADOR, las seis
+# de F1 y las de la instrumentación, en ese orden.
+CABECERA_FASES_CSV = [
+    "limitador_pool_agotado", "limitador_permiso", "limitador_plazo", "limitador_conexion", "limitador_otra",
+    "limitador_sin_dato", "limitador_fuera_de_conjunto", "limitador_espera_anomala", "pool_espera_menos_025",
+    "pool_espera_025_a_05", "pool_espera_mas_05", "pool_espera_sin_dato", "pool_espera_fuera_de_conjunto",
+    "conexion_fuera_arranque", "conexion_dentro_arranque", "permiso_fuera_arranque", "permiso_dentro_arranque",
+    "arranques_redis_vistos",
+    "repeticion", "fase", "limitador_no_disponible", "sonda_salud_p95_ms", "sonda_directa_p95_ms", "cpu_redis_media",
+    "sonda_redis_muestras", "sonda_redis_p95_ms", "sonda_redis_max_ms", "sonda_redis_conexion", "sonda_redis_otro",
+    "run_delay_bucle_api_ns", "run_delay_bucle_api_muestras", "utime_bucle_api_ticks", "ctxt_voluntarios_bucle_api",
+    "run_delay_hilo_redis_ns", "run_delay_hilo_redis_muestras", "utime_hilo_redis_ticks",
+    "ctxt_voluntarios_hilo_redis", "psi_api_some_total_us", "psi_api_muestras"]
+LINEA_STAT_UVICORN = "1 (uvicorn) S 0 1 1 0 -1 4194560 2000 0 0 0 1234 56 0 0 20 0 9 0 100 0 0"
+
+
+def filas_csv_fases(filas):
+    """Escribe fases.csv con escribir_fases_csv y lo lee con csv.reader:
+    (cabecera, {fase: fila como lista de textos})."""
+    with tempfile.TemporaryDirectory() as d:
+        ruta = pathlib.Path(d) / "fases.csv"
+        L.escribir_fases_csv(ruta, filas)
+        with open(ruta, encoding="utf-8", newline="") as fichero:
+            lineas = list(csv.reader(fichero))
+    return lineas[0], {fila[lineas[0].index("fase")]: fila for fila in lineas[1:]}
+
+
+class FasesCsvH7L2(GuardaSinProcesos, unittest.TestCase):
+    """F2.1: fases.csv con la ventana EXACTA de F1 [t0 + desde_s, t0 + hasta_s]."""
+    T0 = float(W)
+
+    def log_carga(self, desplazamiento=0.0):
+        # 3 pool_agotado <0.25, 2 plazo y 1 conexion en t0 + 270,000 s: el borde final
+        # (cerrado) de carga en L2 (cal 30, base 120, carga 120: carga = [150, 270]).
+        t = self.T0 + 270.0 + desplazamiento
+        return ([(t, evento_lim("pool_agotado", "<0.25"))] * 3 + [(t, evento_lim("plazo", "<0.25", "TimeoutError"))] * 2
+                + [(t, evento_lim("conexion", "<0.25", "OSError"))])
+
+    def filas(self, lineas):
+        return L.filas_fases(1, L.fases_de("l2"), self.T0, lineas, [self.T0 - 60.0], [], None, {}, None)
+
+    def test_cabecera_completa_literal(self):
+        cabecera, _ = filas_csv_fases(self.filas([]))
+        self.assertEqual(cabecera, CABECERA_FASES_CSV)
+        # Control: las cinco primeras y las seis de F1 están en ese literal y en su sitio.
+        if cabecera[:5] != CINCO_PRIMERAS or cabecera[18:24] != COLUMNAS_F1:
+            self.fail(f"SIN CONCLUSION: el literal no tiene las columnas de F1 donde F1 las pone: {cabecera}")
+
+    def test_log_sintetico_da_3_0_2_1_0_en_carga_y_0_en_base(self):
+        _, control = filas_csv_fases(self.filas(self.log_carga(0.001)))
+        if control["carga"][:5] != ["0", "0", "0", "0", "0"]:
+            self.fail("SIN CONCLUSION: el log desplazado 1 ms fuera de la ventana sigue en carga: "
+                      f"{control['carga'][:5]}")
+        cabecera, filas = filas_csv_fases(self.filas(self.log_carga()))
+        self.assertEqual(filas["carga"][:5], ["3", "0", "2", "1", "0"])
+        self.assertEqual(filas["base"][:5], ["0", "0", "0", "0", "0"])
+        self.assertEqual(filas["carga"][cabecera.index("limitador_no_disponible")], "6")
+        self.assertEqual(filas["carga"][cabecera.index("arranques_redis_vistos")], "1")
+        self.assertEqual(filas["carga"][cabecera.index("repeticion")], "1")
+        # La ventana de F1 es cerrada: el mismo evento en t0 + 270,000 cuenta también en recup.
+        self.assertEqual(filas["recup"][:5], ["3", "0", "2", "1", "0"])
+
+    def test_evento_en_el_interior_de_carga(self):
+        _, filas = filas_csv_fases(self.filas(self.log_carga(-70.0)))  # t0 + 200,000 s
+        self.assertEqual(filas["carga"][:5], ["3", "0", "2", "1", "0"])
+        self.assertEqual(filas["base"][:5], ["0", "0", "0", "0", "0"])
+        self.assertEqual(filas["recup"][:5], ["0", "0", "0", "0", "0"])
+
+    def test_n_con_un_patron_independiente_de_las_causas(self):
+        # Una línea válida y una mal formada (sin los dos puntos): H14 cuenta 2, las causas 1.
+        lineas = [(self.T0 + 200.0, evento_lim("plazo", "<0.25", "TimeoutError")),
+                  (self.T0 + 201.0, "ERROR canario.limitador: EVENTO limitador_no_disponible TimeoutError "
+                                    "causa=plazo espera=<0.25")]
+        cabecera, filas = filas_csv_fases(self.filas(lineas))
+        carga = filas["carga"]
+        suma = sum(int(carga[cabecera.index(c)]) for c in ("limitador_pool_agotado", "limitador_permiso",
+                                                          "limitador_plazo", "limitador_conexion", "limitador_otra",
+                                                          "limitador_sin_dato", "limitador_fuera_de_conjunto"))
+        self.assertEqual((carga[cabecera.index("limitador_no_disponible")], suma), ("2", 1))
+        # Control: solo con la línea válida, N = suma = 1.
+        cabecera, filas = filas_csv_fases(self.filas(lineas[:1]))
+        self.assertEqual(filas["carga"][cabecera.index("limitador_no_disponible")], "1")
+
+    def test_sin_log_o_sin_t0_las_celdas_quedan_vacias_nunca_a_0(self):
+        cabecera, sin_log = filas_csv_fases(self.filas(None))
+        self.assertEqual(sin_log["carga"][:5], ["", "", "", "", ""])
+        self.assertEqual(sin_log["carga"][cabecera.index("limitador_no_disponible")], "")
+        cabecera, sin_t0 = filas_csv_fases(L.filas_fases(2, L.fases_de("l2"), None, None, [], [], None, {}, None))
+        self.assertEqual(sorted(sin_t0), ["base", "cal", "carga", "recup"])
+        self.assertEqual(sin_t0["carga"][cabecera.index("repeticion")], "2")
+        self.assertEqual(sin_t0["carga"][:5], ["", "", "", "", ""])
+        # Control: con un log vacío (existe, sin eventos) salen ceros medidos.
+        _, vacio = filas_csv_fases(self.filas([]))
+        self.assertEqual(vacio["carga"][:5], ["0", "0", "0", "0", "0"])
+
+    def test_sonda_salud_por_su_fase_y_directa_por_la_ventana(self):
+        filas_k6 = [{"nombre": "sonda_salud", "fase": "carga", "dur": float(x), "estado": 405} for x in range(1, 21)]
+        directa = [{"nombre": "sonda_directa", "inicio": self.T0 + 200.0, "dur": 7.0, "estado": 405},
+                   {"nombre": "sonda_directa", "inicio": self.T0 + 201.0, "dur": 5000.0, "estado": 0},
+                   {"nombre": "sonda_directa", "inicio": self.T0 + 100.0, "dur": 900.0, "estado": 405}]
+        filas = L.filas_fases(1, L.fases_de("l2"), self.T0, [], [], filas_k6, directa, {"carga": 4.5}, None)
+        carga = next(f for f in filas if f["fase"] == "carga")
+        # p95 por rango más cercano de 1..20 ms: el 19.
+        self.assertEqual(carga["sonda_salud_p95_ms"], 19.0)
+        # Solo las 405 (condición H5): el estado 0 de 5000 ms no entra.
+        self.assertEqual(carga["sonda_directa_p95_ms"], 7.0)
+        self.assertEqual(carga["cpu_redis_media"], 4.5)
+        base = next(f for f in filas if f["fase"] == "base")
+        self.assertEqual(base["sonda_directa_p95_ms"], 900.0)
+        self.assertIsNone(base["sonda_salud_p95_ms"])
+
+    def test_columnas_de_instrumento_con_y_sin_origen(self):
+        datos = {"sonda_redis": [(self.T0 + 160.0, 0.4, "noauth"), (self.T0 + 161.0, 2100.0, "noauth")],
+                 "proc_api": [(self.T0 + 149.0, 100, 10, 1), (self.T0 + 160.0, 400, 15, 3),
+                              (self.T0 + 200.0, 900, 30, 4)],
+                 "proc_redis": None,
+                 "psi_api": [(self.T0 + 149.0, "some avg10=0.00 avg60=0.00 avg300=0.00 total=1500000"),
+                             (self.T0 + 200.0, "some avg10=0.00 avg60=0.00 avg300=0.00 total=1750000")]}
+        carga = next(f for f in L.filas_fases(1, L.fases_de("l2"), self.T0, [], [], [], None, {}, datos)
+                     if f["fase"] == "carga")
+        self.assertEqual((carga["sonda_redis_muestras"], carga["sonda_redis_max_ms"]), (2, 2100.0))
+        self.assertEqual((carga["run_delay_bucle_api_ns"], carga["run_delay_bucle_api_muestras"]), (800, 2))
+        self.assertEqual((carga["utime_bucle_api_ticks"], carga["ctxt_voluntarios_bucle_api"]), (20, 3))
+        self.assertEqual((carga["psi_api_some_total_us"], carga["psi_api_muestras"]), (250000, 1))
+        # Un origen que no se lanzó deja sus columnas vacías (no 0).
+        self.assertIsNone(carga["run_delay_hilo_redis_ns"])
+        self.assertIsNone(carga["run_delay_hilo_redis_muestras"])
+        # Control: lanzado pero sin muestras en la fase, 0 muestras y cifra vacía.
+        cal = next(f for f in L.filas_fases(1, L.fases_de("l2"), self.T0, [], [], [], None, {}, datos)
+                   if f["fase"] == "cal")
+        self.assertEqual((cal["sonda_redis_muestras"], cal["sonda_redis_p95_ms"]), (0, None))
+
+    def test_sonda_de_redis_solo_latencias_noauth_y_plazo(self):
+        # Condición H1: una muestra conexion de 0,5 ms no entra en el p95 y una otro da recuento 1.
+        datos = {"sonda_redis": [(self.T0 + 160.0, 3.0, "noauth"), (self.T0 + 161.0, 0.5, "conexion"),
+                                 (self.T0 + 162.0, 0.7, "otro"), (self.T0 + 163.0, 5000.0, "plazo")]}
+        carga = next(f for f in L.filas_fases(1, L.fases_de("l2"), self.T0, [], [], [], None, {}, datos)
+                     if f["fase"] == "carga")
+        self.assertEqual((carga["sonda_redis_muestras"], carga["sonda_redis_conexion"], carga["sonda_redis_otro"]),
+                         (2, 1, 1))
+        self.assertEqual(sorted(L.CLASES_LATENCIA_SONDA_REDIS), ["noauth", "plazo"])
+        # p95 de [3,0; 5000,0] por rango más cercano: 5000,0 (plazo, cota). Sin el plazo, 3,0, nunca 0,5.
+        self.assertEqual(carga["sonda_redis_p95_ms"], 5000.0)
+        sin_plazo = {"sonda_redis": datos["sonda_redis"][:3]}
+        carga = next(f for f in L.filas_fases(1, L.fases_de("l2"), self.T0, [], [], [], None, {}, sin_plazo)
+                     if f["fase"] == "carga")
+        self.assertEqual((carga["sonda_redis_p95_ms"], carga["sonda_redis_max_ms"]), (3.0, 3.0))
+
+    def test_fases_de_repeticion_sin_t0_no_lee_nada(self):
+        ej = types.SimpleNamespace(d2=False)
+        with mock.patch.object(L, "p", lambda *a: None):
+            filas = L.fases_de_repeticion(ej, "l2", 1, pathlib.Path("no_existe"), L.fases_de("l2"), None, [],
+                                          pathlib.Path("no_existe"), {"desfase": None}, 0.0, True)
+        self.assertEqual([f["fase"] for f in filas], ["cal", "base", "carga", "recup"])
+        self.assertTrue(all(f["limitador_pool_agotado"] is None for f in filas))
+
+
+class LecturasDeProcYPsi(unittest.TestCase):
+    """F2.2 (A1): schedstat, stat, status y PSI total diferenciado."""
+
+    def test_schedstat_da_el_run_delay(self):
+        self.assertEqual(L.run_delay_de_schedstat("120 340 5"), 340)
+        self.assertEqual(L.run_delay_de_schedstat("120 340 5\n"), 340)
+        # Control negativo: una línea mal formada da None, nunca 0.
+        for malo in ("120 340", "a b c", "", None, "120 -340 5", "120 340 5 6"):
+            self.assertIsNone(L.run_delay_de_schedstat(malo), malo)
+
+    def test_psi_dos_lecturas_dan_250000(self):
+        a = "some avg10=0.00 avg60=0.00 avg300=0.00 total=1500000"
+        b = "some avg10=1.20 avg60=0.30 avg300=0.10 total=1750000"
+        self.assertEqual(L.psi_en_ventana([(10.0, a), (11.0, b)], 10.0, 11.0), (250000, 2))
+        # La forma abreviada del plan también se lee.
+        self.assertEqual(L.psi_total("some ... total=1500000"), 1500000)
+        self.assertEqual(L.psi_total("some ... total=1750000") - L.psi_total("some ... total=1500000"), 250000)
+
+    def test_psi_mal_formado_da_none_nunca_0(self):
+        for malo in ("some avg10=0.00 total=", "full avg10=0.00 avg60=0.00 avg300=0.00 total=5", "", None,
+                     "some avg10=0.00 avg60=0.00 avg300=0.00 total=-3", "total=12"):
+            self.assertIsNone(L.psi_total(malo), malo)
+        diferencia, muestras = L.psi_en_ventana([(10.0, "basura"), (11.0, None)], 10.0, 11.0)
+        self.assertIsNone(diferencia)
+        self.assertEqual(muestras, 0)
+        # Control: con una lectura buena, sí hay muestra.
+        self.assertEqual(L.psi_en_ventana([(10.0, "some ... total=7")], 10.0, 11.0), (0, 1))
+
+    def test_contador_que_baja_es_none(self):
+        self.assertEqual(L.diferencia_en_ventana([(1.0, 10), (2.0, 15), (3.0, 20)], 2.0, 3.0), (10, 2))
+        self.assertEqual(L.diferencia_en_ventana([(1.0, 10), (2.0, 5)], 1.5, 3.0), (None, 1))
+        # Control: base anterior a la ventana y sin muestras dentro.
+        self.assertEqual(L.diferencia_en_ventana([(1.0, 10)], 2.0, 3.0), (None, 0))
+
+    def test_stat_y_status(self):
+        self.assertEqual(L.utime_de_stat(LINEA_STAT_UVICORN), 1234)
+        # El nombre puede llevar espacios y paréntesis: se corta en el último ')'.
+        self.assertEqual(L.utime_de_stat("1 (a) b) S 0 1 1 0 -1 4194560 2000 0 0 0 77 56 0"), 77)
+        self.assertIsNone(L.utime_de_stat("1 (uvicorn) S 0 1"))
+        self.assertEqual(L.ctxt_voluntarios("voluntary_ctxt_switches:\t987"), 987)
+        self.assertIsNone(L.ctxt_voluntarios("nonvoluntary_ctxt_switches:\t5"))
+        self.assertIsNone(L.ctxt_voluntarios(None))
+
+    def test_el_lector_de_cgroup_lee_cpu_pressure_y_el_de_proc_compila(self):
+        self.assertIn("'cpu.pressure'", L.CODIGO_LECTOR)
+        self.assertIn("'psi': psi_some(ruta)", L.CODIGO_LECTOR)
+        for codigo in (L.CODIGO_LECTOR_PROC, L.CODIGO_SONDA_REDIS):
+            compile(codigo, "<embebido>", "exec")
+            self.assertNotIn('"', codigo)
+        self.assertIn("BASE = '/proc/1/task/1/'", L.CODIGO_LECTOR_PROC)
+
+    def test_comprobacion_de_lectura(self):
+        inicio = {"tipo": "inicio", "t": 1.0, "uid": 65534, "comm": "uvicorn", "errores": {},
+                  "legibles": {"schedstat": True, "stat": True, "status": True}}
+        muestra = {"tipo": "muestra", "t": 1.1, "schedstat": "120 340 5", "stat": LINEA_STAT_UVICORN,
+                   "ctxt": "voluntary_ctxt_switches:\t987"}
+        veredicto, texto = L.evaluar_lectura_proc([json.dumps(inicio), json.dumps(muestra)], "api")
+        if veredicto != "PASA":
+            self.fail(f"SIN CONCLUSION: el control de lectura no pasa: {texto}")
+        # Condición H3: otro proceso como PID 1 da PARADA; el correcto de Redis, PASA.
+        otro = {**inicio, "comm": "python"}
+        self.assertEqual(L.evaluar_lectura_proc([json.dumps(otro), json.dumps(muestra)], "api")[0], "PARADA")
+        self.assertEqual(L.evaluar_lectura_proc([json.dumps(inicio), json.dumps(muestra)], "redis")[0], "PARADA")
+        redis = {**inicio, "comm": "redis-server"}
+        self.assertEqual(L.evaluar_lectura_proc([json.dumps(redis), json.dumps(muestra)], "redis")[0], "PASA")
+        self.assertEqual(L.COMM_ESPERADO, {"api": "uvicorn", "redis": "redis-server"})
+        sin_permiso = {**inicio, "legibles": {"schedstat": False, "stat": True, "status": True},
+                       "errores": {"schedstat": "PermissionError"}}
+        veredicto, texto = L.evaluar_lectura_proc([json.dumps(sin_permiso), json.dumps(muestra)], "api")
+        self.assertEqual(veredicto, "PARADA")
+        self.assertIn("schedstat", texto)
+        self.assertIn("no se aplica", texto)
+        self.assertEqual(L.evaluar_lectura_proc([json.dumps(muestra)], "api")[0], "PARADA")
+        self.assertEqual(L.evaluar_lectura_proc([json.dumps(inicio)], "api")[0], "PARADA")
+
+
+class LectoresYSondasEndurecidos(unittest.TestCase):
+    """F2.2 y F2.3 (C1): en el cpuset de k6, sin secretos, endurecidos."""
+
+    def test_lectores_nunca_en_el_cpuset_de_canario(self):
+        self.assertIsNone(L.motivo_cpuset_lectores("5,6,7,8", [2, 4]))
+        self.assertIn("comparte CPU", L.motivo_cpuset_lectores("4,5,6,7", [2, 4]))
+
+    def test_orden_del_lector_de_proc(self):
+        orden = L.orden_lector_proc("canario_estres_proc_api_r1", "a" * 64, "sha256:" + "0" * 64, "5,6", 0)
+        texto = " ".join(orden)
+        self.assertIn("--pid container:" + "a" * 64, texto)
+        self.assertIn("--user 65534:65534", texto)
+        self.assertIn("--cap-drop ALL", texto)
+        self.assertIn("--network none", texto)
+        self.assertIn("--cpuset-cpus 5,6", texto)
+        self.assertIn("no-new-privileges", texto)
+        for prohibido in ("--privileged", "--cap-add", "SYS_PTRACE", "--mount", "-v"):
+            self.assertNotIn(prohibido, orden)
+
+    def test_sonda_de_redis_sin_secretos(self):
+        orden = L.orden_sonda_redis("canario_estres_sonda_redis_r1", "sha256:" + "0" * 64, "5,6", 600)
+        texto = " ".join(orden)
+        self.assertIn("--network canario_estres_cache", texto)
+        self.assertIn("--user 10001:10001", texto)
+        self.assertIn("--read-only", orden)
+        self.assertIn("--cap-drop ALL", texto)
+        self.assertIn("--cpuset-cpus 5,6", texto)
+        for prohibido in ("--mount", "-v", "--secret", "--env-file", "-e"):
+            self.assertNotIn(prohibido, orden)
+        self.assertNotIn("secrets", texto)
+        # El programa: PING sin autenticar y nada de credenciales ni texto de error.
+        self.assertIn("PING", L.CODIGO_SONDA_REDIS)
+        for prohibido in ("AUTH ", "aplicacion", "contrasena", "redis_acl", "str(e)", "repr("):
+            self.assertNotIn(prohibido, L.CODIGO_SONDA_REDIS)
+
+    def test_sonda_de_redis_control_de_la_pausa(self):
+        self.assertEqual(L.control_sonda_redis([0.4, 2100.0]), "PASA")
+        self.assertEqual(L.control_sonda_redis([0.4, 0.5]), "SIN CONCLUSION")
+        self.assertEqual(L.control_sonda_redis([]), "SIN CONCLUSION")
+
+
+class VentanasDelControl(unittest.TestCase):
+    """F1, ventanas DISJUNTAS de la cal de la repetición 1 (marcas sintéticas
+    de docker events, en segundos desde el inicio de cal)."""
+
+    def marcas(self, pause=(4.0,), unpause=(6.0,), start=(12.3,), die=(21.1,)):
+        return {"pause": list(pause), "unpause": list(unpause), "start": list(start), "die": list(die)}
+
+    def test_validas(self):
+        self.assertEqual(L.ventanas_control(0.0, self.marcas())[0], "PASA")
+        # El mismo caso con un t0 de verdad (las marcas relativas a él).
+        t0 = float(W)
+        absolutas = {k: [t0 + x for x in v] for k, v in self.marcas().items()}
+        self.assertEqual(L.ventanas_control(t0, absolutas)[0], "PASA")
+
+    def test_die_tarde_solape_y_sin_die_son_sin_conclusion(self):
+        if L.ventanas_control(0.0, self.marcas())[0] != "PASA":
+            self.fail("SIN CONCLUSION: el caso válido no pasa")
+        self.assertEqual(L.ventanas_control(0.0, self.marcas(die=(22.4,)))[0], "SIN CONCLUSION")
+        self.assertEqual(L.ventanas_control(0.0, self.marcas(start=(5.0,)))[0], "SIN CONCLUSION")
+        self.assertEqual(L.ventanas_control(0.0, self.marcas(die=()))[0], "SIN CONCLUSION")
+
+    def test_pausa_sin_unpause_es_sin_conclusion(self):
+        lineas = [(4.5, evento_lim("plazo", "<0.25", "TimeoutError"))]
+        sonda = [(4.1, 1900.0, "noauth")]
+        veredicto, _ = L.control_pausa(self.marcas(), lineas, sonda)
+        if veredicto != "PASA":
+            self.fail("SIN CONCLUSION: el control (i) con las dos marcas no pasa")
+        self.assertEqual(L.ventana_pausa(self.marcas(unpause=()))[0], None)
+        self.assertEqual(L.control_pausa(self.marcas(unpause=()), lineas, sonda)[0], "SIN CONCLUSION")
+        # Sin evento plazo o conexion en la pausa (solo pool_agotado): SIN CONCLUSION.
+        self.assertEqual(L.control_pausa(self.marcas(), [(4.5, evento_lim("pool_agotado", "<0.25"))], sonda)[0],
+                         "SIN CONCLUSION")
+        # Sin muestra de la sonda por encima de 1000 ms: SIN CONCLUSION.
+        self.assertEqual(L.control_pausa(self.marcas(), lineas, [(4.1, 0.5, "noauth")])[0], "SIN CONCLUSION")
+        # Un fallo de conexion de 1900 ms no es latencia: no vale como muestra de la pausa.
+        self.assertEqual(L.control_pausa(self.marcas(), lineas, [(4.1, 1900.0, "conexion")])[0], "SIN CONCLUSION")
+
+    def test_marcas_de_docker_events(self):
+        eventos = [ev("pause", "r" * 64, 4.0, servicio="redis"), ev("unpause", "r" * 64, 6.0, servicio="redis"),
+                   ev("start", "c" * 64, 12.3, clase="sonda"), ev("die", "c" * 64, 21.1, clase="sonda", codigo="0"),
+                   ev("start", "r" * 64, -50.0, servicio="redis")]
+        self.assertEqual(L.marcas_control(eventos, "r" * 64, "c" * 64),
+                         {"pause": [4.0], "unpause": [6.0], "start": [12.3], "die": [21.1]})
+
+
+class CargaDelControl(unittest.TestCase):
+    """F1, control (ii): CPU de la carga en su ventana, PSI y run_delay."""
+
+    def stats(self, *pares):
+        return [(t, {"Name": "canario_estres_carga_cpu_r1", "CPUPerc": f"{v:.2f}%"}) for t, v in pares]
+
+    def test_solo_cuentan_las_muestras_dentro_de_start_die(self):
+        muestras = self.stats((13.0, 170.0), (15.0, 170.0), (23.0, 0.0))
+        self.assertEqual(L.cpu_media_carga(muestras, 12.3, 21.1, 0.0), (170.0, 2))
+        # Control: con la ventana hasta 24 s, la de 23,0 entra y baja la media.
+        media, n = L.cpu_media_carga(muestras, 12.3, 24.0, 0.0)
+        self.assertEqual(n, 3)
+        self.assertAlmostEqual(media, 340.0 / 3)
+        # El desfase host-VM mueve la ventana: con +10 s, ninguna de 13 a 15 entra.
+        self.assertEqual(L.cpu_media_carga(muestras, 12.3, 21.1, 10.0), (0.0, 1))
+
+    def test_carga_de_170_vale_y_de_150_no(self):
+        self.assertEqual(L.evaluar_carga_control(170.0), "PASA")
+        self.assertEqual(L.evaluar_carga_control(150.0), "SIN CONCLUSION")
+        self.assertEqual(L.evaluar_carga_control(None), "SIN CONCLUSION")
+
+    def test_control_ii_completo(self):
+        marcas = {"pause": [4.0], "unpause": [6.0], "start": [12.3], "die": [21.1]}
+        stats = self.stats((13.0, 190.0), (15.0, 190.0))
+        psi = [(12.0, "some ... total=100"), (20.0, "some ... total=900")]
+        proc = [(12.0, 1000, 5, 1), (20.0, 5000, 9, 2)]
+        if L.control_cpu(marcas, stats, 0.0, psi, proc, "2,4")[0] != "PASA":
+            self.fail("SIN CONCLUSION: el control (ii) con presión real no pasa")
+        # run_delay sin cambio, PSI sin cambio o sin desfase: SIN CONCLUSION.
+        self.assertEqual(L.control_cpu(marcas, stats, 0.0, psi, [(12.0, 1000, 5, 1), (20.0, 1000, 9, 2)], "2,4")[0],
+                         "SIN CONCLUSION")
+        self.assertEqual(L.control_cpu(marcas, stats, 0.0, [(12.0, "some ... total=100"), (20.0, "some ... total=100")],
+                                       proc, "2,4")[0], "SIN CONCLUSION")
+        self.assertEqual(L.control_cpu(marcas, stats, None, psi, proc, "2,4")[0], "SIN CONCLUSION")
+        self.assertEqual(L.control_cpu(marcas, self.stats((13.0, 150.0)), 0.0, psi, proc, "2,4")[0], "SIN CONCLUSION")
+
+    def test_cpuset_de_dos_cpu(self):
+        # Condición QA 3: el umbral de 160 supone 2 núcleos.
+        marcas = {"pause": [4.0], "unpause": [6.0], "start": [12.3], "die": [21.1]}
+        stats = self.stats((13.0, 190.0), (15.0, 190.0))
+        psi = [(12.0, "some ... total=100"), (20.0, "some ... total=900")]
+        proc = [(12.0, 1000, 5, 1), (20.0, 5000, 9, 2)]
+        veredicto, texto = L.control_cpu(marcas, stats, 0.0, psi, proc, "2,4")
+        if veredicto != "PASA" or "AVISO" in texto:
+            self.fail(f"SIN CONCLUSION: el control con 2,4 no pasa limpio: {texto}")
+        for cpuset in ("2", "2,4,6", "", None):
+            self.assertEqual(L.control_cpu(marcas, stats, 0.0, psi, proc, cpuset)[0], "SIN CONCLUSION", cpuset)
+        # Dos CPU distintas de las del plan: PASA con el AVISO informativo.
+        veredicto, texto = L.control_cpu(marcas, stats, 0.0, psi, proc, "1,3")
+        self.assertEqual(veredicto, "PASA")
+        self.assertIn("AVISO: cpuset 1,3, el plan se escribio con 2,4", texto)
+
+    def test_script_y_orden_de_la_carga(self):
+        self.assertEqual(L.SCRIPT_CARGA_CPU, SCRIPT_CARGA_PLAN)
+        orden = L.orden_carga_cpu("canario_estres_carga_cpu_r1", "2,4", pathlib.Path("C:/x/carga_cpu.js"))
+        texto = " ".join(orden)
+        self.assertIn("--network none", texto)
+        self.assertIn("--cpuset-cpus 2,4", texto)
+        self.assertIn("grafana/k6:2.3.0@sha256:2dd4756ec6e14e62778916e1eb850108e4b499304c02df56760fa0bdb0fba0b8", orden)
+        self.assertIn("--cap-drop ALL", texto)
+        self.assertIn("--read-only", orden)
+        # Los literales de la ventana (F1).
+        self.assertEqual((L.PAUSA_DESDE_S, L.PAUSA_DURACION_S, L.CARGA_DESDE_S, L.CARGA_DIE_MAX_S),
+                         (4.0, 2.0, 12.0, 22.0))
+        self.assertEqual((L.UMBRAL_CPU_CARGA, L.UMBRAL_SONDA_REDIS_PAUSA_MS, L.VUS_CARGA), (160.0, 1000.0, 3))
+
+
+class DetectorConLaPausa(unittest.TestCase):
+    """F1, control (i): la pausa de Redis no es un arranque ni una muerte."""
+
+    def falso_ej(self, eventos):
+        return types.SimpleNamespace(eventos=types.SimpleNamespace(copia=lambda: list(eventos)))
+
+    def test_pause_y_unpause_no_cambian_arranques_redis_vistos(self):
+        base = [{"id": "r" * 64, "t": 100.0, "clase": "canario", "servicio": "redis", "accion": "start"}]
+        pausa = [{"id": "r" * 64, "t": 140.0, "clase": "canario", "servicio": "redis", "accion": "pause"},
+                 {"id": "r" * 64, "t": 142.0, "clase": "canario", "servicio": "redis", "accion": "unpause"}]
+        sin = L.arranques_redis_desde(self.falso_ej(base), 90.0)
+        con = L.arranques_redis_desde(self.falso_ej(base + pausa), 90.0)
+        self.assertEqual(sin, [100.0])
+        self.assertEqual(con, [100.0])
+        self.assertEqual(L.resumir_limitador([], con)["arranques_redis"], 1)
+        # Ni muerte no esperada ni start de más.
+        pausa_ev = [ev(e["accion"], e["id"], e["t"], servicio="redis") for e in pausa]
+        self.assertEqual(L.muertes_no_esperadas(pausa_ev, []), [])
+        self.assertEqual(L.starts_no_esperados([ev("start", "r" * 64, 100.0)] + [ev("pause", "r" * 64, 140.0),
+                                                                                ev("unpause", "r" * 64, 142.0)]), 0)
+        # Control: un start de más (reinicio) sí cambia.
+        otro = {"id": "r" * 64, "t": 150.0, "clase": "canario", "servicio": "redis", "accion": "start"}
+        self.assertEqual(L.arranques_redis_desde(self.falso_ej(base + pausa + [otro]), 90.0), [100.0, 150.0])
+
+
+class SondaDirectaSinIpDeCaddy(unittest.TestCase):
+    """F2.4 (C2): la orden de k6 nunca le da 10.88.0.2 ni publica puertos."""
+
+    def orden(self):
+        return L.orden_sonda_directa("canario_estres_sonda_directa_r1", "5,6",
+                                     pathlib.Path("C:/datos/sonda_directa.json"), pathlib.Path("C:/salida/sd"))
+
+    def test_la_orden_generada_no_da_la_ip_de_caddy_ni_lleva_puertos(self):
+        orden = self.orden()
+        self.assertIsNone(L.motivo_red_sonda_directa(orden))
+        L.exigir_red_sonda_directa(orden)
+        self.assertNotIn("10.88.0.2", " ".join(orden))
+        self.assertIn("10.88.0.5", orden)
+        self.assertIn("canario_estres_app", orden)
+        for prohibido in ("-p", "-P", "--publish", "--publish-all"):
+            self.assertNotIn(prohibido, orden)
+        # Solo su script y su fichero de datos, no /datos entero (la contraseña sintética).
+        self.assertNotIn("dst=/datos,readonly", " ".join(orden))
+
+    def test_control_un_override_sintetico_con_la_ip_de_caddy_da_parada(self):
+        orden = self.orden()
+        sintetico = [("10.88.0.2" if a == "10.88.0.5" else a) for a in orden]
+        if sintetico == orden:
+            self.fail("SIN CONCLUSION: el sintético no cambia la IP")
+        with self.assertRaises(L.Parada):
+            L.exigir_red_sonda_directa(sintetico)
+        # Otras formas de recibirla o de publicar: también PARADA.
+        for cambio in (["-p", "8000:8000"], ["--publish=8000:8000"], ["-P"], ["--ip=10.88.0.2"]):
+            with self.subTest(cambio=cambio), self.assertRaises(L.Parada):
+                L.exigir_red_sonda_directa(orden[:3] + cambio + orden[3:])
+        en_caddy = [("container:" + "c" * 64 if a == "canario_estres_app" else a) for a in orden]
+        with self.assertRaises(L.Parada):
+            L.exigir_red_sonda_directa(en_caddy)
+
+    def test_ip_real(self):
+        self.assertEqual(L.ip_en_red('{"canario_estres_app": {"IPAddress": "10.88.0.5"}}', "canario_estres_app"),
+                         "10.88.0.5")
+        self.assertIsNone(L.motivo_ip_sonda_directa("10.88.0.5"))
+        self.assertIn("10.88.0.2", L.motivo_ip_sonda_directa("10.88.0.2"))
+        self.assertIsNotNone(L.motivo_ip_sonda_directa("10.88.0.9"))
+        self.assertIsNotNone(L.motivo_ip_sonda_directa(None))
+        self.assertIsNone(L.ip_en_red("no es json", "canario_estres_app"))
+
+    def test_el_script_de_k6(self):
+        js = (DIR_ESTRES / "sonda_directa.js").read_text(encoding="utf-8")
+        self.assertIn("const URL_SALUD = 'http://10.88.0.4:8000/salud';", js)
+        self.assertIn("http.post(URL_SALUD, null,", js)
+        self.assertIn("exigir(datos.tasa === 5, 'tasa');", js)
+        # Sin cabeceras propias: ni X-Forwarded-For ni ninguna otra.
+        self.assertNotIn("headers", js)
+        crudo = (DIR_ESTRES / "sonda_directa.js").read_bytes()
+        self.assertFalse(crudo.startswith(b"\xef\xbb\xbf"))
+        self.assertNotIn(b"\r\n", crudo)
+
+
+class AntiFugaDeF2(unittest.TestCase):
+    """F2.5 (C3): un literal sembrado en cada fichero nuevo se detecta."""
+
+    def test_un_literal_en_cada_fichero_nuevo_se_detecta(self):
+        self.assertEqual(L.FICHEROS_F2, FICHEROS_F2_LITERALES)
+        sembrado = "Estres-siembra ó " + "f" * 12
+        with tempfile.TemporaryDirectory() as d:
+            salida = pathlib.Path(d)
+            rutas = []
+            for nombre in FICHEROS_F2_LITERALES:
+                ruta = salida / nombre if nombre == "fases.csv" else salida / "rep1" / nombre
+                ruta.parent.mkdir(parents=True, exist_ok=True)
+                ruta.write_text(f"x {sembrado} y\n", encoding="utf-8", newline="\n")
+                rutas.append(ruta.relative_to(salida).as_posix())
+            reales, faltan = L.escanear_con_centinela(salida, {"siembra": sembrado}, {}, [("codigo", L.PATRON_CODIGO)])
+        if faltan:
+            self.fail(f"SIN CONCLUSION: el escaner no encuentra su centinela: {faltan}")
+        self.assertEqual(sorted(reales), sorted(rutas))
+        self.assertTrue(all(v == ["siembra"] for v in reales.values()), reales)
+
+    def test_fases_csv_no_puede_llevar_identificadores(self):
+        ident = "e" * 32
+        with tempfile.TemporaryDirectory() as d:
+            salida = pathlib.Path(d)
+            (salida / "fases.csv").write_text(f"x,{ident}\n", encoding="utf-8", newline="\n")
+            (salida / "log_api.txt").write_text(f"x {ident}\n", encoding="utf-8", newline="\n")
+            reales, faltan = L.escanear_con_centinela(salida, {}, {"empresa0": ident}, [("codigo", L.PATRON_CODIGO)])
+        if faltan:
+            self.fail(f"SIN CONCLUSION: el escaner no encuentra su centinela: {faltan}")
+        # En fases.csv se detecta; en el log de la API (que sí lo necesita), no se busca.
+        self.assertEqual(reales, {"fases.csv": ["empresa0"]})
+
+
+class InstrumentoEnLaRepeticion(unittest.TestCase):
+    """El orden de la instrumentación de H7-L2 en ejecutar_repeticion_fases
+    (L2, repetición 1), con el montaje de EventosPorRepeticion."""
+
+    def orden(self, d2):
+        orden = []
+
+        class Falso:
+            def __init__(self, ej, rep, salida_rep):
+                orden.append("crear")
+
+            def iniciar(self, nombre_k6, tope_s):
+                orden.append(("iniciar", nombre_k6))
+
+            def parar_sondas(self):
+                orden.append("parar_sondas")
+
+            def guardar_psi(self, ticks):
+                orden.append("psi")
+
+            def parar(self):
+                orden.append("parar")
+
+        def k6(*a):
+            orden.append("k6")
+            return {"registro": ""}
+        montaje = EventosPorRepeticion()
+        with tempfile.TemporaryDirectory() as d, contextlib.ExitStack() as pila:
+            montaje.parches_fases(pila, [], lambda ej, rep: None, k6=k6)
+            pila.enter_context(mock.patch.object(L, "InstrumentoH7L2", Falso))
+            L.ejecutar_repeticion_fases(montaje.ej_fases(d, [], d2=d2), "l2", 1, 1)
+        return orden
+
+    def test_se_inicia_antes_de_k6_y_las_sondas_paran_al_volver(self):
+        orden = self.orden(False)
+        if "crear" not in orden:
+            self.fail(f"SIN CONCLUSION: la instrumentación no se crea en L2: {orden}")
+        self.assertEqual(orden, ["crear", ("iniciar", "canario_estres_k6_l2_rep1"), "k6", "parar_sondas", "psi",
+                                 "parar"])
+        # Control: con D2 no se crea (D2 se queda a 2 Hz y con su proceso).
+        self.assertEqual(self.orden(True), ["k6"])
+        self.assertFalse(L.usa_instrumento_h7l2("l3b", False))
+
+
+class FalsoPopen:
+    """Popen falso para los contenedores de líneas: su stdout es fijo y ya ha
+    terminado (poll 0), así parar_proceso no envía señales."""
+    salidas = {}
+
+    def __init__(self, args, stdout=None, stderr=None, creationflags=0):
+        self.args = list(args)
+        nombre = self.args[self.args.index("--name") + 1] if "--name" in self.args else ""
+        self.stdout = io.BytesIO(FalsoPopen.salidas.get(nombre, b""))
+        self.pid = 1
+
+    def poll(self):
+        return 0
+
+    def wait(self, timeout=None):
+        return 0
+
+
+def ejecutar_docker_falso(ordenes, plazo_vencido=()):
+    """ejecutar falso: anota cada orden; las de `plazo_vencido` (los dos primeros
+    elementos tras docker) lanzan TimeoutExpired."""
+    def ejecutar(args, timeout=900):
+        ordenes.append(list(args))
+        if tuple(args[1:2]) in plazo_vencido:
+            raise subprocess.TimeoutExpired(args, timeout)
+        if args[:3] == ["docker", "run", "-d"]:
+            return L.R(0, "c" * 64 + "\n", "")
+        if "{{json .NetworkSettings.Networks}}" in args:
+            return L.R(0, '{"canario_estres_app": {"IPAddress": "10.88.0.5"}}', "")
+        if "{{json .State}}" in args:
+            return L.R(0, '{"ExitCode": 0, "OOMKilled": false}', "")
+        if args[:2] == ["docker", "logs"]:
+            return L.R(0, "salida", "")
+        return L.R(0, "", "")
+    return ejecutar
+
+
+class ControlesYCargaConDocker(unittest.TestCase):
+    """Condiciones H2, H6, H4 y QA 2 con Docker simulado."""
+
+    def ej(self, datos):
+        return types.SimpleNamespace(cpus_k6="5,6", cpus_canario=[2, 4], ids={"api": "a" * 64, "redis": "r" * 64},
+                                     imagen="sha256:" + "0" * 64, datos=datos)
+
+    def test_plazo_vencido_en_pause_obliga_al_unpause(self):
+        ordenes = []
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(L, "ejecutar", ejecutar_docker_falso(ordenes, plazo_vencido=(("pause",),))):
+            c = L.ControlesCal(self.ej(pathlib.Path(d)), pathlib.Path(d), "canario_estres_k6_l2_rep1", 0.0)
+            # T0 recién visto y las esperas sin dormir: la pausa va en seguida.
+            c._esperar_t0 = lambda: time.time()
+            c.fin = types.SimpleNamespace(wait=lambda s=None: False, set=lambda: None, is_set=lambda: False)
+            c._correr()
+        self.assertIn(["docker", "pause", "r" * 64], ordenes)
+        self.assertIn(["docker", "unpause", "r" * 64], ordenes)
+        self.assertTrue(any("TimeoutExpired" in m for m in c.datos["motivos"]), c.datos["motivos"])
+        # Control: sin plazo vencido, un solo unpause (el normal) y la carga se lanza.
+        ordenes = []
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(L, "ejecutar", ejecutar_docker_falso(ordenes)), \
+                mock.patch.object(L, "Estadisticas", lambda *a: types.SimpleNamespace(parar=lambda: None)), \
+                mock.patch.object(L, "medir_desfase", lambda: 0.0):
+            c = L.ControlesCal(self.ej(pathlib.Path(d)), pathlib.Path(d), "canario_estres_k6_l2_rep1", 0.0)
+            c._esperar_t0 = lambda: time.time()
+            c.fin = types.SimpleNamespace(wait=lambda s=None: False, set=lambda: None, is_set=lambda: False)
+            c._correr()
+        self.assertEqual(ordenes.count(["docker", "unpause", "r" * 64]), 1)
+        self.assertEqual(c.datos["motivos"], [])
+
+    def test_rm_de_la_carga_aunque_venza_docker_wait(self):
+        ordenes = []
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(L, "ejecutar", ejecutar_docker_falso(ordenes, plazo_vencido=(("wait",),))), \
+                mock.patch.object(L, "Estadisticas", lambda *a: types.SimpleNamespace(parar=lambda: None)):
+            c = L.ControlesCal(self.ej(pathlib.Path(d)), pathlib.Path(d), "canario_estres_k6_l2_rep1", 0.0)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                c._carga()
+        self.assertEqual(ordenes[-1], ["docker", "rm", "-f", "canario_estres_carga_cpu_r1"])
+        # Control: el orden normal también termina con el rm.
+        ordenes = []
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(L, "ejecutar", ejecutar_docker_falso(ordenes)), \
+                mock.patch.object(L, "Estadisticas", lambda *a: types.SimpleNamespace(parar=lambda: None)), \
+                mock.patch.object(L, "medir_desfase", lambda: 0.0):
+            L.ControlesCal(self.ej(pathlib.Path(d)), pathlib.Path(d), "k", 0.0)._carga()
+        self.assertEqual(ordenes[-1], ["docker", "rm", "-f", "canario_estres_carga_cpu_r1"])
+
+    def test_los_veredictos_de_los_controles_van_al_fichero(self):
+        t0 = float(W)
+        eventos = [ev("pause", "r" * 64, t0 + 4.0, servicio="redis"),
+                   ev("unpause", "r" * 64, t0 + 6.0, servicio="redis")]
+        ej = types.SimpleNamespace(eventos=types.SimpleNamespace(copia=lambda: list(eventos)))
+        datos = {"sonda_redis": [(t0 + 4.1, 1900.0, "noauth")], "psi_api": [], "proc_api": []}
+        lineas = [(t0 + 4.5, evento_lim("plazo", "<0.25", "TimeoutError"))]
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(L, "p", lambda *a: None):
+            ruta = pathlib.Path(d) / "controles_h7l2.json"
+            ruta.write_text(json.dumps({"redis_id": "r" * 64, "carga_id": None, "vus": 3, "cpuset_carga": "2,4",
+                                        "desfase_carga": 0.0, "motivos": []}), encoding="utf-8")
+            L.publicar_controles_h7l2(ej, pathlib.Path(d), t0, t0 - 10.0, lineas, datos)
+            escrito = json.loads(ruta.read_text(encoding="utf-8"))
+        self.assertEqual(escrito["resultados"]["(i) pausa de Redis"]["veredicto"], "PASA")
+        self.assertEqual(escrito["resultados"]["ventanas"]["veredicto"], "SIN CONCLUSION")  # sin la carga
+        self.assertEqual(escrito["resultados"]["(ii) presion de CPU"]["veredicto"], "SIN CONCLUSION")
+        self.assertEqual(escrito["veredicto"], "SIN CONCLUSION")
+
+    def test_codigo_de_salida_y_cobertura(self):
+        FalsoPopen.salidas = {"canario_estres_sonda_redis_r1": b'{"tipo": "inicio", "t": 1.0}\n'}
+        ordenes = []
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(L, "ejecutar", ejecutar_docker_falso(ordenes)), \
+                mock.patch.object(L.subprocess, "Popen", FalsoPopen):
+            destino = pathlib.Path(d) / "sonda_redis.jsonl"
+            c = L.ContenedorDeLineas("canario_estres_sonda_redis_r1", ["docker", "run"], destino,
+                                     pathlib.Path(d) / "sonda_redis.err")
+            c.hilo.join(timeout=5)
+            c.parar()
+            registros, _ = L.leer_jsonl(destino)
+        self.assertEqual(L.estado_de(registros), {"tipo": "estado", "codigo": 0, "oom": False})
+        self.assertLess(ordenes.index(["docker", "inspect", "--format", "{{json .State}}",
+                                       "canario_estres_sonda_redis_r1"]),
+                        ordenes.index(["docker", "rm", "-f", "canario_estres_sonda_redis_r1"]))
+        # Control: sin línea de estado, None.
+        self.assertIsNone(L.estado_de([{"tipo": "inicio"}]))
+        # Cobertura: 3 muestras de 10 esperadas a 1 Hz en [100, 110].
+        self.assertEqual(L.cobertura([101.0, 105.0, 108.5, 200.0], 100.0, 110.0, 1.0),
+                         {"muestras": 3, "esperadas": 10, "primera_s": 1.0, "ultima_s": 1.5})
+        self.assertEqual(L.cobertura([], 100.0, 110.0, 0.1),
+                         {"muestras": 0, "esperadas": 100, "primera_s": None, "ultima_s": None})
+
+
+class AntiFugaAtadaALaEscritura(unittest.TestCase):
+    """Condición QA 10: los nombres de FICHEROS_F2 son los que escriben de verdad
+    las funciones de escritura (Docker simulado), no solo una constante."""
+
+    def test_ficheros_escritos_de_verdad(self):
+        FalsoPopen.salidas = {}
+        ordenes = []
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as datos, contextlib.ExitStack() as pila:
+            for parche in (mock.patch.object(L, "ejecutar", ejecutar_docker_falso(ordenes)),
+                           mock.patch.object(L.subprocess, "Popen", FalsoPopen),
+                           mock.patch.object(L, "medir_desfase", lambda: 0.0),
+                           mock.patch.object(L, "p", lambda *a: None)):
+                pila.enter_context(parche)
+            salida = pathlib.Path(d)
+            salida_rep = salida / "rep1"
+            salida_rep.mkdir()
+            ej = ControlesYCargaConDocker.ej(None, pathlib.Path(datos))
+            instrumento = L.InstrumentoH7L2(ej, 1, salida_rep)
+            instrumento.iniciar("canario_estres_k6_l2_rep1", 30)
+            instrumento.controles.fin.set()
+            # La carga, como la lanza el hilo de los controles tras la pausa.
+            L.ControlesCal(ej, salida_rep, "canario_estres_k6_l2_rep1", 0.0)._carga()
+            instrumento.parar_sondas()
+            instrumento.guardar_psi([])
+            instrumento.parar()
+            L.escribir_fases_csv(salida / L.FICHERO_FASES, [])
+            escritos = sorted(r.relative_to(salida_rep).as_posix() for r in salida_rep.rglob("*") if r.is_file())
+            escritos.append((salida / "fases.csv").relative_to(salida).as_posix())
+            # k6.csv lo escribe k6 dentro del contenedor: se ata a la orden real de la
+            # sonda directa (su carpeta montada en /salida y --out csv=/salida/k6.csv).
+            run_directa = next(o for o in ordenes if o[:3] == ["docker", "run", "-d"] and "--ip" in o)
+            montaje = f"type=bind,src={salida_rep / 'sonda_directa'},dst=/salida"
+            if montaje in run_directa and "csv=/salida/k6.csv" in run_directa:
+                escritos.append("sonda_directa/k6.csv")
+        if not escritos:
+            self.fail("SIN CONCLUSION: no se escribió ningún fichero")
+        self.assertEqual(sorted(escritos), sorted(FICHEROS_F2_LITERALES))
+        self.assertEqual(sorted(L.FICHEROS_F2), sorted(FICHEROS_F2_LITERALES))
+
+
+class ProcesoNoVerificadoEnL2(unittest.TestCase):
+    """Condición H3 en L2: con un PID 1 que no es el esperado, las columnas de
+    proceso de ese objetivo quedan vacías y el control (ii) no puede pasar."""
+    T0 = float(W)
+    MARCAS = {"pause": [T0 + 4.0], "unpause": [T0 + 6.0], "start": [T0 + 12.3], "die": [T0 + 21.1]}
+
+    def datos(self, comm_api, comm_redis):
+        def lineas(comm):
+            inicio = {"tipo": "inicio", "t": self.T0, "uid": 65534, "comm": comm, "errores": {},
+                      "legibles": {"schedstat": True, "stat": True, "status": True}}
+            muestras = [{"tipo": "muestra", "t": self.T0 + t, "schedstat": f"120 {rd} 5",
+                         "stat": f"1 ({comm}) S 0 1 1 0 -1 4194560 2000 0 0 0 {ut} 56 0",
+                         "ctxt": f"voluntary_ctxt_switches:\t{cx}"}
+                        for t, rd, ut, cx in ((12.0, 1000, 5, 1), (20.0, 5000, 9, 2), (160.0, 6000, 12, 4),
+                                              (200.0, 9000, 20, 7))]
+            return "".join(json.dumps(x) + "\n" for x in [inicio, *muestras])
+        with tempfile.TemporaryDirectory() as d:
+            (pathlib.Path(d) / "proc_api.jsonl").write_text(lineas(comm_api), encoding="utf-8")
+            (pathlib.Path(d) / "proc_redis.jsonl").write_text(lineas(comm_redis), encoding="utf-8")
+            return L.datos_instrumento(pathlib.Path(d))
+
+    def carga(self, datos):
+        return next(f for f in L.filas_fases(1, L.fases_de("l2"), self.T0, [], [], [], None, {}, datos)
+                    if f["fase"] == "carga")
+
+    def control(self, datos):
+        stats = [(self.T0 + 13.0, {"CPUPerc": "190.00%"}), (self.T0 + 15.0, {"CPUPerc": "190.00%"})]
+        psi = [(self.T0 + 12.0, "some ... total=100"), (self.T0 + 20.0, "some ... total=900")]
+        return L.control_cpu(self.MARCAS, stats, 0.0, psi, datos["proc_api"], "2,4")[0]
+
+    def test_comm_correcto_deja_las_cifras_y_el_control_evalua(self):
+        datos = self.datos("uvicorn", "redis-server")
+        carga = self.carga(datos)
+        self.assertEqual((carga["run_delay_bucle_api_ns"], carga["run_delay_bucle_api_muestras"],
+                          carga["utime_bucle_api_ticks"], carga["ctxt_voluntarios_bucle_api"]), (4000, 2, 11, 5))
+        self.assertEqual((carga["run_delay_hilo_redis_ns"], carga["run_delay_hilo_redis_muestras"],
+                          carga["utime_hilo_redis_ticks"], carga["ctxt_voluntarios_hilo_redis"]), (4000, 2, 11, 5))
+        self.assertEqual(self.control(datos), "PASA")
+        self.assertEqual((datos["comm_proc_api"], datos["comm_proc_redis"]), ("uvicorn", "redis-server"))
+
+    def test_comm_distinto_en_la_api_deja_vacio_y_el_control_sin_conclusion(self):
+        if self.control(self.datos("uvicorn", "redis-server")) != "PASA":
+            self.fail("SIN CONCLUSION: el control con el proceso correcto no pasa")
+        datos = self.datos("python", "redis-server")
+        carga = self.carga(datos)
+        for columna in ("run_delay_bucle_api_ns", "run_delay_bucle_api_muestras", "utime_bucle_api_ticks",
+                        "ctxt_voluntarios_bucle_api"):
+            self.assertIsNone(carga[columna], columna)
+        self.assertEqual(self.control(datos), "SIN CONCLUSION")
+        self.assertIn("se esperaba 'uvicorn'", datos["motivo_proc_api"])
+        # Redis, verificado, sigue con sus cifras.
+        self.assertEqual(carga["run_delay_hilo_redis_ns"], 4000)
+        _, filas = filas_csv_fases([carga])
+        self.assertEqual(filas["carga"][CABECERA_FASES_CSV.index("run_delay_bucle_api_ns")], "")
+
+    def test_comm_distinto_en_redis_deja_vacias_sus_columnas(self):
+        datos = self.datos("uvicorn", "redis-sentinel")
+        carga = self.carga(datos)
+        for columna in ("run_delay_hilo_redis_ns", "run_delay_hilo_redis_muestras", "utime_hilo_redis_ticks",
+                        "ctxt_voluntarios_hilo_redis"):
+            self.assertIsNone(carga[columna], columna)
+        self.assertIn("se esperaba 'redis-server'", datos["motivo_proc_redis"])
+        # Control: la API, verificada, conserva cifras y el control (ii) evalúa normal.
+        self.assertEqual(carga["run_delay_bucle_api_ns"], 4000)
+        self.assertEqual(self.control(datos), "PASA")
+
+    def test_sin_linea_de_inicio_tampoco_se_verifica(self):
+        with tempfile.TemporaryDirectory() as d:
+            (pathlib.Path(d) / "proc_api.jsonl").write_text(
+                json.dumps({"tipo": "muestra", "t": self.T0 + 160.0, "schedstat": "1 2 3"}) + "\n", encoding="utf-8")
+            datos = L.datos_instrumento(pathlib.Path(d))
+        self.assertIsNone(datos["proc_api"])
+        self.assertIsNone(datos["proc_redis"])  # sin fichero: no se lanzó
+        self.assertIsNone(datos["motivo_proc_redis"])
+
+
+class ComprobacionDeLectura(GuardaSinProcesos, unittest.TestCase):
+    """Paso 5 (v3 QA 1): --lectura-proc, con Docker simulado."""
+
+    def correr(self, legible, comm=None):
+        inicio = {"tipo": "inicio", "t": 1.0, "uid": 65534, "comm": comm, "errores": {} if legible else
+                  {"schedstat": "PermissionError"},
+                  "legibles": {"schedstat": legible, "stat": True, "status": True}}
+        muestra = {"tipo": "muestra", "t": 1.1, "schedstat": "120 340 5" if legible else None,
+                   "stat": LINEA_STAT_UVICORN, "ctxt": "voluntary_ctxt_switches:\t3"}
+        ordenes = []
+
+        def ejecutar(args, timeout=900):
+            ordenes.append(list(args))
+            if args[:2] != ["docker", "run"]:
+                return L.R(0, "", "")
+            # El comm de cada objetivo: el esperado, salvo que la prueba fije otro.
+            objetivo = "api" if ("container:" + "a" * 64) in args else "redis"
+            propio = {**inicio, "comm": comm or {"api": "uvicorn", "redis": "redis-server"}[objetivo]}
+            return L.R(0, json.dumps(propio) + "\n" + json.dumps(muestra) + "\n", "")
+        with mock.patch.object(L, "ejecutar", ejecutar), \
+                mock.patch.object(L, "dc", lambda *a, **k: L.R(0, ("a" if a[-1] == "api" else "b") * 64 + "\n", "")), \
+                mock.patch.object(L, "leer_imagen", lambda ident, donde: "sha256:" + "0" * 64), \
+                mock.patch.object(L, "p", lambda *a: None), \
+                mock.patch.dict(L.estado, {"falla": False, "sin_conclusion": False}):
+            try:
+                L.comprobar_lectura_proc("5,6")
+                resultado = "PASA"
+            except L.Parada as e:
+                resultado = f"PARADA: {e}"
+        return resultado, ordenes
+
+    def test_pasa_si_se_lee_y_para_si_no(self):
+        resultado, ordenes = self.correr(True)
+        if resultado != "PASA":
+            self.fail(f"SIN CONCLUSION: el control legible no pasa: {resultado}")
+        corridas = [o for o in ordenes if o[:2] == ["docker", "run"]]
+        self.assertEqual(len(corridas), 2)
+        self.assertIn("container:" + "a" * 64, corridas[0])
+        self.assertIn("container:" + "b" * 64, corridas[1])
+        # Cada lector se borra por nombre después.
+        self.assertEqual(sum(1 for o in ordenes if o[:3] == ["docker", "rm", "-f"]), 2)
+        resultado, _ = self.correr(False)
+        self.assertTrue(resultado.startswith("PARADA: la comprobacion de lectura de /proc no pasa"), resultado)
+        # Condición H3: legible pero con otro proceso como PID 1, también PARADA.
+        resultado, _ = self.correr(True, comm="python")
+        self.assertIn("el PID 1 de api es 'python', se esperaba 'uvicorn'", resultado)
 
 
 if __name__ == "__main__":

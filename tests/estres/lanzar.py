@@ -9,6 +9,14 @@ local parada:
     python tests\\estres\\lanzar.py --l5 [--repeticiones N] [--conservar]
     python tests\\estres\\lanzar.py --l6 [--humo] [--conservar]
     python tests\\estres\\lanzar.py --d2 --t 0.0196 [--conservar]
+    python tests\\estres\\lanzar.py --lectura-proc [--conservar]
+
+--lectura-proc (H7-L2, paso 5 del plan v5) levanta la API y comprueba que un
+lector externo con cap_drop ALL y otro uid lee schedstat, stat y status del
+hilo principal de la API y de Redis; si no, PARADA. En --l2 (sin --d2), la
+instrumentacion de H7-L2 (lectores de /proc, sonda de Redis, sonda directa de
+/salud y controles de cal) deja fases.csv en la salida; --l3b tambien lo deja,
+sin las columnas de esa instrumentacion (vacias).
 
 --d2 (diagnostico D2, "donde espera el login") levanta la pila y la carga de
 una repeticion de L2 con tests/estres/diag_hilos.py como proceso de la API
@@ -345,7 +353,7 @@ CODIGO_LECTOR = (
     "                'kernel': st.get('kernel'), 'swap_current': int(leer(ruta, 'memory.swap.current').strip()),\n"
     "                'pids': int(leer(ruta, 'pids.current').strip()), 'oom': ev['oom'], 'oom_kill': ev['oom_kill'],\n"
     "                'inode': os.stat(ruta).st_ino, 'pico': opcional(ruta, 'memory.peak'),\n"
-    "                'swap_pico': opcional(ruta, 'memory.swap.peak')}\n"
+    "                'swap_pico': opcional(ruta, 'memory.swap.peak'), 'psi': psi_some(ruta)}\n"
     "    except OSError:\n"
     "        return None\n"
     "def eventos(ruta):\n"
@@ -354,6 +362,18 @@ CODIGO_LECTOR = (
     "        return [ev['oom'], ev['oom_kill']]\n"
     "    except OSError:\n"
     "        return None\n"
+    # H7-L2 (plan v5, F2.2, A1): la línea some de cpu.pressure de cada objetivo,
+    # TAL CUAL. El lanzador usa solo su total diferenciado, nunca avg10 (un
+    # promedio móvil del núcleo, no una medida de la ventana). Un fichero que no
+    # existe (núcleo sin PSI) o no se lee es None, nunca un 0.
+    "def psi_some(ruta):\n"
+    "    try:\n"
+    "        for l in leer(ruta, 'cpu.pressure').splitlines():\n"
+    "            if l.startswith('some '):\n"
+    "                return l.strip()\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "    return None\n"
     "print(json.dumps({'tipo': 'listo', 't': time.time()}), flush=True)\n"
     "limite = time.time() + espera\n"
     "while True:\n"
@@ -4348,7 +4368,8 @@ def escanear_fichero(ruta, literales, patrones=(), trozo=8 * 1024 * 1024, solape
 # Ficheros en los que NO debe aparecer el identificador de una empresa (no los
 # necesitan: los logs de la API y de PostgreSQL sí los llevan, y k6_salida.txt
 # puede citar una URL en un mensaje de error de Go).
-FICHEROS_SIN_IDENTIFICADORES = ("k6.csv", "resumen.json", "resultados.json", "resultados.csv")
+# fases.csv (H7-L2, F2.1) tampoco los necesita: solo lleva recuentos y cifras.
+FICHEROS_SIN_IDENTIFICADORES = ("k6.csv", "resumen.json", "resultados.json", "resultados.csv", "fases.csv")
 
 
 def escanear_directorio(directorio, literales, ids, patrones=()):
@@ -6968,6 +6989,1280 @@ def comprobar_sonda_descartes(ej):
         raise Parada("las marcas de dropped_iterations de k6 no son las que supone E14: " + texto)
 
 
+# ---------------------------------------------------------------------------
+# H7-L2 (plan H7-L2 v5, F2): instrumentación de L2
+# ---------------------------------------------------------------------------
+# El criterio está en docs/informe-pruebas.md ("H7-L2 y su criterio", commit
+# 6dd9e14, escrito antes de medir): sus pasos 1 a 3 se leen sobre las columnas
+# de fases.csv que se escriben aquí. Todo es INFORMACIÓN de H7-L2: no cambia
+# ningún oráculo de L2 ni su RESULTADO GLOBAL. Cada fichero nuevo queda dentro
+# de la salida que recorre escanear_salida (F2.5, C3).
+
+# Modos que publican fases.csv (F2.1). El plan pide "L3b y pico (:7554 y
+# :7597)", pero :7597 es analizar_l7, no el pico: ese tercer modo queda PARADO
+# hasta que se aclare (informe de F2), y no se elige ninguno de los dos.
+MODOS_FASES_CSV = ("l2", "l3b")
+FICHERO_FASES = "fases.csv"
+# Columnas de la instrumentación nueva (F2.2 y F2.3). Las "muestras" separan
+# un origen sin datos en la fase (0) de uno que no se lanzó (vacío).
+COLUMNAS_PROC = {
+    "api": ("run_delay_bucle_api_ns", "run_delay_bucle_api_muestras", "utime_bucle_api_ticks",
+            "ctxt_voluntarios_bucle_api"),
+    "redis": ("run_delay_hilo_redis_ns", "run_delay_hilo_redis_muestras", "utime_hilo_redis_ticks",
+              "ctxt_voluntarios_hilo_redis")}
+# sonda_redis_muestras, p95 y max solo con las respuestas noauth (la latencia
+# de verdad) y plazo (una cota inferior: Redis no contestó en 5 s). Los fallos
+# de conexión y las respuestas que no son NOAUTH no son latencias: van en sus
+# propios recuentos (condición H1 de seguridad sobre F2).
+COLUMNAS_INSTRUMENTO = ("sonda_redis_muestras", "sonda_redis_p95_ms", "sonda_redis_max_ms", "sonda_redis_conexion",
+                        "sonda_redis_otro", *COLUMNAS_PROC["api"], *COLUMNAS_PROC["redis"], "psi_api_some_total_us",
+                        "psi_api_muestras")
+# Clases de la sonda de Redis que son latencia (noauth) o cota (plazo).
+CLASES_LATENCIA_SONDA_REDIS = ("noauth", "plazo")
+# El orden de F1 ("COLUMNAS_LIMITADOR más repeticion, fase, ..."): las cinco
+# primeras columnas del fichero son pool_agotado, permiso, plazo, conexion y
+# otra, que es lo que lee la unitaria del plan.
+COLUMNAS_FASES = (*COLUMNAS_LIMITADOR, "repeticion", "fase", "limitador_no_disponible", "sonda_salud_p95_ms",
+                  "sonda_directa_p95_ms", "cpu_redis_media", *COLUMNAS_INSTRUMENTO)
+
+# Ficheros que dejan los instrumentos en la carpeta de la repetición. Todos
+# están dentro de la salida (anti-fuga, F2.5): la unitaria siembra un literal
+# en cada uno y exige que el escáner lo vea.
+FICHERO_SONDA_REDIS = "sonda_redis.jsonl"
+FICHEROS_PROC = {"api": "proc_api.jsonl", "redis": "proc_redis.jsonl"}
+FICHERO_PSI = "psi_api.jsonl"
+CARPETA_SONDA_DIRECTA = "sonda_directa"
+FICHERO_CONTROLES = "controles_h7l2.json"
+FICHERO_STATS_CARGA = "stats_carga_cpu.txt"
+FICHERO_SALIDA_CARGA = "carga_cpu_salida.txt"
+# N de fases.csv con un patrón INDEPENDIENTE del que reparte las causas
+# (PATRON_LIMITADOR): el de H14 (CLASES_503). Así "N igual a la suma de causas"
+# (F1, paso 1) puede fallar de verdad con una línea que uno casa y el otro no
+# (condición QA 1).
+PATRON_N_LIMITADOR = re.compile(dict(CLASES_503)["limitador_no_disponible"])
+# El proceso que tiene que ser el PID 1 de cada objetivo de los lectores de
+# /proc (condición H3 de seguridad y QA 4): el ENTRYPOINT de la API
+# (Dockerfile:64, uvicorn) y el command de Redis (docker-compose.yml, redis-server).
+COMM_ESPERADO = {"api": "uvicorn", "redis": "redis-server"}
+FICHEROS_F2 = (FICHERO_FASES, FICHERO_SONDA_REDIS, "sonda_redis.err", *FICHEROS_PROC.values(), "proc_api.err",
+               "proc_redis.err", FICHERO_PSI, f"{CARPETA_SONDA_DIRECTA}/k6.csv",
+               f"{CARPETA_SONDA_DIRECTA}/k6_salida.txt", f"{CARPETA_SONDA_DIRECTA}/estado.json", FICHERO_CONTROLES,
+               FICHERO_STATS_CARGA, FICHERO_SALIDA_CARGA)
+
+# Lectores externos de /proc (F2.2, A1 y A2): 10 Hz, otro uid que el de la API
+# (10001) y el de Redis, sin capacidades. Nunca se amplían privilegios: si no
+# pueden leer, la salida lo declara (paso 5 del orden de ejecución).
+PERIODO_PROC_S = 0.1
+USUARIO_LECTOR_PROC = "65534:65534"
+# Sonda de Redis (F2.3, C1): 10 Hz por una conexión persistente. El plazo de
+# 5 s es mayor que la pausa de 2 s del control (i): un PING que la cruza tiene
+# que salir con su latencia (unos 2000 ms), no como un plazo vencido.
+PERIODO_SONDA_REDIS_S = 0.1
+PLAZO_SONDA_REDIS_S = 5.0
+RED_CACHE = PROYECTO + "_cache"
+# /salud directa (F2.4, C2 y A3): 5/s (20/s serían un 12 % de las 170/s de la
+# inundación). k6 entra en la red app con una IP fija del tramo reservado (de
+# .2 a .7, docker-compose.yml:652-660) que no es la de Caddy (.2, la única en
+# la que confía uvicorn, docker-compose.yml:289-290 y :617), ni la de la API
+# (.4) ni la del cliente directo de las baterías (.3).
+TASA_SONDA_DIRECTA = 5
+IP_CADDY = "10.88.0.2"
+IP_API = "10.88.0.4"
+IP_SONDA_DIRECTA = "10.88.0.5"
+RED_APP = PROYECTO + "_app"
+# Controles positivos de F4 en la cal de la repetición 1 (F1, literales en
+# segundos desde el inicio de cal): la pausa de Redis empieza en 4 y dura 2 s;
+# la carga se lanza en 12 y su die llega como tarde en 22 (8 s de margen hasta
+# la BASE, que empieza en 30).
+PAUSA_DESDE_S = 4.0
+PAUSA_DURACION_S = 2.0
+CARGA_DESDE_S = 12.0
+CARGA_DIE_MAX_S = 22.0
+# Control (ii): CPUPerc medio de la carga por encima del 80 % de 2 núcleos.
+UMBRAL_CPU_CARGA = 160.0
+# Control (i): al menos una muestra de la sonda de Redis por encima de 1000 ms.
+UMBRAL_SONDA_REDIS_PAUSA_MS = 1000.0
+VUS_CARGA = 3
+# El script de la carga, literal del plan (F1, control (ii)): un bucle de CPU
+# sin red, de iteraciones cortas para que pare a tiempo, 3 VUs para no depender
+# de GOMAXPROCS = 2. La ventana que vale es la de docker events.
+SCRIPT_CARGA_CPU = ('export const options = { scenarios: { carga: { executor: "constant-vus", vus: 3, '
+                    'duration: "8s", gracefulStop: "0s" } } }; export default function () { let x = 0; '
+                    'for (let i = 0; i < 1e6; i++) { x += i; } }')
+# Cpuset de Canario con el que se escribió el plan (VM medida el día 1). Si la
+# topología elige otro, la carga va al de Canario de esa ejecución y se avisa.
+CPUSET_CANARIO_PLAN = "2,4"
+# Plazos de las llamadas a Docker de esta sección: con el de 900 s de ejecutar,
+# un motor colgado dejaría la repetición parada sin decir nada.
+PLAZO_DOCKER_H7_S = 60
+PLAZO_T0_CONTROLES_S = INICIALIZACION_S + 60
+
+# Lector de /proc: corre con --pid container:<objetivo>, así que el proceso
+# principal del contenedor medido es el PID 1 y su hilo principal el TID 1 (en
+# la API, el hilo del bucle de eventos de uvicorn; en Redis, el de
+# redis-server). Lee schedstat, stat y status de /proc/1/task/1 y escribe las
+# líneas tal cual (solo números y el nombre del proceso): el lanzador las
+# interpreta con funciones puras que tienen sus pruebas. Sin comillas dobles
+# (va por lista de argumentos con -c). argv: periodo y duración (0 = sin fin).
+CODIGO_LECTOR_PROC = (
+    "import json, os, sys, time\n"
+    "periodo = float(sys.argv[1])\n"
+    "duracion = float(sys.argv[2])\n"
+    "BASE = '/proc/1/task/1/'\n"
+    "def leer(nombre):\n"
+    "    with open(BASE + nombre, encoding='ascii', errors='replace') as f:\n"
+    "        return f.read()\n"
+    "def ctxt(texto):\n"
+    "    for l in texto.splitlines():\n"
+    "        if l.startswith('voluntary_ctxt_switches:'):\n"
+    "            return l.strip()\n"
+    "    return None\n"
+    "legibles, errores = {}, {}\n"
+    "for n in ('schedstat', 'stat', 'status'):\n"
+    "    try:\n"
+    "        leer(n)\n"
+    "        legibles[n] = True\n"
+    "    except OSError as e:\n"
+    "        legibles[n] = False\n"
+    "        errores[n] = type(e).__name__\n"
+    "comm = None\n"
+    "try:\n"
+    "    s = leer('stat')\n"
+    "    comm = s[s.index('(') + 1:s.rindex(')')][:32]\n"
+    "except (OSError, ValueError):\n"
+    "    pass\n"
+    "print(json.dumps({'tipo': 'inicio', 't': time.time(), 'uid': os.getuid(), 'legibles': legibles,\n"
+    "                  'errores': errores, 'comm': comm}), flush=True)\n"
+    "fin = time.time() + duracion if duracion > 0 else None\n"
+    "while fin is None or time.time() < fin:\n"
+    "    t0 = time.time()\n"
+    "    m = {'tipo': 'muestra', 't': t0}\n"
+    "    for n in ('schedstat', 'stat'):\n"
+    "        try:\n"
+    "            m[n] = leer(n).strip()\n"
+    "        except OSError:\n"
+    "            m[n] = None\n"
+    "    try:\n"
+    "        m['ctxt'] = ctxt(leer('status'))\n"
+    "    except OSError:\n"
+    "        m['ctxt'] = None\n"
+    "    print(json.dumps(m), flush=True)\n"
+    "    time.sleep(max(0.0, periodo - (time.time() - t0)))\n"
+)
+
+# Sonda de Redis (F2.3, C1): PING SIN autenticar, el mismo camino del lado de
+# Redis que app/limitador.py:601-606 (el usuario default está desactivado y la
+# respuesta es NOAUTH). Cliente de socket de la biblioteca estándar, no
+# redis-py: así la conexión es persistente por construcción (se reabre solo
+# tras un fallo) y no existe ningún texto de error de un cliente que pudiera
+# acabar escrito. Escribe solo la hora, la latencia y una clase de un conjunto
+# cerrado (noauth, plazo, conexion, otro), nunca la respuesta ni un mensaje.
+# SIGTERM pone una bandera; el tope de argv[3] la para sola si el lanzador muere.
+CODIGO_SONDA_REDIS = (
+    "import json, signal, socket, sys, time\n"
+    "periodo = float(sys.argv[1])\n"
+    "plazo = float(sys.argv[2])\n"
+    "tope = float(sys.argv[3])\n"
+    "PING = b'*1\\r\\n$4\\r\\nPING\\r\\n'\n"
+    "estado = {'parar': False}\n"
+    "def al_recibir(numero, marco):\n"
+    "    estado['parar'] = True\n"
+    "signal.signal(signal.SIGTERM, al_recibir)\n"
+    "def leer_linea(s):\n"
+    "    datos = b''\n"
+    "    while not datos.endswith(b'\\r\\n'):\n"
+    "        trozo = s.recv(256)\n"
+    "        if not trozo:\n"
+    "            raise ConnectionError()\n"
+    "        datos += trozo\n"
+    "    return datos\n"
+    "print(json.dumps({'tipo': 'inicio', 't': time.time()}), flush=True)\n"
+    "s = None\n"
+    "comienzo = time.monotonic()\n"
+    "while not estado['parar'] and time.monotonic() - comienzo < tope:\n"
+    "    t0 = time.time()\n"
+    "    m0 = time.monotonic()\n"
+    "    try:\n"
+    "        if s is None:\n"
+    "            s = socket.create_connection(('redis', 6379), timeout=plazo)\n"
+    "            s.settimeout(plazo)\n"
+    "        s.sendall(PING)\n"
+    "        r = 'noauth' if leer_linea(s).startswith(b'-NOAUTH') else 'otro'\n"
+    "    except TimeoutError:\n"
+    "        r = 'plazo'\n"
+    "    except OSError:\n"
+    "        r = 'conexion'\n"
+    "    ms = (time.monotonic() - m0) * 1000\n"
+    "    if r != 'noauth' and s is not None:\n"
+    "        try:\n"
+    "            s.close()\n"
+    "        except OSError:\n"
+    "            pass\n"
+    "        s = None\n"
+    "    print(json.dumps({'tipo': 'muestra', 't': t0, 'ms': round(ms, 3), 'r': r}), flush=True)\n"
+    "    time.sleep(max(0.0, periodo - (time.monotonic() - m0)))\n"
+)
+
+
+# --- H7-L2: funciones puras (sus pruebas, en test_lanzar.py) ------------------
+PATRON_SCHEDSTAT = re.compile(r"([0-9]+) ([0-9]+) ([0-9]+)")
+PATRON_PSI_SOME = re.compile(r"some (?:\S+ )*total=([0-9]+)")
+PATRON_CTXT = re.compile(r"voluntary_ctxt_switches:\s+([0-9]+)")
+PATRON_DIGITOS = re.compile(r"[0-9]+")
+
+
+def run_delay_de_schedstat(texto):
+    """run_delay (ns) de una línea de /proc/<pid>/task/<tid>/schedstat: tres
+    enteros, "<tiempo en CPU> <run_delay> <rodajas>". El segundo es lo que el
+    hilo esperó listo para correr sin CPU: la señal de un bucle sin CPU (A1).
+    None si la línea no tiene esa forma, nunca 0 (un 0 parecería medido)."""
+    encaje = PATRON_SCHEDSTAT.fullmatch(texto.strip()) if isinstance(texto, str) else None
+    return int(encaje.group(2)) if encaje else None
+
+
+def utime_de_stat(texto):
+    """utime (ticks) de una línea de /proc/.../stat. El nombre va entre
+    paréntesis y puede llevar espacios: se corta en el ÚLTIMO ')'. Tras él, el
+    campo 3 es el índice 0, así que utime (campo 14) es el índice 11, como en
+    diag_hilos.ticks_de_stat. None si no se puede leer."""
+    if not isinstance(texto, str) or ")" not in texto:
+        return None
+    campos = texto[texto.rindex(")") + 2:].split()
+    if len(campos) < 12 or not PATRON_DIGITOS.fullmatch(campos[11]):
+        return None
+    return int(campos[11])
+
+
+def ctxt_voluntarios(texto):
+    """voluntary_ctxt_switches de su línea de /proc/.../status (indicio, A1:
+    un hilo que espera E/S o un cerrojo cede la CPU por su cuenta). None si no
+    casa."""
+    encaje = PATRON_CTXT.fullmatch(texto.strip()) if isinstance(texto, str) else None
+    return int(encaje.group(1)) if encaje else None
+
+
+def psi_total(texto):
+    """total (µs acumulados) de la línea some de cpu.pressure. Solo el total:
+    avg10 es un promedio móvil del núcleo y no dice nada de una ventana
+    concreta (A1). None si el texto no tiene esa forma, nunca 0."""
+    encaje = PATRON_PSI_SOME.fullmatch(texto.strip()) if isinstance(texto, str) else None
+    return int(encaje.group(1)) if encaje else None
+
+
+def diferencia_en_ventana(serie, desde, hasta):
+    """(diferencia, muestras) de un contador acumulado en [desde, hasta]
+    (cerrada, reloj de la VM). serie: [(t, valor|None)]. muestras: valores
+    válidos dentro de la ventana. Valor inicial: el último válido en desde o
+    antes; si no lo hay, el primero de la ventana. Final: el último válido de la
+    ventana. Sin muestras en la ventana, o si el contador baja en el tramo usado
+    (el proceso o el cgroup se recrearon), la diferencia es None, nunca 0."""
+    validas = sorted((t, v) for t, v in serie if v is not None)
+    dentro = [v for t, v in validas if desde <= t <= hasta]
+    if not dentro:
+        return None, 0
+    antes = [v for t, v in validas if t < desde]
+    usados = antes[-1:] + dentro
+    if any(b < a for a, b in itertools.pairwise(usados)):
+        return None, len(dentro)
+    return usados[-1] - usados[0], len(dentro)
+
+
+def psi_en_ventana(lecturas, desde, hasta):
+    """(total de some diferenciado en µs, muestras) en [desde, hasta]. lecturas:
+    [(t, línea some|None)] del lector de cgroup. Una línea mal formada no es
+    una muestra: si ninguna lo es, la diferencia es None, nunca 0."""
+    return diferencia_en_ventana([(t, psi_total(x)) for t, x in lecturas], desde, hasta)
+
+
+def proc_en_ventana(muestras, desde, hasta):
+    """(run_delay, muestras de run_delay, utime, ctxt voluntarios) en [desde,
+    hasta], todos diferenciados. muestras: [(t, run_delay, utime, ctxt)] con
+    None donde no se pudo leer."""
+    run_delay, n = diferencia_en_ventana([(t, r) for t, r, _, _ in muestras], desde, hasta)
+    utime, _ = diferencia_en_ventana([(t, u) for t, _, u, _ in muestras], desde, hasta)
+    ctxt, _ = diferencia_en_ventana([(t, c) for t, _, _, c in muestras], desde, hasta)
+    return run_delay, n, utime, ctxt
+
+
+def columnas_instrumento(datos, desde, hasta):
+    """{columna: valor} de COLUMNAS_INSTRUMENTO en [desde, hasta]. datos: el de
+    datos_instrumento, o None si la instrumentación no aplica (L3b, D2). Un
+    origen None (no se lanzó) deja sus columnas vacías; un origen lanzado sin
+    muestras en la fase da 0 en sus "muestras" y vacío en sus cifras."""
+    valores = dict.fromkeys(COLUMNAS_INSTRUMENTO)
+    if datos is None:
+        return valores
+    sonda = datos.get("sonda_redis")
+    if sonda is not None:
+        en_fase = [(ms_, r) for t, ms_, r in sonda if desde <= t <= hasta]
+        latencias = sorted(ms_ for ms_, r in en_fase if r in CLASES_LATENCIA_SONDA_REDIS)
+        valores.update(sonda_redis_muestras=len(latencias), sonda_redis_p95_ms=percentil(latencias, 95),
+                       sonda_redis_max_ms=max(latencias, default=None),
+                       sonda_redis_conexion=sum(1 for _, r in en_fase if r == "conexion"),
+                       sonda_redis_otro=sum(1 for _, r in en_fase if r not in (*CLASES_LATENCIA_SONDA_REDIS,
+                                                                               "conexion")))
+    for objetivo, columnas in COLUMNAS_PROC.items():
+        muestras = datos.get(f"proc_{objetivo}")
+        if muestras is not None:
+            valores.update(zip(columnas, proc_en_ventana(muestras, desde, hasta), strict=True))
+    psi = datos.get("psi_api")
+    if psi is not None:
+        valores["psi_api_some_total_us"], valores["psi_api_muestras"] = psi_en_ventana(psi, desde, hasta)
+    return valores
+
+
+def filas_fases(rep, fases, t0, lineas_api, arranques_redis, filas_k6, filas_directa, cpu_redis, instrumento):
+    """Las filas de fases.csv de una repetición (F2.1), una por fase, con la
+    ventana EXACTA de F1, [t0 + desde_s, t0 + hasta_s], cerrada: no la de
+    senales_escalon, que añade 1 s a cada lado (la consola de "senales del log"
+    sigue igual). Un evento justo en el borde común cuenta en las dos fases (la
+    ventana es la de F1; con marcas de nanosegundos, declarado).
+
+    lineas_api: [(epoch, mensaje)] del log de la API, o None si falta (las
+    columnas del limitador quedan vacías, nunca a 0). filas_k6: las de k6 (la
+    sonda_salud, por su etiqueta fase, como la consola). filas_directa: las de
+    la sonda directa o None. cpu_redis: {fase: media|None}. instrumento: el de
+    datos_instrumento o None. t0 None: todo vacío salvo repetición y fase."""
+    filas = []
+    for f in fases:
+        fila = dict.fromkeys(COLUMNAS_FASES)
+        fila.update(repeticion=rep, fase=f["nombre"])
+        if t0 is not None:
+            desde, hasta = t0 + f["desde_s"], t0 + f["hasta_s"]
+            lim = None if lineas_api is None else resumir_limitador(
+                [(m, x) for m, x in lineas_api if desde <= m <= hasta], arranques_redis)
+            fila.update(zip(COLUMNAS_LIMITADOR, valores_limitador(lim), strict=True))
+            # N con el patrón de H14, no con lim["total"] (que sale de PATRON_LIMITADOR,
+            # el mismo que reparte las causas): si no, N = suma de causas por construcción.
+            fila["limitador_no_disponible"] = None if lineas_api is None else sum(
+                1 for m, x in lineas_api if desde <= m <= hasta and PATRON_N_LIMITADOR.search(x))
+            sonda = [x for x in filas_k6 if x["nombre"] == "sonda_salud" and x["fase"] == f["nombre"]]
+            fila["sonda_salud_p95_ms"] = resumen_filas(sonda, ESPERADO["sonda_salud"])["p95_ms"]
+            if filas_directa is not None:
+                # Solo las respuestas 405, como sonda_salud: un error rápido no es latencia.
+                fila["sonda_directa_p95_ms"] = percentil(sorted(
+                    x["dur"] for x in filas_directa if desde <= x["inicio"] <= hasta
+                    and x["estado"] == ESPERADO["sonda_salud"]), 95)
+            fila["cpu_redis_media"] = cpu_redis.get(f["nombre"])
+            fila.update(columnas_instrumento(instrumento, desde, hasta))
+        filas.append(fila)
+    return filas
+
+
+def escribir_fases_csv(ruta, filas):
+    """fases.csv con COLUMNAS_FASES en su orden. None sale como celda vacía:
+    un dato que falta se ve como tal (F1, paso 1), nunca como un 0."""
+    with open(ruta, "w", encoding="utf-8", newline="") as fichero:
+        escritor = csv.writer(fichero, lineterminator="\n")
+        escritor.writerow(COLUMNAS_FASES)
+        for fila in filas:
+            escritor.writerow([fila[c] for c in COLUMNAS_FASES])
+
+
+def motivo_cpuset_lectores(cpus_k6, cpus_canario):
+    """None si el cpuset de los lectores y de la sonda (el de k6) no comparte
+    ninguna CPU con el de Canario; si no, el motivo de la PARADA. Un lector
+    en las CPU de la pila le robaría CPU a lo que mide (confirmación del plan)."""
+    comunes = lista_cpus(cpus_k6) & frozenset(cpus_canario)
+    if comunes:
+        return f"el cpuset de los lectores de H7-L2 ({cpus_k6}) comparte CPU con el de Canario: {sorted(comunes)}"
+    return None
+
+
+def red_sonda_directa():
+    """Los argumentos de red de docker run de la sonda directa (el "override"
+    de F2.4: k6 se lanza con docker run, como el resto de efímeros, y no hay
+    servicio de compose): la red app con la IP fija propia. Sin publicar
+    puertos."""
+    return ["--network", RED_APP, "--ip", IP_SONDA_DIRECTA]
+
+
+def publica_puertos(argumento):
+    """Si un argumento de docker run publica puertos: -p y -P (también pegados
+    al valor, -p8000:8000) y --publish y --publish-all (también con =)."""
+    return (argumento == "-P" or argumento.startswith("--publish")
+            or (argumento.startswith("-p") and not argumento.startswith("--")))
+
+
+def motivo_red_sonda_directa(orden):
+    """None si la orden de docker run de la sonda directa no puede dar a k6 la
+    IP de Caddy ni publica puertos; si no, el motivo (C2). Con 10.88.0.2, o
+    dentro del espacio de red de otro contenedor (container:...), uvicorn
+    confiaría en sus cabeceras X-Forwarded-*. Exige exactamente un --network,
+    que sea la red app, y exactamente un --ip, que sea IP_SONDA_DIRECTA, que a
+    su vez no es la de Caddy ni la de la API."""
+    motivos = []
+    if any(IP_CADDY in a for a in orden):
+        motivos.append(f"la orden lleva la IP de Caddy ({IP_CADDY})")
+    if any(publica_puertos(a) for a in orden):
+        motivos.append("la orden publica puertos")
+    redes = [orden[i + 1] for i, a in enumerate(orden[:-1]) if a in ("--network", "--net")]
+    redes += [a.split("=", 1)[1] for a in orden if a.startswith(("--network=", "--net="))]
+    if redes != [RED_APP]:
+        motivos.append(f"redes {redes}, se esperaba solo {RED_APP}")
+    ips = [orden[i + 1] for i, a in enumerate(orden[:-1]) if a == "--ip"]
+    ips += [a.split("=", 1)[1] for a in orden if a.startswith("--ip=")]
+    if ips != [IP_SONDA_DIRECTA] or IP_SONDA_DIRECTA in (IP_CADDY, IP_API):
+        motivos.append(f"IPs {ips}, se esperaba solo {IP_SONDA_DIRECTA}, distinta de {IP_CADDY} y de {IP_API}")
+    return "; ".join(motivos) or None
+
+
+def exigir_red_sonda_directa(orden):
+    """PARADA si motivo_red_sonda_directa encuentra algo: antes de lanzar nada."""
+    motivo = motivo_red_sonda_directa(orden)
+    if motivo is not None:
+        raise Parada(f"sonda directa de /salud (C2): {motivo}")
+
+
+def ip_en_red(texto, red):
+    """La IP de un contenedor en `red`, de docker inspect --format
+    {{json .NetworkSettings.Networks}}, o None si no se puede leer."""
+    try:
+        redes = json.loads(texto)
+        ip = redes[red]["IPAddress"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    return ip if isinstance(ip, str) and ip else None
+
+
+def motivo_ip_sonda_directa(ip):
+    """None si la IP REAL de k6 en la red app es la pedida y no la de Caddy
+    (C2: la consola de F4 tiene que mostrarla); si no, el motivo."""
+    if ip is None:
+        return "no se pudo leer la IP real de k6 en la red app"
+    if ip == IP_CADDY or ip != IP_SONDA_DIRECTA:
+        return f"k6 tiene la IP {ip} en la red app (se esperaba {IP_SONDA_DIRECTA}, nunca {IP_CADDY})"
+    return None
+
+
+def marcas_control(eventos, redis_id, carga_id):
+    """{"pause", "unpause", "start", "die"}: las horas (reloj de la VM) de las
+    marcas de docker events de los controles: pause y unpause de Redis, start y
+    die del contenedor de la carga."""
+    marcas = {"pause": [], "unpause": [], "start": [], "die": []}
+    for e in eventos:
+        if e["id"] == redis_id and e["accion"] in ("pause", "unpause"):
+            marcas[e["accion"]].append(e["t"])
+        elif carga_id is not None and e["id"] == carga_id and e["accion"] in ("start", "die"):
+            marcas[e["accion"]].append(e["t"])
+    return {k: sorted(v) for k, v in marcas.items()}
+
+
+def ventana_pausa(marcas):
+    """((pause, unpause), None) o (None, motivo). Las dos marcas tienen que
+    existir, una de cada, y el unpause después del pause (control (i))."""
+    pause, unpause = marcas.get("pause", []), marcas.get("unpause", [])
+    if len(pause) != 1 or len(unpause) != 1:
+        return None, f"marcas de la pausa de Redis: {len(pause)} pause y {len(unpause)} unpause (se espera 1 y 1)"
+    if unpause[0] <= pause[0]:
+        return None, "el unpause de Redis no llega despues del pause"
+    return (pause[0], unpause[0]), None
+
+
+def ventana_carga(marcas):
+    """((start, die), None) o (None, motivo) del contenedor de la carga."""
+    start, die = marcas.get("start", []), marcas.get("die", [])
+    if len(start) != 1 or len(die) != 1:
+        return None, f"marcas de la carga de CPU: {len(start)} start y {len(die)} die (se espera 1 y 1)"
+    if die[0] <= start[0]:
+        return None, "el die de la carga no llega despues de su start"
+    return (start[0], die[0]), None
+
+
+def ventanas_control(t_cal, marcas):
+    """(veredicto, texto) de las ventanas DISJUNTAS de F1 sobre las marcas
+    REALES de docker events: SIN CONCLUSION si falta alguna marca, si la pausa
+    y la carga se solapan o si el die de la carga llega después de
+    CARGA_DIE_MAX_S desde el inicio de cal (t_cal)."""
+    pausa, motivo_p = ventana_pausa(marcas)
+    carga, motivo_c = ventana_carga(marcas)
+    motivos = [m for m in (motivo_p, motivo_c) if m is not None]
+    if motivos:
+        return "SIN CONCLUSION", "; ".join(motivos)
+    (p_, u), (s, d) = pausa, carga
+    texto = (f"pausa de Redis [{p_ - t_cal:.1f}, {u - t_cal:.1f}] s y carga de CPU [{s - t_cal:.1f}, "
+             f"{d - t_cal:.1f}] s desde el inicio de cal")
+    if not (u <= s or d <= p_):
+        return "SIN CONCLUSION", texto + ": las ventanas reales se solapan"
+    if d - t_cal > CARGA_DIE_MAX_S:
+        return "SIN CONCLUSION", texto + f": el die de la carga llega despues de {CARGA_DIE_MAX_S:.0f} s"
+    return "PASA", texto
+
+
+def control_sonda_redis(latencias_ms):
+    """Control (i), la sonda: PASA si alguna latencia dentro de la pausa supera
+    UMBRAL_SONDA_REDIS_PAUSA_MS; si no, SIN CONCLUSION (la sonda no vio la
+    pausa y no demuestra que vería un Redis parado)."""
+    if any(x > UMBRAL_SONDA_REDIS_PAUSA_MS for x in latencias_ms):
+        return "PASA"
+    return "SIN CONCLUSION"
+
+
+def control_pausa(marcas, lineas_api, sonda_redis):
+    """(veredicto, texto) del control (i): con la ventana de la pausa sacada de
+    docker events, al menos 1 evento plazo o conexion del limitador y al menos
+    una muestra de la sonda de Redis por encima de 1000 ms dentro de ella."""
+    ventana, motivo = ventana_pausa(marcas)
+    if ventana is None:
+        return "SIN CONCLUSION", motivo
+    p_, u = ventana
+    if lineas_api is None:
+        return "SIN CONCLUSION", "sin el log de la API"
+    if sonda_redis is None:
+        return "SIN CONCLUSION", "sin la sonda de Redis"
+    eventos = 0
+    for marca, mensaje in lineas_api:
+        evento = parsear_limitador(mensaje) if p_ <= marca <= u else None
+        if evento is not None and evento[1] in ("plazo", "conexion"):
+            eventos += 1
+    latencias = [x for t, x, r in sonda_redis if p_ <= t <= u and r in CLASES_LATENCIA_SONDA_REDIS]
+    sonda = control_sonda_redis(latencias)
+    texto = (f"{eventos} eventos plazo o conexion y {len(latencias)} muestras de la sonda de Redis en la pausa "
+             f"(maxima {ms(max(latencias, default=None))} ms)")
+    return ("PASA" if eventos >= 1 and sonda == "PASA" else "SIN CONCLUSION"), texto
+
+
+def cpu_media_carga(muestras, start, die, desfase):
+    """(media, n) del CPUPerc de las muestras de docker stats de la carga con
+    la hora del host dentro de [start, die] (reloj de la VM más el desfase):
+    una muestra fuera de su ventana no entra. muestras: [(hora del host, objeto
+    JSON)]. Media None sin muestras."""
+    valores = [porcentaje(o.get("CPUPerc", "")) for t, o in muestras if start + desfase <= t <= die + desfase]
+    valores = [v for v in valores if v is not None]
+    return (statistics.fmean(valores) if valores else None), len(valores)
+
+
+def evaluar_carga_control(cpu_media):
+    """Control (ii), la carga: PASA si el CPUPerc medio supera
+    UMBRAL_CPU_CARGA (el 80 % de 2 núcleos); si no o sin dato, SIN CONCLUSION."""
+    return "PASA" if cpu_media is not None and cpu_media > UMBRAL_CPU_CARGA else "SIN CONCLUSION"
+
+
+def control_cpu(marcas, stats_carga, desfase, psi_api, proc_api, cpuset):
+    """(veredicto, texto) del control (ii) en la ventana [start, die] de la
+    carga (docker events): CPU media de la carga > 160, total de PSI
+    diferenciado > 0 y run_delay del hilo del bucle diferenciado > 0. El umbral
+    de 160 supone 2 núcleos: si el cpuset de Canario (el de la carga) no tiene
+    exactamente 2 CPU, SIN CONCLUSION (condición QA 3); con 2 que no son las del
+    plan (2,4), un AVISO informativo en el texto."""
+    cpus = lista_cpus(cpuset) if isinstance(cpuset, str) and cpuset else frozenset()
+    if len(cpus) != 2:
+        return "SIN CONCLUSION", (f"el cpuset de Canario {cpuset!r} no tiene exactamente 2 CPU: el umbral de "
+                                  f"{UMBRAL_CPU_CARGA:.0f} supone 2 nucleos")
+    aviso = "" if cpuset == CPUSET_CANARIO_PLAN else (f"; AVISO: cpuset {cpuset}, el plan se escribio con "
+                                                      f"{CPUSET_CANARIO_PLAN}")
+    ventana, motivo = ventana_carga(marcas)
+    if ventana is None:
+        return "SIN CONCLUSION", motivo
+    if desfase is None:
+        return "SIN CONCLUSION", "sin desfase host-VM: no se pueden situar las muestras de docker stats"
+    if proc_api is None:
+        # Sin el lector de /proc de la API o con su PID 1 descartado (no es
+        # uvicorn): el run_delay no sería del hilo del bucle (condición H3).
+        return "SIN CONCLUSION", ("sin muestras validas del hilo del bucle de la API (lector ausente o proceso no "
+                                  "verificado)")
+    s, d = ventana
+    media, n = cpu_media_carga(stats_carga, s, d, desfase)
+    psi, n_psi = psi_en_ventana(psi_api or [], s, d)
+    run_delay, n_rd, _, _ = proc_en_ventana(proc_api, s, d)
+    ok = (evaluar_carga_control(media) == "PASA" and psi is not None and psi > 0
+          and run_delay is not None and run_delay > 0)
+    texto = (f"CPUPerc medio de la carga {'-' if media is None else f'{media:.0f}'} ({n} muestras, umbral "
+             f"{UMBRAL_CPU_CARGA:.0f}); PSI some diferenciado {psi} us ({n_psi} muestras); run_delay del hilo del "
+             f"bucle {run_delay} ns ({n_rd} muestras)" + aviso)
+    return ("PASA" if ok else "SIN CONCLUSION"), texto
+
+
+def texto_sin_lectura(faltan, errores, n_muestras):
+    """La declaración cuando un lector externo no puede leer (F2.2): qué falta
+    y por qué no se usa la alternativa. No se amplían privilegios."""
+    return (f"no se pueden leer {faltan or 'muestras completas'} de /proc/1/task/1 (errores {errores or {}}; "
+            f"{n_muestras} muestras): sin estos datos H7-L2 queda SIN CONCLUSION (paso 1). La alternativa, medir "
+            "desde dentro del proceso como D2, contamina la medida (el lector correria en el proceso medido) y no "
+            "se aplica; tampoco se amplian privilegios (ni CAP_SYS_PTRACE ni root)")
+
+
+def motivo_comm(inicio, objetivo):
+    """None si el PID 1 que ve el lector es el proceso esperado de `objetivo`
+    (COMM_ESPERADO, literal); si no, el motivo: el lector estaría midiendo otro
+    proceso (condición H3 de seguridad y QA 4)."""
+    comm = inicio.get("comm") if isinstance(inicio, dict) else None
+    if comm != COMM_ESPERADO[objetivo]:
+        return f"el PID 1 de {objetivo} es {comm!r}, se esperaba {COMM_ESPERADO[objetivo]!r}"
+    return None
+
+
+def evaluar_lectura_proc(lineas, objetivo):
+    """(veredicto, texto) de la comprobación de lectura del paso 5 sobre las
+    líneas de un lector de /proc: PASA si su inicio dice que schedstat, stat y
+    status se leen, si el PID 1 es el proceso esperado de `objetivo` y hay al
+    menos una muestra con run_delay, utime y ctxt legibles; si no, PARADA con
+    lo que falta."""
+    registros = []
+    for linea in lineas:
+        with contextlib.suppress(ValueError):
+            dato = json.loads(linea)
+            if isinstance(dato, dict):
+                registros.append(dato)
+    inicio = next((r for r in registros if r.get("tipo") == "inicio"), None)
+    if inicio is None:
+        return "PARADA", "el lector de /proc no da su linea de inicio"
+    legibles = inicio.get("legibles") if isinstance(inicio.get("legibles"), dict) else {}
+    faltan = [f for f in ("schedstat", "stat", "status") if legibles.get(f) is not True]
+    muestras = [r for r in registros if r.get("tipo") == "muestra"]
+    validas = [m for m in muestras if run_delay_de_schedstat(m.get("schedstat")) is not None
+               and utime_de_stat(m.get("stat")) is not None and ctxt_voluntarios(m.get("ctxt")) is not None]
+    if faltan or not validas:
+        return "PARADA", texto_sin_lectura(faltan, inicio.get("errores"), len(muestras))
+    motivo = motivo_comm(inicio, objetivo)
+    if motivo is not None:
+        return "PARADA", motivo
+    return "PASA", (f"uid {inicio.get('uid')}, proceso {inicio.get('comm')!r}: schedstat, stat y status legibles, "
+                    f"{len(validas)} de {len(muestras)} muestras completas")
+
+
+def leer_jsonl(ruta):
+    """(registros, ilegibles) de un fichero de líneas JSON (solo los objetos);
+    (None, 0) si el fichero no existe o no se puede leer: un instrumento que no
+    dejó nada es "sin dato", nunca una lista vacía que parezca medida."""
+    try:
+        texto = ruta.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None, 0
+    registros, ilegibles = [], 0
+    for linea in texto.splitlines():
+        if not linea.strip():
+            continue
+        try:
+            dato = json.loads(linea)
+        except ValueError:
+            ilegibles += 1
+            continue
+        if isinstance(dato, dict):
+            registros.append(dato)
+        else:
+            ilegibles += 1
+    return registros, ilegibles
+
+
+def estado_de(registros):
+    """La línea final {"tipo": "estado", "codigo", "oom"} que ContenedorDeLineas
+    añade al parar (código de salida del contenedor), o None si falta."""
+    return next((r for r in reversed(registros) if r.get("tipo") == "estado"), None)
+
+
+def cobertura(tiempos, desde, hasta, periodo_s):
+    """Cobertura de un instrumento en [desde, hasta] (información, condición H4
+    de seguridad): muestras reales, esperadas a su periodo y la distancia de la
+    primera al inicio y de la última al final (None sin muestras)."""
+    dentro = sorted(t for t in tiempos if desde <= t <= hasta)
+    return {"muestras": len(dentro), "esperadas": round((hasta - desde) / periodo_s),
+            "primera_s": round(dentro[0] - desde, 2) if dentro else None,
+            "ultima_s": round(hasta - dentro[-1], 2) if dentro else None}
+
+
+def texto_cobertura(nombre, tiempos, fases, t0, periodo_s):
+    """Una línea de cobertura por instrumento con todas las fases."""
+    partes = []
+    for f in fases:
+        c = cobertura(tiempos, t0 + f["desde_s"], t0 + f["hasta_s"], periodo_s)
+        partes.append(f"{f['nombre']} {c['muestras']}/{c['esperadas']} (primera +{c['primera_s']} s, ultima "
+                      f"-{c['ultima_s']} s)")
+    return f"   H7-L2 (informacion), cobertura de {nombre}: " + "; ".join(partes)
+
+
+def datos_instrumento(salida_rep):
+    """Lo que dejaron los instrumentos de H7-L2 en la carpeta de la repetición:
+    {"sonda_redis": [(t, ms)], "proc_api" y "proc_redis": [(t, run_delay,
+    utime, ctxt)], "psi_api": [(t, línea some)], "ilegibles": n}. Un origen
+    cuyo fichero no existe es None (no se lanzó)."""
+    datos = {"ilegibles": 0}
+    registros, malas = leer_jsonl(salida_rep / FICHERO_SONDA_REDIS)
+    datos["ilegibles"] += malas
+    datos["sonda_redis"] = None if registros is None else [
+        (r["t"], r["ms"], r.get("r")) for r in registros
+        if r.get("tipo") == "muestra" and _numero(r.get("t")) and _numero(r.get("ms"))]
+    datos["estado_sonda_redis"] = None if registros is None else estado_de(registros)
+    for objetivo, fichero in FICHEROS_PROC.items():
+        registros, malas = leer_jsonl(salida_rep / fichero)
+        datos["ilegibles"] += malas
+        datos[f"proc_{objetivo}"] = None if registros is None else [
+            (r["t"], run_delay_de_schedstat(r.get("schedstat")), utime_de_stat(r.get("stat")),
+             ctxt_voluntarios(r.get("ctxt"))) for r in registros if r.get("tipo") == "muestra" and _numero(r.get("t"))]
+        datos[f"estado_proc_{objetivo}"] = None if registros is None else estado_de(registros)
+        inicio = None if registros is None else next((r for r in registros if r.get("tipo") == "inicio"), None)
+        datos[f"inicio_proc_{objetivo}"] = inicio
+        datos[f"comm_proc_{objetivo}"] = inicio.get("comm") if isinstance(inicio, dict) else None
+        datos[f"motivo_proc_{objetivo}"] = None
+        if registros is not None:
+            # Condición H3 en L2, de raíz: si el PID 1 no es el proceso esperado (o
+            # no hay línea de inicio que lo diga), sus muestras son de OTRO proceso.
+            # Se descartan: las columnas quedan vacías (nunca rellenas ni a 0) y el
+            # control (ii) no puede pasar con ellas. El paso 1 de F1 lo detiene por
+            # "celda vacía" y por "falla un control", sin depender del AVISO.
+            motivo = motivo_comm(inicio, objetivo)
+            if motivo is not None:
+                datos[f"proc_{objetivo}"] = None
+                datos[f"motivo_proc_{objetivo}"] = motivo
+    registros, malas = leer_jsonl(salida_rep / FICHERO_PSI)
+    datos["ilegibles"] += malas
+    datos["psi_api"] = None if registros is None else [(r["t"], r.get("some")) for r in registros
+                                                       if _numero(r.get("t"))]
+    return datos
+
+
+def usa_instrumento_h7l2(modo, d2):
+    """True solo en L2 sin D2 (F2): D2 se queda como está, a 2 Hz y con su
+    propio proceso en la API (A2), y el criterio de H7-L2 es de L2. Pura."""
+    return modo == "l2" and not d2
+
+
+# --- H7-L2: E/S con Docker ----------------------------------------------------
+def orden_lector_proc(nombre, ident, imagen, cpus, duracion_s):
+    """docker run de un lector externo de /proc (F2.2). En el espacio de PIDs
+    del objetivo (--pid container:<id>) para ver su /proc/1; sin red, raíz de
+    solo lectura, sin capacidades (no puede ptrace ni enviar señales a un
+    proceso de otro uid), sin nuevos privilegios, con otro uid (65534) y en el
+    cpuset de k6. Etiquetas de compose vacías (B3) y clase lector."""
+    return ["docker", "run", "--name", nombre, "--label", "canario.estres=lector", *SIN_ETIQUETAS_COMPOSE,
+            "--pid", f"container:{ident}", "--network", "none", "--read-only", "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges", "--pids-limit", "64", "--memory", "64m",
+            "--user", USUARIO_LECTOR_PROC, "--cpuset-cpus", cpus, "--entrypoint", "python", imagen,
+            "-I", "-u", "-c", CODIGO_LECTOR_PROC, f"{PERIODO_PROC_S}", f"{duracion_s}"]
+
+
+def orden_sonda_redis(nombre, imagen, cpus, tope_s):
+    """docker run de la sonda de Redis (F2.3, C1): imagen de la API por digest
+    (ej.imagen es su id), SIN secretos (ningún --mount ni secreto: el PING va
+    sin autenticar), solo la red cache, raíz de solo lectura, sin capacidades,
+    sin nuevos privilegios, usuario no root y en el cpuset de k6."""
+    return ["docker", "run", "--name", nombre, "--label", "canario.estres=sonda", *SIN_ETIQUETAS_COMPOSE,
+            "--network", RED_CACHE, "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--pids-limit", "64", "--memory", "64m", "--user", USUARIO_API, "--cpuset-cpus", cpus,
+            "--entrypoint", "python", imagen, "-I", "-u", "-c", CODIGO_SONDA_REDIS,
+            f"{PERIODO_SONDA_REDIS_S}", f"{PLAZO_SONDA_REDIS_S}", f"{tope_s}"]
+
+
+def orden_sonda_directa(nombre, cpus_k6, fichero_datos, carpeta):
+    """docker run -d de la sonda directa de /salud (F2.4): k6 por digest,
+    endurecido como ejecutar_k6, en la red app con su IP fija
+    (red_sonda_directa) y sin publicar puertos. Solo monta su script y su
+    fichero de datos (no /datos entero: ahí está la contraseña sintética) y su
+    carpeta de salida."""
+    return ["docker", "run", "-d", "--name", nombre, "--label", "canario.estres=sonda", *red_sonda_directa(),
+            "--user", USUARIO_K6, "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--pids-limit", "256", "--memory", "512m", "--cpuset-cpus", cpus_k6,
+            "--tmpfs", "/tmp:size=64m", "-e", "HOME=/tmp", "-e", "K6_NO_USAGE_REPORT=true",
+            "-e", "K6_CSV_TIME_FORMAT=unix_milli",
+            "--mount", f"type=bind,src={DIR_ESTRES / 'sonda_directa.js'},dst=/prueba/sonda_directa.js,readonly",
+            "--mount", f"type=bind,src={fichero_datos},dst=/datos/sonda_directa.json,readonly",
+            "--mount", f"type=bind,src={carpeta},dst=/salida",
+            IMG_K6, "run", "--no-usage-report", "--out", "csv=/salida/k6.csv", "/prueba/sonda_directa.js"]
+
+
+def orden_carga_cpu(nombre, cpus_canario, script):
+    """docker run -d de la carga del control (ii): k6 por digest, SIN red, en
+    el cpuset de Canario (la presión tiene que caer sobre la pila) y endurecido
+    como los demás efímeros. Solo monta el script literal."""
+    return ["docker", "run", "-d", "--name", nombre, "--label", "canario.estres=sonda", "--network", "none",
+            "--user", USUARIO_K6, "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--pids-limit", "64", "--memory", "256m", "--cpuset-cpus", cpus_canario,
+            "--tmpfs", "/tmp:size=16m", "-e", "HOME=/tmp", "-e", "K6_NO_USAGE_REPORT=true",
+            "--mount", f"type=bind,src={script},dst=/carga/carga_cpu.js,readonly",
+            IMG_K6, "run", "--no-usage-report", "/carga/carga_cpu.js"]
+
+
+class ContenedorDeLineas:
+    """Un contenedor efímero en primer plano (docker run sin -d) que escribe
+    líneas JSON: se guardan tal cual y, al parar, se escriben en `destino`,
+    dentro de la salida (anti-fuga). Su stderr va a destino_err. Se para como
+    Lector: parar_proceso y docker rm -f por nombre. No entra en los vigilados
+    de la repetición: si muere, L2 no cambia y la fila de fases.csv se queda
+    sin muestras (F1, paso 1)."""
+
+    def __init__(self, nombre, orden, destino, destino_err):
+        self.nombre = nombre
+        self.destino = destino
+        self.lineas = []
+        self.parado = False
+        self.cerrojo = threading.Lock()
+        self.err = open(destino_err, "wb")  # noqa: SIM115 - se cierra en parar()
+        self.proceso = subprocess.Popen(orden, stdout=subprocess.PIPE, stderr=self.err, creationflags=CREACION)
+        self.hilo = threading.Thread(target=self._leer, daemon=True)
+        self.hilo.start()
+
+    def _leer(self):
+        for linea in iter(self.proceso.stdout.readline, b""):
+            texto = linea.decode("utf-8", "replace").rstrip("\r\n")
+            if texto:
+                with self.cerrojo:
+                    self.lineas.append(texto)
+
+    def copia(self):
+        with self.cerrojo:
+            return list(self.lineas)
+
+    def esperar_inicio(self, plazo):
+        """La línea de inicio (dict) o None si no llega en el plazo."""
+        limite = time.time() + plazo
+        while True:
+            for linea in self.copia():
+                with contextlib.suppress(ValueError):
+                    dato = json.loads(linea)
+                    if isinstance(dato, dict) and dato.get("tipo") == "inicio":
+                        return dato
+            if time.time() >= limite or self.proceso.poll() is not None:
+                return None
+            time.sleep(0.2)
+
+    def parar(self):
+        if self.parado:
+            return
+        self.parado = True
+        estado_ = {"tipo": "estado", "codigo": None, "oom": None}
+        try:
+            # docker stop y su .State antes del rm (condición H4 de seguridad): el
+            # código de salida queda como última línea del fichero, información.
+            try:
+                ejecutar(["docker", "stop", "-t", "5", self.nombre], timeout=PLAZO_DOCKER_H7_S)
+                r = ejecutar(["docker", "inspect", "--format", "{{json .State}}", self.nombre],
+                             timeout=PLAZO_DOCKER_H7_S)
+                st = json.loads(r.out) if r.rc == 0 else {}
+                if isinstance(st, dict):
+                    estado_.update(codigo=st.get("ExitCode"), oom=st.get("OOMKilled"))
+            except (subprocess.TimeoutExpired, ValueError):
+                pass
+            parar_proceso(self.proceso, 15)
+            self.hilo.join(timeout=15)
+            self.err.close()
+        finally:
+            # Primero lo medido (queda aunque el rm venza su plazo), después el rm.
+            try:
+                lineas = [*self.copia(), json.dumps(estado_)]
+                self.destino.write_text("".join(f"{x}\n" for x in lineas), encoding="utf-8", newline="\n")
+            finally:
+                ejecutar(["docker", "rm", "-f", self.nombre], timeout=120)
+
+
+class SondaDirecta:
+    """k6 contra /salud de la API sin pasar por Caddy (F2.4), en segundo plano
+    durante la repetición. Antes de lanzar, exigir_red_sonda_directa sobre la
+    orden exacta; después, la IP REAL de k6 se lee con docker inspect, se
+    imprime y, si no es la pedida o es la de Caddy, PARADA (C2). Se para al
+    volver la k6 principal, para que el reposo quede sin su tráfico."""
+
+    def __init__(self, ej, rep, salida_rep, tope_s):
+        self.nombre = f"{PREFIJO_EFIMEROS}sonda_directa_r{rep}"
+        self.carpeta = salida_rep / CARPETA_SONDA_DIRECTA
+        self.carpeta.mkdir(exist_ok=True)
+        self.pasos = {}
+        self.parado = False
+        self.id = None
+        datos = ej.datos / "sonda_directa.json"
+        datos.write_text(json.dumps({"tasa": TASA_SONDA_DIRECTA, "duracion_s": int(math.ceil(tope_s))}),
+                         encoding="utf-8", newline="\n")
+        self.orden = orden_sonda_directa(self.nombre, ej.cpus_k6, datos, self.carpeta)
+        exigir_red_sonda_directa(self.orden)
+
+    def lanzar(self):
+        try:
+            r = ejecutar(self.orden, timeout=PLAZO_DOCKER_H7_S)
+        except subprocess.TimeoutExpired:
+            self.pasos["run"] = f"supera {PLAZO_DOCKER_H7_S} s"
+            p(f"   sonda directa de /salud: docker run supera {PLAZO_DOCKER_H7_S} s (sin dato)")
+            return
+        if r.rc != 0:
+            self.pasos["run"] = f"codigo {r.rc}"
+            p(f"   sonda directa de /salud: docker run falla con codigo {r.rc} (sin dato): {r.err.strip()[-300:]!r}")
+            return
+        self.pasos["run"] = "ok"
+        self.id = r.out.strip()
+        try:
+            r = ejecutar(["docker", "inspect", "--format", "{{json .NetworkSettings.Networks}}", self.nombre],
+                         timeout=PLAZO_DOCKER_H7_S)
+            ip = ip_en_red(r.out, RED_APP) if r.rc == 0 else None
+        except subprocess.TimeoutExpired:
+            ip = None
+        p(f"   sonda directa de /salud: IP real de k6 en {RED_APP}: {ip} ({TASA_SONDA_DIRECTA}/s a "
+          f"http://{IP_API}:8000/salud; informacion, decide sonda_salud)")
+        motivo = motivo_ip_sonda_directa(ip)
+        if motivo is not None:
+            self.parar()
+            raise Parada(f"sonda directa de /salud (C2): {motivo}")
+
+    def parar(self):
+        """stop -t 20 (k6 cierra su CSV con SIGTERM), logs, inspect y rm -f,
+        por nombre. Idempotente; el estado queda en estado.json."""
+        if self.parado:
+            return
+        self.parado = True
+        estado_k6 = {}
+        try:
+            for paso, orden, plazo in (("stop", ["docker", "stop", "-t", "20", self.nombre], PLAZO_DOCKER_H7_S),
+                                       ("logs", ["docker", "logs", self.nombre], PLAZO_DOCKER_H7_S),
+                                       ("inspect", ["docker", "inspect", "--format", "{{json .State}}", self.nombre],
+                                        PLAZO_DOCKER_H7_S)):
+                try:
+                    r = ejecutar(orden, timeout=plazo)
+                except subprocess.TimeoutExpired:
+                    self.pasos[paso] = f"supera {plazo} s"
+                    continue
+                self.pasos[paso] = "ok" if r.rc == 0 else f"codigo {r.rc}"
+                if paso == "logs" and r.rc == 0:
+                    (self.carpeta / "k6_salida.txt").write_text(r.todo, encoding="utf-8", newline="\n")
+                if paso == "inspect" and r.rc == 0:
+                    with contextlib.suppress(ValueError):
+                        estado_k6 = json.loads(r.out)
+        finally:
+            ejecutar(["docker", "rm", "-f", self.nombre], timeout=120)
+            (self.carpeta / "estado.json").write_text(
+                json.dumps({"id": self.id, "pasos": self.pasos, "codigo": estado_k6.get("ExitCode"),
+                            "oom": estado_k6.get("OOMKilled")}), encoding="utf-8", newline="\n")
+
+
+class ControlesCal:
+    """Los controles positivos (i) y (ii) de F1 en la cal de la repetición 1,
+    en un hilo que corre a la vez que k6: espera la línea T0_MS de k6 (docker
+    logs), pausa Redis en t0 + 4 s, lo reanuda en t0 + 6 s y lanza la carga de
+    CPU en t0 + 12 s. Las horas se programan con el desfase host-VM; las
+    ventanas que valen son las de docker events (las evalúa el análisis). Si
+    algo falla, lo anota y se para: el control queda SIN CONCLUSION, nunca
+    PARADA de L2. Con Redis en pausa, el finally lo reanuda siempre."""
+
+    def __init__(self, ej, salida_rep, nombre_k6, desfase):
+        self.ej, self.salida_rep, self.nombre_k6, self.desfase = ej, salida_rep, nombre_k6, desfase
+        self.redis_id = ej.ids["redis"]
+        self.pausado = False
+        self.fin = threading.Event()
+        cpus = ",".join(str(c) for c in ej.cpus_canario)
+        self.datos = {"redis_id": self.redis_id, "carga_nombre": f"{PREFIJO_EFIMEROS}carga_cpu_r1", "carga_id": None,
+                      "cpuset_carga": cpus, "vus": VUS_CARGA, "t0_visto": None, "desfase": desfase,
+                      "desfase_carga": None, "motivo_desfase": None, "pasos": {}, "motivos": [], "terminado": False}
+        self.script = ej.datos / "carga_cpu.js"
+        self.hilo = threading.Thread(target=self._correr, daemon=True)
+
+    def iniciar(self):
+        self.script.write_text(SCRIPT_CARGA_CPU, encoding="utf-8", newline="\n")
+        self.hilo.start()
+
+    def _docker(self, paso, orden, plazo=PLAZO_DOCKER_H7_S):
+        r = ejecutar(orden, timeout=plazo)
+        self.datos["pasos"][paso] = "ok" if r.rc == 0 else f"codigo {r.rc}"
+        return r
+
+    def _dormir_hasta(self, t_vm):
+        """Espera hasta la hora t_vm del reloj de la VM. False si se pidió parar."""
+        return not self.fin.wait(max(0.0, t_vm + self.desfase - time.time()))
+
+    def _esperar_t0(self):
+        limite = time.time() + PLAZO_T0_CONTROLES_S
+        while time.time() < limite and not self.fin.is_set():
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                r = ejecutar(["docker", "logs", self.nombre_k6], timeout=30)
+                t0 = leer_t0(r.todo) if r.rc == 0 else None
+                if t0 is not None:
+                    return t0
+            self.fin.wait(0.5)
+        return None
+
+    def _correr(self):
+        try:
+            self._pasos()
+        except (Parada, OSError, subprocess.SubprocessError, ValueError) as e:
+            self.datos["motivos"].append(f"{type(e).__name__}: {e}")
+        finally:
+            if self.pausado:
+                # Redis nunca se queda en pausa: ni con un fallo ni al parar.
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    self._docker("unpause_finally", ["docker", "unpause", self.redis_id])
+        self.datos["terminado"] = True
+
+    def _pasos(self):
+        if self.desfase is None:
+            self.datos["motivos"].append("sin desfase host-VM: no se pueden programar los controles")
+            return
+        t0 = self._esperar_t0()
+        if t0 is None:
+            self.datos["motivos"].append(f"no se vio T0_MS de k6 en {PLAZO_T0_CONTROLES_S} s")
+            return
+        self.datos["t0_visto"] = t0
+        if time.time() - self.desfase > t0 + PAUSA_DESDE_S - 0.5:
+            self.datos["motivos"].append("T0_MS se vio demasiado tarde para pausar Redis en t0 + 4 s")
+            return
+        if not self._dormir_hasta(t0 + PAUSA_DESDE_S):
+            return
+        # Se marca ANTES de docker pause (condición H2 de seguridad): si el plazo
+        # vence (TimeoutExpired), el motor pudo pausarlo igual y el finally tiene
+        # que reanudarlo. Un unpause de más es inocuo.
+        self.pausado = True
+        if self._docker("pause", ["docker", "pause", self.redis_id]).rc != 0:
+            return
+        self._dormir_hasta(t0 + PAUSA_DESDE_S + PAUSA_DURACION_S)
+        if self._docker("unpause", ["docker", "unpause", self.redis_id]).rc != 0:
+            return
+        self.pausado = False
+        if not self._dormir_hasta(t0 + CARGA_DESDE_S):
+            return
+        self._carga()
+
+    def _carga(self):
+        nombre = self.datos["carga_nombre"]
+        r = self._docker("carga", orden_carga_cpu(nombre, self.datos["cpuset_carga"], self.script))
+        if r.rc != 0:
+            return
+        self.datos["carga_id"] = r.out.strip()
+        # El rm -f va en un finally (condición H6 de seguridad): también si
+        # docker wait vence su plazo, la carga no sigue en el cpuset de Canario.
+        try:
+            estadisticas = Estadisticas([nombre], self.salida_rep / FICHERO_STATS_CARGA)
+            try:
+                self._docker("wait", ["docker", "wait", nombre])
+            finally:
+                estadisticas.parar()
+            self.datos["desfase_carga"], self.datos["motivo_desfase"] = desfase_valido(self.desfase, medir_desfase())
+            r = self._docker("logs", ["docker", "logs", nombre])
+            (self.salida_rep / FICHERO_SALIDA_CARGA).write_text(r.todo, encoding="utf-8", newline="\n")
+        finally:
+            self._docker("rm", ["docker", "rm", "-f", nombre], plazo=120)
+
+    def parar(self):
+        """Espera al hilo (cal dura 30 s: cuando vuelve k6, ya acabó) y deja
+        controles_h7l2.json en la salida."""
+        self.fin.set()
+        self.hilo.join(timeout=PLAZO_DOCKER_H7_S * 3)
+        if self.hilo.is_alive():
+            self.datos["motivos"].append("el hilo de los controles no termina")
+        (self.salida_rep / FICHERO_CONTROLES).write_text(json.dumps(self.datos), encoding="utf-8", newline="\n")
+
+
+class InstrumentoH7L2:
+    """Todo lo que F2 añade a una repetición de L2 (sin D2): los dos lectores
+    externos de /proc (API y Redis), la sonda de Redis, la sonda directa de
+    /salud y, en la repetición 1, los controles de cal. Se da de alta en la
+    ExitStack de la repetición ANTES de iniciar, así que un fallo a medias
+    también lo para."""
+
+    def __init__(self, ej, rep, salida_rep):
+        self.ej, self.rep, self.salida_rep = ej, rep, salida_rep
+        self.lectores, self.sonda_redis, self.sonda_directa, self.controles = [], None, None, None
+        self.sondas_paradas = False
+        self.parado = False
+
+    def iniciar(self, nombre_k6, tope_s):
+        ej = self.ej
+        motivo = motivo_cpuset_lectores(ej.cpus_k6, ej.cpus_canario)
+        if motivo is not None:
+            raise Parada(motivo)
+        # La orden de la sonda directa se comprueba antes de lanzar NADA (C2).
+        self.sonda_directa = SondaDirecta(ej, self.rep, self.salida_rep, tope_s)
+        desfase = medir_desfase()
+        for objetivo in ("api", "redis"):
+            nombre = f"{PREFIJO_EFIMEROS}proc_{objetivo}_r{self.rep}"
+            self.lectores.append(ContenedorDeLineas(
+                nombre, orden_lector_proc(nombre, ej.ids[objetivo], ej.imagen, ej.cpus_k6, int(math.ceil(tope_s))),
+                self.salida_rep / FICHEROS_PROC[objetivo], self.salida_rep / f"proc_{objetivo}.err"))
+        nombre = f"{PREFIJO_EFIMEROS}sonda_redis_r{self.rep}"
+        self.sonda_redis = ContenedorDeLineas(
+            nombre, orden_sonda_redis(nombre, ej.imagen, ej.cpus_k6, int(math.ceil(tope_s))),
+            self.salida_rep / FICHERO_SONDA_REDIS, self.salida_rep / "sonda_redis.err")
+        self.sonda_directa.lanzar()
+        if self.rep == 1:
+            cpus = ",".join(str(c) for c in ej.cpus_canario)
+            nota = ("" if cpus == CPUSET_CANARIO_PLAN else
+                    f" (AVISO: el plan se escribio con {CPUSET_CANARIO_PLAN})" if len(ej.cpus_canario) == 2 else
+                    " (no son 2 CPU: el control (ii) dara SIN CONCLUSION)")
+            p(f"   H7-L2: controles (i) y (ii) en la cal de la repeticion 1; carga de CPU con {VUS_CARGA} VUs en el "
+              f"cpuset de Canario {cpus}{nota}")
+            self.controles = ControlesCal(ej, self.salida_rep, nombre_k6, desfase)
+            self.controles.iniciar()
+        for lector, objetivo in zip(self.lectores, ("api", "redis"), strict=True):
+            inicio = lector.esperar_inicio(30)
+            if inicio is None:
+                p(f"   H7-L2: el lector de /proc de {objetivo} no da su linea de inicio: "
+                  + texto_sin_lectura([], {}, 0))
+                continue
+            legibles = inicio.get("legibles") if isinstance(inicio.get("legibles"), dict) else {}
+            faltan = [f for f in ("schedstat", "stat", "status") if legibles.get(f) is not True]
+            if faltan:
+                p(f"   H7-L2: lector de /proc de {objetivo}: " + texto_sin_lectura(faltan, inicio.get("errores"), 0))
+            else:
+                p(f"   H7-L2: lector de /proc de {objetivo} (uid {inicio.get('uid')}, proceso {inicio.get('comm')!r}): "
+                  f"schedstat, stat y status legibles, a {1 / PERIODO_PROC_S:.0f} Hz")
+            motivo = motivo_comm(inicio, objetivo)
+            if motivo is not None:
+                # En L2, aviso visible (condición H3): sus columnas no serían del
+                # proceso medido. En --lectura-proc es PARADA.
+                p(f"   AVISO H7-L2: lector de /proc de {objetivo}: {motivo}: sus columnas de fases.csv no son del "
+                  "proceso medido")
+
+    def parar_sondas(self):
+        """Sondas y controles fuera en cuanto vuelve k6 (el reposo, sin su
+        tráfico). Idempotente."""
+        if self.sondas_paradas:
+            return
+        self.sondas_paradas = True
+        try:
+            if self.controles is not None:
+                self.controles.parar()
+        finally:
+            try:
+                if self.sonda_directa is not None:
+                    self.sonda_directa.parar()
+            finally:
+                if self.sonda_redis is not None:
+                    self.sonda_redis.parar()
+
+    def guardar_psi(self, ticks):
+        """La línea some de cpu.pressure de la API de cada muestra del lector de
+        cgroup (F2.2), en la salida: es la fuente de las columnas de PSI."""
+        lineas = [json.dumps({"t": tk["t"], "some": (tk["c"].get("api") or {}).get("psi")}) for tk in ticks]
+        (self.salida_rep / FICHERO_PSI).write_text("".join(f"{x}\n" for x in lineas), encoding="utf-8", newline="\n")
+
+    def parar(self):
+        if self.parado:
+            return
+        self.parado = True
+        try:
+            self.parar_sondas()
+        finally:
+            for lector in self.lectores:
+                lector.parar()
+
+
+def comprobar_lectura_proc(cpus_k6):
+    """Paso 5 del orden de ejecución de H7-L2 (v3 QA 1), con la pila ya
+    arrancada: un lector externo con cap_drop ALL y otro uid tiene que leer
+    schedstat, stat y status del hilo principal de la API y de Redis. Si no,
+    PARADA: se informa a los revisores antes del control de integración."""
+    p("=== H7-L2: comprobacion de lectura de /proc con lectores externos (cap_drop ALL, uid 65534)")
+    ids = {s: dc("ps", "-q", s).out.strip() for s in ("api", "redis")}
+    for servicio, ident in ids.items():
+        if not PATRON_ID_LARGO.fullmatch(ident):
+            raise Parada(f"no se obtiene el id completo del contenedor de {servicio}: {ident!r}")
+    imagen = leer_imagen(ids["api"], "la API")
+    fallos = []
+    for objetivo, ident in ids.items():
+        nombre = f"{PREFIJO_EFIMEROS}proc_{objetivo}_comprobacion"
+        try:
+            r = ejecutar(orden_lector_proc(nombre, ident, imagen, cpus_k6, 3), timeout=PLAZO_DOCKER_H7_S)
+        except subprocess.TimeoutExpired:
+            raise Parada(f"el lector de /proc de {objetivo} no termina en {PLAZO_DOCKER_H7_S} s") from None
+        finally:
+            ejecutar(["docker", "rm", "-f", nombre], timeout=120)
+        veredicto, texto = evaluar_lectura_proc(r.out.splitlines(), objetivo)
+        p(f"   {objetivo}: {veredicto}: {texto}")
+        if veredicto != "PASA":
+            fallos.append(f"{objetivo}: {texto}")
+    if fallos:
+        raise Parada("la comprobacion de lectura de /proc no pasa (sin ampliar privilegios; se informa a los revisores "
+                     "antes del control de integracion): " + "; ".join(fallos))
+    pasa(True, "los lectores externos de H7-L2 leen schedstat, stat y status de la API y de Redis")
+
+
+def fases_de_repeticion(ej, modo, rep, salida_rep, fases, t0, filas, stats_ruta, k6, t_ini, log_api_completo):
+    """Lee lo necesario y devuelve las filas de fases.csv de la repetición
+    (F2.1). Imprime una línea de información de la fase carga y, en la
+    repetición 1 de L2 con la instrumentación, los controles de F4."""
+    instrumento = usa_instrumento_h7l2(modo, ej.d2)
+    if t0 is None:
+        return filas_fases(rep, fases, None, None, [], [], None, {}, None)
+    arranques_redis = arranques_redis_desde(ej, t_ini)
+    leido = leer_log_api(salida_rep / "log_api.txt") if log_api_completo else None
+    lineas_api = None if leido is None else leido["lineas"]
+    cpu_redis = {}
+    if k6["desfase"] is not None:
+        cpu_redis = {f["nombre"]: cpu_en_ventana([stats_ruta], k6["desfase"], t0 + f["desde_s"], t0 + f["hasta_s"])
+                     .get("redis", {}).get("media") for f in fases}
+    datos = datos_instrumento(salida_rep) if instrumento else None
+    filas_directa = None
+    csv_directa = salida_rep / CARPETA_SONDA_DIRECTA / "k6.csv"
+    if instrumento and csv_directa.is_file():
+        leido_directa = leer_csv_fases(csv_directa)
+        filas_directa = [x for x in leido_directa["filas"] if x["nombre"] == "sonda_directa"]
+        # Las filas ilegibles se publican (condición H5), no se ignoran.
+        p(f"   H7-L2 (informacion), sonda directa: {len(filas_directa)} filas, {leido_directa['ilegibles']} ilegibles "
+          f"{leido_directa['motivos_ilegibles'] or ''}".rstrip())
+    resultado = filas_fases(rep, fases, t0, lineas_api, arranques_redis, filas, filas_directa, cpu_redis, datos)
+    if instrumento:
+        publicar_instrumento(salida_rep, fases, t0, datos, filas_directa, resultado)
+    carga = next(f for f in resultado if f["fase"] == "carga")
+    p(f"   H7-L2 (informacion, fases.csv), fase carga: N={carga['limitador_no_disponible']} pool_agotado="
+      f"{carga['limitador_pool_agotado']} plazo={carga['limitador_plazo']} conexion={carga['limitador_conexion']}; "
+      f"sonda_salud p95 {ms(carga['sonda_salud_p95_ms'])} ms, directa {ms(carga['sonda_directa_p95_ms'])} ms; "
+      f"CPU de Redis {ms(carga['cpu_redis_media'])} %; sonda de Redis {carga['sonda_redis_muestras']} muestras; "
+      f"run_delay del bucle {carga['run_delay_bucle_api_ns']} ns; PSI {carga['psi_api_some_total_us']} us"
+      + (f"; {datos['ilegibles']} lineas ilegibles de los instrumentos" if datos and datos["ilegibles"] else ""))
+    if instrumento and rep == 1:
+        publicar_controles_h7l2(ej, salida_rep, t0, t_ini, lineas_api, datos)
+    return resultado
+
+
+def publicar_instrumento(salida_rep, fases, t0, datos, filas_directa, filas_csv):
+    """Información de los instrumentos (condición H4 y H1): códigos de salida,
+    cobertura por fase y las respuestas de la sonda de Redis que no son NOAUTH
+    ni plazo (si hay alguna "otro", AVISO visible)."""
+    try:
+        estado_directa = json.loads((salida_rep / CARPETA_SONDA_DIRECTA / "estado.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        estado_directa = None
+    codigos = {"proc_api": datos.get("estado_proc_api"), "proc_redis": datos.get("estado_proc_redis"),
+               "sonda_redis": datos.get("estado_sonda_redis"), "sonda_directa": estado_directa}
+    p("   H7-L2 (informacion), codigos de salida: " + ", ".join(
+        f"{n} {'sin dato' if e is None else e.get('codigo')}" for n, e in codigos.items()))
+    fuentes = (("sonda de Redis", datos.get("sonda_redis"), PERIODO_SONDA_REDIS_S),
+               ("lector de /proc de la API", datos.get("proc_api"), PERIODO_PROC_S),
+               ("lector de /proc de Redis", datos.get("proc_redis"), PERIODO_PROC_S),
+               ("PSI de la API", datos.get("psi_api"), PERIODO_LECTOR_S),
+               ("sonda directa (405)", None if filas_directa is None else
+                [(x["inicio"],) for x in filas_directa if x["estado"] == ESPERADO["sonda_salud"]],
+                1 / TASA_SONDA_DIRECTA))
+    for nombre, muestras, periodo in fuentes:
+        if muestras is None:
+            p(f"   H7-L2 (informacion), cobertura de {nombre}: sin dato")
+        else:
+            p(texto_cobertura(nombre, [m[0] for m in muestras], fases, t0, periodo))
+    for objetivo in ("api", "redis"):
+        if datos.get(f"motivo_proc_{objetivo}"):
+            p(f"   AVISO H7-L2: lector de /proc de {objetivo}: {datos[f'motivo_proc_{objetivo}']}: sus columnas de "
+              "fases.csv quedan vacias y no entran en ningun control")
+    for fila in filas_csv:
+        if fila["sonda_redis_otro"] or fila["sonda_redis_conexion"]:
+            texto = (f"sonda de Redis en {fila['fase']}: {fila['sonda_redis_otro']} respuestas que no son NOAUTH y "
+                     f"{fila['sonda_redis_conexion']} fallos de conexion (fuera de la latencia)")
+            p(("   AVISO H7-L2: " if fila["sonda_redis_otro"] else "   H7-L2 (informacion): ") + texto)
+
+
+def publicar_controles_h7l2(ej, salida_rep, t0, t_ini, lineas_api, datos):
+    """Los controles positivos de F4 (F1): ventanas disjuntas, (i) y (ii).
+    Información de H7-L2: si alguno falla, H7-L2 es SIN CONCLUSION; L2 no cambia."""
+    try:
+        ctrl = json.loads((salida_rep / FICHERO_CONTROLES).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        ctrl = None
+    if not isinstance(ctrl, dict):
+        p("   H7-L2, controles de F4: SIN CONCLUSION (sin controles_h7l2.json)")
+        return
+    if ctrl.get("motivos"):
+        p(f"   H7-L2, controles de F4: incidencias al lanzarlos: {ctrl['motivos']}")
+    eventos = [e for e in ej.eventos.copia() if e["t"] >= t_ini]
+    marcas = marcas_control(eventos, ctrl.get("redis_id"), ctrl.get("carga_id"))
+    stats = leer_estadisticas(salida_rep / FICHERO_STATS_CARGA)
+    resultados = {"ventanas": ventanas_control(t0, marcas),
+                  "(i) pausa de Redis": control_pausa(marcas, lineas_api, datos["sonda_redis"]),
+                  "(ii) presion de CPU": control_cpu(marcas, stats, ctrl.get("desfase_carga"), datos["psi_api"],
+                                                     datos["proc_api"], ctrl.get("cpuset_carga"))}
+    for nombre, (veredicto, texto) in resultados.items():
+        p(f"   H7-L2, control de F4 {nombre}: {veredicto}: {texto}")
+    global_ = peor_estado([v for v, _ in resultados.values()])
+    vus = ctrl.get("vus")
+    p(f"   H7-L2, controles de F4 (carga con {vus} VUs): {global_}"
+      + ("" if global_ == "PASA" else " (H7-L2 SIN CONCLUSION por el paso 1; L2 no cambia)"))
+    # Los veredictos también van al fichero (condición QA 2), no solo a la consola.
+    ctrl["resultados"] = {n: {"veredicto": v, "texto": x} for n, (v, x) in resultados.items()}
+    ctrl["veredicto"] = global_
+    (salida_rep / FICHERO_CONTROLES).write_text(json.dumps(ctrl), encoding="utf-8", newline="\n")
+
+
 def ejecutar_repeticion_fases(ej, modo, rep, n_reps):
     """Una repetición de L2, L4, L3 o L3b. L2 y L4: pila nueva (down -v, up).
     L3 y L3b: la pila sigue y la API se recrea entre repeticiones dentro del
@@ -7080,6 +8375,18 @@ def ejecutar_repeticion_fases(ej, modo, rep, n_reps):
             args_red = (["--network", RED_EDGE, "--ip", IP_TRAEFIK] if http_prod
                         else ["--network", f"container:{ej.ids['caddy']}"])
             script = "l3.js" if http_prod else "fases.js"
+            instrumento = None
+            if usa_instrumento_h7l2(modo, ej.d2):
+                # H7-L2 (plan v5, F2): lectores de /proc, sonda de Redis, sonda
+                # directa de /salud y, en la repetición 1, los controles de cal.
+                # Se da de alta en la pila ANTES de iniciar: un fallo a medias
+                # también lo para. El tope es solo de seguridad, como el de la
+                # sonda del login de B: se paran al volver k6.
+                instrumento = InstrumentoH7L2(ej, rep, salida_rep)
+                pila.callback(instrumento.parar)
+                instrumento.iniciar(f"{PREFIJO_EFIMEROS}k6_{nombre}",
+                                    espera + duracion_total(escenarios, humos) + INICIALIZACION_S + GRACEFUL_STOP_S
+                                    + MARGEN_SONDA_LOGIN_B_S)
             sonda = None
             if usa_sonda_login_b(modo, ej.d2):
                 # La sonda del login de B se lanza justo antes de k6 y se da de
@@ -7097,6 +8404,10 @@ def ejecutar_repeticion_fases(ej, modo, rep, n_reps):
                 # y del reposo, para que el reposo de la memoria quede lo más "sin
                 # tráfico" posible (no del todo: PY-17, declarado en D9).
                 sonda.parar()
+            if instrumento is not None:
+                # Lo mismo con las sondas de H7-L2; los lectores de /proc siguen
+                # hasta el final de la repetición (no generan tráfico).
+                instrumento.parar_sondas()
             if "CONTROL_421" in k6["registro"] or "CONTROL_SETUP" in k6["registro"]:
                 # S10: el control de setup() de k6 (Host de produccion hacia la API y, en L3b, la
                 # pagina del denunciante) no se cumple: el montaje no es el de produccion.
@@ -7109,6 +8420,8 @@ def ejecutar_repeticion_fases(ej, modo, rep, n_reps):
             lector_vivo = streamer_vivo(lector)
             registrar_reinicios(ej)
             ticks = lector.copia_ticks()
+            if instrumento is not None:
+                instrumento.guardar_psi(ticks)
             time.sleep(3)
         return analizar_repeticion_fases(ej, modo, rep, salida_rep, salida_k6, k6, fases, frontera, fallos_previos,
                                          stats_ruta, ticks, t_ini, muertos_al_final, lector_vivo, fin_reposo_vm, ips)
@@ -7216,10 +8529,17 @@ def analizar_repeticion_fases(ej, modo, rep, salida_rep, salida_k6, k6, fases, f
             partes[nombre]["detalle"]["cpu_api_m1"] = cpu_m1
             partes[nombre]["detalle"]["huecos_m1"] = huecos_m1
             p(linea_m1_repeticion(rep, nombre, veredictos[nombre], partes[nombre]["detalle"]))
+    # H7-L2 (F2.1): las filas de fases.csv de la repetición, en L2 y L3b.
+    # Información: no tocan ningún veredicto. ejecutar_modo escribe el fichero.
+    filas_csv = []
+    if modo in MODOS_FASES_CSV:
+        filas_csv = fases_de_repeticion(ej, modo, rep, salida_rep, fases, t0, filas, stats_ruta, k6, t_ini,
+                                        log_api_completo)
     # t_ini (el valor final, tras la espera de medianoche) y fin_reposo_vm: el
     # tramo en que el lanzador toca la pila, para la franja de L7 (P-L7).
     return {"modo": modo, "repeticion": rep, "muertes": vig["muertes"], "reinicios": vig["reinicios"], "comun": comun,
-            "partes": partes, "veredictos": veredictos, "t_ini": t_ini, "fin_reposo_vm": fin_reposo_vm}
+            "partes": partes, "veredictos": veredictos, "t_ini": t_ini, "fin_reposo_vm": fin_reposo_vm,
+            "fases": filas_csv}
 
 
 def analizar_l2(filas, datos, t0, fases, insuficientes, salida_rep, vig, k6, lector_vivo, fin_reposo_vm,
@@ -8672,6 +9992,11 @@ def ejecutar_modo(modo, t, datos, salida, cpus_canario, cpus_k6, repeticiones, h
                         hechas.append(ejecutar_repeticion_l6(ej, rep, humo))
                     else:
                         hechas.append(ejecutar_repeticion_fases(ej, modo, rep, repeticiones))
+                        if modo in MODOS_FASES_CSV:
+                            # H7-L2 (F2.1): reescrito tras cada repetición, así
+                            # que una PARADA posterior no se lleva las ya hechas.
+                            # Queda dentro de la salida antes del anti-fuga.
+                            escribir_fases_csv(salida / FICHERO_FASES, [f for h in hechas for f in h["fases"]])
                 # H1: el control final del detector, las lineas ilegibles o la muerte del
                 # stream de eventos son fallos de validez de todas las partes.
                 if not ejecutar_control(ej, "final"):
@@ -8846,6 +10171,9 @@ def main():
     modo.add_argument("--l7", action="store_true", help="inundacion de GET /salud con las victimas de L2 (produccion)")
     modo.add_argument("--d2", action="store_true",
                       help="D2: donde espera el login (una repeticion de L2 con diag_hilos.py como proceso de la API)")
+    modo.add_argument("--lectura-proc", action="store_true",
+                      help="H7-L2, paso 5: comprueba que los lectores externos (cap_drop ALL, otro uid) leen "
+                           "schedstat, stat y status de la API y de Redis")
     analizador.add_argument("--t", type=float, help="t en segundos de la primera congelacion (obligatorio con --l1, "
                                                     "--l2, --pico, --l3, --l3b, --l7 y --d2; salvo en --l1 debe ser "
                                                     "0.0196)")
@@ -8947,6 +10275,11 @@ def main():
         if argumentos.hash:
             arrancar(("api",), canario)
             medir_hash(salida)
+        elif argumentos.lectura_proc:
+            # Solo la API (y sus dependencias, Redis entre ellas): los lectores
+            # van en el cpuset de k6, como en la medida.
+            arrancar(("api",), canario)
+            comprobar_lectura_proc(",".join(str(c) for c in k6))
         elif modo_nuevo is not None:
             ejecutar_modo(modo_nuevo, argumentos.t, datos, salida, canario, k6, argumentos.repeticiones,
                           humo=argumentos.humo, d2=argumentos.d2)
