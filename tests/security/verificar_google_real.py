@@ -148,13 +148,19 @@ class Parada(Exception):
 
 
 def p(texto=""):
+    # Un salto de línea o un retorno de carro dentro de texto no puede crear
+    # otra línea en el log: el filtro del CI publica línea a línea (K5c).
+    texto = texto.replace("\r", "\\r").replace("\n", "\\n")
     print(texto, flush=True)
     lineas_salida.append(texto)
 
 
 def solo_terminal(texto=""):
-    """Para lo que no debe quedar en el fichero de salida (la URL con el
-    client_id)."""
+    # Para lo que no debe quedar en el fichero de salida (la URL con el client_id).
+    # Es la única función, además de p(), que puede llamar a print() (K5c).
+    # Un salto de línea o un retorno de carro dentro de texto no puede crear
+    # otra línea en el log: el filtro del CI publica línea a línea (K5c).
+    texto = texto.replace("\r", "\\r").replace("\n", "\\n")
     print(texto, flush=True)
 
 
@@ -182,7 +188,12 @@ def sinc(texto):
 def negativo(nombre, cond, control_ok, detalle=""):
     """Prueba negativa con control: si el control falla, SIN CONCLUSION."""
     if not control_ok:
-        sinc(f"{nombre}: el control positivo fallo {detalle}".rstrip())
+        # El detalle va en una línea sangrada aparte, como en pasa(): el
+        # filtro del CI publica la línea SIN CONCLUSION y el detalle puede
+        # arrastrar la salida de una orden (tests/security/ejecutar_ci.py).
+        sinc(f"{nombre}: el control positivo fallo")
+        if detalle:
+            p(f"   {detalle}")
         return
     pasa(cond, nombre)
     if not cond and detalle:
@@ -202,7 +213,9 @@ def cliente(peticiones):
     try:
         return json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        raise Parada(f"el cliente no devolvio resultado: {r.err.strip()[-400:]!r}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        raise Parada("el cliente no devolvio resultado") from None
 
 
 def logs_broker():
@@ -226,12 +239,18 @@ def seccion_a():
     p("=== a) el broker real con Google configurado")
     r = dc("build", "broker")
     if r.rc != 0:
-        raise Parada(f"no se construye la imagen del broker: {r.todo.strip()[-500:]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.todo.strip()[-500:]!r}")
+        raise Parada("no se construye la imagen del broker")
     r = dc("up", "-d", "--wait", "--wait-timeout", "60", "broker")
     p(f"up -d --wait broker -> codigo {r.rc}")
     registro = logs_broker()
     if r.rc != 0:
-        raise Parada(f"no arranca el broker: {r.todo.strip()[-500:]} {registro[-500:]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.todo.strip()[-500:]!r}")
+        # El log del broker, con !r y sangrado: la PARADA lleva solo literal (K5a).
+        p(f"   {registro[-500:]!r}")
+        raise Parada("no arranca el broker")
     # Sin este literal, el broker tiene Google sin configurar o con otra
     # redirect_uri: el resto no mediría nada.
     if LOG_ACTIVADO not in registro:
@@ -436,8 +455,9 @@ def main():
             terminar_con_parada()
     r = dc("config", "--quiet")
     if r.rc != 0:
-        p("PARADA: docker compose config falla (genere los secretos con scripts/generar_secretos.py): "
-          f"{r.err.strip()[:300]}")
+        p("PARADA: docker compose config falla (genere los secretos con scripts/generar_secretos.py)")
+        # La salida de la orden va aparte, sangrada y con !r: el filtro del CI no la publica (K5).
+        p(f"   {r.err.strip()[:300]!r}")
         terminar_con_parada()
     TEMPORAL = pathlib.Path(tempfile.mkdtemp(prefix="canario_googlereal_"))
     (TEMPORAL / "cliente.py").write_text(CLIENTE, encoding="utf-8", newline="\n")
@@ -453,7 +473,10 @@ def main():
         p(f"PARADA: {parada}")
     except Exception:  # noqa: BLE001 - error inesperado del propio test: se informa y se limpia
         parada = "error inesperado en el test"
-        p("ERROR INESPERADO:\n" + traceback.format_exc())
+        # La cabecera sola, para que el filtro la publique; la traza, con !r
+        # y sangrada en otra línea que no se publica (K5c).
+        p("ERROR INESPERADO:")
+        p(f"   {traceback.format_exc()!r}")
     finally:
         if parada is not None:
             dc("down", "-v", "--rmi", "local")

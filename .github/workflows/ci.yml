@@ -1,0 +1,434 @@
+# CI de Canario: un job por batería, sin matriz (el resultado agregado de una
+# matriz en needs no está documentado), y veredicto como único check requerido.
+# Todo lo que se ejecuta pasa por tests/security/ejecutar_ci.py, que manda la
+# salida completa a un fichero del runner y publica solo lo filtrado: el log de
+# un repositorio público lo puede leer cualquiera. La lista blanca de lo que
+# puede aparecer en este fichero la comprueba tests/security/verificar_ci.py.
+# Sin secretos de GitHub, sin artefactos, sin caché y sin CD.
+name: ci
+
+# pull_request sin filtros: un filtro de rutas o de ramas dejaría un PR sin
+# veredicto. Nunca pull_request_target ni workflow_run, que corren con el
+# token del repositorio base.
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+  schedule:
+    - cron: '17 6 * * 1'
+
+# Sin permisos por defecto; cada job pide solo lectura del contenido.
+permissions: {}
+
+# Un push nuevo al mismo PR o rama cancela el run anterior: ahorra minutos y
+# descargas de Docker Hub.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  workflows:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: ImageOS e ImageVersion
+        run: |
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          test -n "$ImageVersion"
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: verificar_ci
+        run: python3 tests/security/verificar_ci.py
+      - name: autoprueba de ejecutar_ci
+        run: python3 tests/security/ejecutar_ci.py autoprueba
+
+  ruff:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: ImageOS e ImageVersion
+        run: |
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          test -n "$ImageVersion"
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: ruff
+        run: python3 tests/security/ejecutar_ci.py ruff
+
+  vitest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: ImageOS e ImageVersion
+        run: |
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          test -n "$ImageVersion"
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: vitest
+        run: python3 tests/security/ejecutar_ci.py vitest
+
+  # C5: los COPY del contexto llevan --chmod, y en modo hostil las imágenes de
+  # la API y del proxy tienen que dar el stat literal, después de un control
+  # temporal con un Dockerfile propio.
+  c5:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: ImageOS e ImageVersion
+        run: |
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          test -n "$ImageVersion"
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: c5
+        run: python3 tests/security/ejecutar_ci.py c5
+
+  arranque:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: ImageOS e ImageVersion
+        run: |
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          test -n "$ImageVersion"
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: bateria
+        run: python3 tests/security/ejecutar_ci.py bateria arranque
+
+  copias:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: ImageOS e ImageVersion
+        run: |
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          test -n "$ImageVersion"
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: bateria
+        run: python3 tests/security/ejecutar_ci.py bateria copias
+
+  denuncia:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: ImageOS e ImageVersion
+        run: |
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          test -n "$ImageVersion"
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: bateria
+        run: python3 tests/security/ejecutar_ci.py bateria denuncia
+
+  despliegue:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: ImageOS e ImageVersion
+        run: |
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          test -n "$ImageVersion"
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: bateria
+        run: python3 tests/security/ejecutar_ci.py bateria despliegue
+
+  escaneos:
+    # gitleaks recorre la historia entera: con un clon superficial no ve nada.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: ImageOS e ImageVersion
+        run: |
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          test -n "$ImageVersion"
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: bateria
+        run: python3 tests/security/ejecutar_ci.py bateria escaneos
+
+  esqueleto:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: ImageOS e ImageVersion
+        run: |
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          test -n "$ImageVersion"
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: bateria
+        run: python3 tests/security/ejecutar_ci.py bateria esqueleto
+
+  esquema:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: ImageOS e ImageVersion
+        run: |
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          test -n "$ImageVersion"
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: bateria
+        run: python3 tests/security/ejecutar_ci.py bateria esquema
+
+  externo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: ImageOS e ImageVersion
+        run: |
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          test -n "$ImageVersion"
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: bateria
+        run: python3 tests/security/ejecutar_ci.py bateria externo
+
+  inyeccion:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: ImageOS e ImageVersion
+        run: |
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          test -n "$ImageVersion"
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: bateria
+        run: python3 tests/security/ejecutar_ci.py bateria inyeccion
+
+  login_externo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: ImageOS e ImageVersion
+        run: |
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          test -n "$ImageVersion"
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: bateria
+        run: python3 tests/security/ejecutar_ci.py bateria login_externo
+
+  personal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - name: ImageOS e ImageVersion
+        run: |
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          test -n "$ImageVersion"
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: bateria
+        run: python3 tests/security/ejecutar_ci.py bateria personal
+
+  registro:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: ImageOS e ImageVersion
+        run: |
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          test -n "$ImageVersion"
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: bateria
+        run: python3 tests/security/ejecutar_ci.py bateria registro
+
+  sesion:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: ImageOS e ImageVersion
+        run: |
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          test -n "$ImageVersion"
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: bateria
+        run: python3 tests/security/ejecutar_ci.py bateria sesion
+
+  spa:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - name: ImageOS e ImageVersion
+        run: |
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          test -n "$ImageVersion"
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: bateria
+        run: python3 tests/security/ejecutar_ci.py bateria spa
+
+  unitarios:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: ImageOS e ImageVersion
+        run: |
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          test -n "$ImageVersion"
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: bateria
+        run: python3 tests/security/ejecutar_ci.py bateria unitarios
+
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: ImageOS e ImageVersion
+        run: |
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          test -n "$ImageVersion"
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: bateria
+        run: python3 tests/security/ejecutar_ci.py bateria web
+
+  funcionales:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - name: ImageOS e ImageVersion
+        run: |
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          test -n "$ImageVersion"
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: funcionales
+        run: python3 tests/security/ejecutar_ci.py funcionales
+
+  # veredicto corre siempre (if: always()) y falla salvo que los 21 jobs den
+  # success: un job cancelado, saltado o fallido lo pone en rojo. Es la única
+  # excepción a "sin expresiones en env", con el orden fijo de R.
+  veredicto:
+    if: always()
+    needs:
+      - workflows
+      - ruff
+      - vitest
+      - c5
+      - arranque
+      - copias
+      - denuncia
+      - despliegue
+      - escaneos
+      - esqueleto
+      - esquema
+      - externo
+      - inyeccion
+      - login_externo
+      - personal
+      - registro
+      - sesion
+      - spa
+      - unitarios
+      - web
+      - funcionales
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: ImageOS e ImageVersion
+        run: |
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          test -n "$ImageVersion"
+      - name: veredicto
+        env:
+          R: ${{ needs.workflows.result }},${{ needs.ruff.result }},${{ needs.vitest.result }},${{ needs.c5.result }},${{ needs.arranque.result }},${{ needs.copias.result }},${{ needs.denuncia.result }},${{ needs.despliegue.result }},${{ needs.escaneos.result }},${{ needs.esqueleto.result }},${{ needs.esquema.result }},${{ needs.externo.result }},${{ needs.inyeccion.result }},${{ needs.login_externo.result }},${{ needs.personal.result }},${{ needs.registro.result }},${{ needs.sesion.result }},${{ needs.spa.result }},${{ needs.unitarios.result }},${{ needs.web.result }},${{ needs.funcionales.result }}
+        run: test "$R" = "success,success,success,success,success,success,success,success,success,success,success,success,success,success,success,success,success,success,success,success,success"

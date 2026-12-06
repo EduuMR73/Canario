@@ -85,10 +85,12 @@ import http.server
 import importlib.util
 import io
 import json
+import os
 import pathlib
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -99,6 +101,27 @@ import traceback
 import urllib.parse
 
 RAIZ = pathlib.Path.cwd()
+
+# C1: fija y comprueba con stat los modos de lo que se monta en los
+# contenedores (tests/security/modos_montaje.py). Se carga desde la ruta de
+# este mismo fichero, y no con un import normal, para que funcione también con
+# python -I (que no añade el directorio del script a sys.path) y no dependa del
+# directorio actual. Se enlaza por atributo, no por import. Si la ruta es un
+# enlace simbólico o no es un fichero normal, se para: se ejecutaría código de
+# otro sitio.
+_RUTA_MODOS = pathlib.Path(__file__).resolve().parent / "modos_montaje.py"
+try:
+    _MODO_RUTA_MODOS = os.lstat(_RUTA_MODOS).st_mode
+except OSError:
+    _MODO_RUTA_MODOS = 0
+if not stat.S_ISREG(_MODO_RUTA_MODOS):
+    # Aún no existe p(): SystemExit escribe el mensaje en stderr, que
+    # ejecutar_ci.py junta con stdout, y sale con 1 (K5c).
+    raise SystemExit("PARADA: modos_montaje.py no existe o no es un fichero normal")
+_espec = importlib.util.spec_from_file_location("modos_montaje", _RUTA_MODOS)
+_modulo = importlib.util.module_from_spec(_espec)
+_espec.loader.exec_module(_modulo)
+fijar_modos = _modulo.fijar_modos
 PROYECTO = "canario_copias"
 SALIDA = pathlib.Path(tempfile.gettempdir()) / "verificacion_copias.txt"
 COPIAS = RAIZ / "despliegue" / "copias.py"
@@ -200,6 +223,9 @@ class Parada(Exception):
 
 
 def p(texto=""):
+    # Un salto de línea o un retorno de carro dentro de texto no puede crear
+    # otra línea en el log: el filtro del CI publica línea a línea (K5c).
+    texto = texto.replace("\r", "\\r").replace("\n", "\\n")
     print(texto, flush=True)
     lineas_salida.append(texto)
 
@@ -224,7 +250,12 @@ def sinc(texto):
 def negativo(nombre, cond, control_ok, detalle=""):
     """Prueba negativa con control: si el control falla, SIN CONCLUSION."""
     if not control_ok:
-        sinc(f"{nombre}: el control positivo fallo {detalle}".rstrip())
+        # El detalle va en una línea sangrada aparte, como en pasa(): el
+        # filtro del CI publica la línea SIN CONCLUSION y el detalle puede
+        # arrastrar la salida de una orden (tests/security/ejecutar_ci.py).
+        sinc(f"{nombre}: el control positivo fallo")
+        if detalle:
+            p(f"   {detalle}")
         return
     pasa(cond, nombre)
     if not cond and detalle:
@@ -276,10 +307,15 @@ class ServidorB2:
     de los eventos, con su cuerpo). Registra todo."""
 
     def __init__(self, capacidades=("writeFiles",), buckets=1, prefijo=None, clave=B2_CLAVE, latido_estado=200,
-                 subida_estado=None, sha1_confirmado=None):
+                 subida_estado=None, sha1_confirmado=None, retraso_autorizar=0):
         self.capacidades, self.buckets, self.prefijo = list(capacidades), buckets, prefijo
         self.clave, self.latido_estado = clave, latido_estado
         self.subida_estado, self.sha1_confirmado = subida_estado, sha1_confirmado
+        # Segundos que espera b2_authorize_account antes de responder (solo esa
+        # ruta). Con más que el presupuesto, el presupuesto se agota siempre en
+        # la autorización (despliegue/copias.py, autorizar_b2), sea cual sea la
+        # velocidad del anfitrión. Con 0, el servidor responde al momento.
+        self.retraso_autorizar = retraso_autorizar
         self.peticiones = []    # (metodo, ruta sin consulta)
         self.subidas = []       # {"nombre", "cuerpo", "cabeceras"}
         self.latidos = []       # latido de la base: "ok" | "fail"
@@ -318,6 +354,10 @@ class ServidorB2:
                     lista.append("fail" if fallo else "ok")
                     return self.responder(servidor.latido_estado, b"OK", "text/plain")
                 if metodo == "GET" and ruta == "/b2api/v4/b2_authorize_account":
+                    # ThreadingHTTPServer: mientras esta petición duerme, otro
+                    # hilo atiende el /fail del latido.
+                    if servidor.retraso_autorizar:
+                        time.sleep(servidor.retraso_autorizar)
                     esperado = "Basic " + base64.b64encode(f"{B2_ID}:{servidor.clave}".encode()).decode()
                     servidor.autorizaciones.append(cab.get("authorization") == esperado)
                     if cab.get("authorization") != esperado:
@@ -403,6 +443,8 @@ def correr(orden, servidor, bd=None, api=None, cursor=None, temporal=None, age=A
 
 
 def descifrar(cifrado, clave):
+    # C1: modos de las claves age de la prueba, que age lee montadas en /claves.
+    fijar_modos([CLAVES])
     return ejecutar(["docker", "run", "--rm", "-i", "--network", "none", "--read-only", "--cap-drop", "ALL",
                      "--security-opt", "no-new-privileges", "--mount",
                      f"type=bind,src={CLAVES},dst=/claves,readonly", "--entrypoint", "age", IMG_HERR,
@@ -484,7 +526,9 @@ def escribir_compose():
     solo_roles.mkdir()
     (TEMPORAL / "copia").mkdir()
     # Copia de 01_roles.sh: la instancia de restauración solo tiene los roles.
-    shutil.copyfile(RAIZ / "db" / "init" / "01_roles.sh", solo_roles / "01_roles.sh")
+    # copy2 y no copyfile: conserva el modo (100755 en git), así C1 lo deja en
+    # 0o755 como el original y el entrypoint de PostgreSQL lo trata igual.
+    shutil.copy2(RAIZ / "db" / "init" / "01_roles.sh", solo_roles / "01_roles.sh")
     compose = {
         "name": PROYECTO,
         "services": {
@@ -506,7 +550,9 @@ def construir_imagenes():
     r = ejecutar(["docker", "build", "-t", IMG_PG, str(RAIZ / "db")])
     p(f"docker build {IMG_PG} -> codigo {r.rc}")
     if r.rc != 0:
-        raise Parada(f"no se construye la imagen de postgres: {r.todo.strip()[-400:]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.todo.strip()[-400:]!r}")
+        raise Parada("no se construye la imagen de postgres")
     dockerfile = f"""FROM {IMG_PG}
 USER root
 ADD --checksum=sha256:{AGE_SHA256} {AGE_URL} /tmp/age.tar.gz
@@ -520,7 +566,9 @@ USER 70:70
     r = ejecutar(["docker", "build", "-t", IMG_HERR, str(contexto)])
     p(f"docker build {IMG_HERR} (age v1.3.2 con ADD --checksum) -> codigo {r.rc}")
     if r.rc != 0:
-        raise Parada(f"no se construye la imagen con age (sin red, o el sha256 no coincide): {r.todo.strip()[-400:]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.todo.strip()[-400:]!r}")
+        raise Parada("no se construye la imagen con age (sin red, o el sha256 no coincide)")
 
 
 def generar_claves():
@@ -531,10 +579,14 @@ def generar_claves():
     for nombre in ("principal", "respaldo", "otra"):
         r = ejecutar(["docker", "run", "--rm", "--network", "none", "--entrypoint", "age-keygen", IMG_HERR, "-pq"])
         if r.rc != 0 or "AGE-SECRET-KEY-PQ-1" not in r.out:
-            raise Parada(f"age-keygen -pq no genera una clave poscuantica: {r.err.strip()[-300:]}")
+            # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+            p(f"   {r.err.strip()[-300:]!r}")
+            raise Parada("age-keygen -pq no genera una clave poscuantica")
         (CLAVES / f"{nombre}.key").write_text(r.out, encoding="ascii", newline="\n")
         m = re.search(r"public key: (age1pq1[a-z0-9]+)", r.out)
         if m is None:
+            # C1: modos de las claves age recién escritas, que age-keygen lee montadas en /claves.
+            fijar_modos([CLAVES])
             y = ejecutar(["docker", "run", "--rm", "--network", "none", "--mount",
                           f"type=bind,src={CLAVES},dst=/claves,readonly", "--entrypoint", "age-keygen",
                           IMG_HERR, "-y", f"/claves/{nombre}.key"])
@@ -574,7 +626,9 @@ INSERT INTO canal.registro_auditoria (empresa_id, actor, accion, objeto_id) VALU
     ('{EMPRESA_B}', 'sistema', 'crear_denuncia', '{DENUNCIA_B}');
 """
     r = psql("bd", sql)
-    pasa(r.rc == 0 and "ERROR" not in r.err, f"a) datos sembrados en la base de la prueba {r.err.strip()[:300]}")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[:300]!r}")
+    pasa(r.rc == 0 and "ERROR" not in r.err, "a) datos sembrados en la base de la prueba")
     return r.rc == 0
 
 
@@ -648,10 +702,15 @@ def comprobar_socket(servicio):
 # ---------------------------------------------------------------------------
 def seccion_a():
     p("=== a) copia, descifrado y restauracion con solo 01_roles.sh")
+    # C1: modos de db/ (pg_hba.conf e init/) y de los secretos propios de la
+    # prueba que compose monta en bd y bd_vacia.
+    fijar_modos([RAIZ / "db", TEMPORAL / "secretos"])
     r = dc("up", "-d", "bd", "bd_vacia")
     p(f"up -d bd bd_vacia -> codigo {r.rc}")
     if r.rc != 0:
-        raise Parada(f"no arrancan las bases: {r.todo.strip()[-400:]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.todo.strip()[-400:]!r}")
+        raise Parada("no arrancan las bases")
     for servicio in ("bd", "bd_vacia"):
         IDS[servicio] = dc("ps", "-q", servicio).out.strip()
         if esperar_sano(IDS[servicio]) != "healthy":
@@ -664,14 +723,18 @@ def seccion_a():
     servidor = ServidorB2()
     r = correr("base", servidor, bd=IDS["bd"])
     control_copia = r.rc == 0 and len(servidor.subidas) == 1
-    pasa(control_copia, f"a) copias.py base con datos: codigo {r.rc} y una subida {r.err.strip()[-300:]}")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[-300:]!r}")
+    pasa(control_copia, f"a) copias.py base con datos: codigo {r.rc} y una subida")
     CONTROLES["servidor_a"] = servidor
     if not control_copia:
         raise Parada("sin copia subida no se puede seguir con a)")
     cifrado = servidor.subidas[0]["cuerpo"]
     CONTROLES["cifrado_a"] = cifrado
     miembros, r = abrir_tar(cifrado)
-    pasa(miembros is not None, f"a) la clave principal descifra la copia {r.err.strip()[:200]}")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[:200]!r}")
+    pasa(miembros is not None, "a) la clave principal descifra la copia")
     if miembros is None:
         raise Parada("no se descifra la copia con la clave principal")
     pasa(sorted(miembros) == ["manifiesto.json", "volcado.dump"], f"a) el tar lleva exactamente manifiesto.json y volcado.dump ({sorted(miembros)})")
@@ -695,10 +758,15 @@ def seccion_a():
     # Restauración en una instancia nueva con solo 01_roles.sh. El volcado
     # descifrado va a un fichero que la instancia monta en solo lectura.
     (TEMPORAL / "copia" / "volcado.dump").write_bytes(dump)
+    # C1: modos de solo_roles/ y de copia/ (con el volcado recién escrito), que
+    # monta la instancia de restauración; db/ y secretos/ no cambiaron.
+    fijar_modos([TEMPORAL / "solo_roles", TEMPORAL / "copia"])
     r = dc("up", "-d", "restauracion")
     IDS["restauracion"] = dc("ps", "-q", "restauracion").out.strip()
     if r.rc != 0 or esperar_sano(IDS["restauracion"]) != "healthy":
-        raise Parada(f"no arranca la instancia de restauracion: {r.todo.strip()[-300:]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.todo.strip()[-300:]!r}")
+        raise Parada("no arranca la instancia de restauracion")
     comprobar_socket("restauracion")
     antes = psql("restauracion", "select count(*) from pg_database where datname = 'canario';").out.strip()
     p(f"instancia de restauracion con solo los roles: base canario existe={antes}")
@@ -715,7 +783,9 @@ def seccion_a():
         if r.rc == 0 or "being accessed by other users" not in r.err:
             break
         time.sleep(2)
-    pasa(r.rc == 0, f"a) pg_restore --create --clean --if-exists --exit-on-error termina con 0 {r.err.strip()[-400:]}")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[-400:]!r}")
+    pasa(r.rc == 0, "a) pg_restore --create --clean --if-exists --exit-on-error termina con 0")
     if r.rc != 0:
         raise Parada("la restauracion falla")
 
@@ -756,7 +826,9 @@ def seccion_b_c():
     r = descifrar(cifrado, "otra.key")
     negativo("c) una clave age equivocada no descifra (codigo distinto de 0 y ninguna salida)",
              r.rc != 0 and not r.out_b, control is not None, f"codigo {r.rc} salida {len(r.out_b)} bytes")
-    pasa(r.rc != 0 and "no identity matched" in r.err, f"c) age dice que ninguna identidad encaja ({r.err.strip()[:150]})")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[:150]!r}")
+    pasa(r.rc != 0 and "no identity matched" in r.err, "c) age dice que ninguna identidad encaja")
 
 
 def seccion_d():
@@ -765,10 +837,12 @@ def seccion_d():
     r = correr("base", servidor, bd=IDS["bd_vacia"])
     control = len(CONTROLES["servidor_a"].subidas) == 1 and es_reciente(CONTROLES["servidor_a"].subidas[0]["nombre"], "base")
     nombres = [s["nombre"] for s in servidor.subidas]
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[-200:]!r}")
     negativo(f"d) base vacia: falla con el codigo {RC_BASE}, sube SOLO a cuarentena/ (nada a base/) y hace /fail",
              r.rc == RC_BASE and len(nombres) == 1 and es_reciente(nombres[0], "cuarentena")
              and servidor.latidos == ["fail"] and "cuarentena/" in r.err,
-             control, f"codigo {r.rc} subidas {nombres} latidos {servidor.latidos} {r.err.strip()[-200:]}")
+             control, f"codigo {r.rc} subidas {nombres} latidos {servidor.latidos}")
     if len(servidor.subidas) == 1:
         miembros, _ = abrir_tar(servidor.subidas[0]["cuerpo"])
         manifiesto = json.loads(miembros["manifiesto.json"]) if miembros else {}
@@ -819,9 +893,11 @@ def seccion_e():
     for texto, opciones in variantes:
         sv = ServidorB2(**opciones)
         r = correr("base", sv, bd=IDS["bd"])
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-200:]!r}")
         negativo(f"e) clave {texto}: el script se niega (codigo {RC_CLAVE}), sin subir nada y con /fail",
                  r.rc == RC_CLAVE and not sv.subidas and sv.latidos == ["fail"], control,
-                 f"codigo {r.rc} subidas {len(sv.subidas)} {r.err.strip()[-200:]}")
+                 f"codigo {r.rc} subidas {len(sv.subidas)}")
 
     sv = ServidorB2(clave="otra-clave-distinta")
     r = correr("base", sv, bd=IDS["bd"])
@@ -843,17 +919,21 @@ def seccion_f():
     ejecutar(["docker", "stop", IDS["bd"]])
     sv = ServidorB2()
     r = correr("base", sv, bd=IDS["bd"])
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[-200:]!r}")
     negativo(f"f) contenedor de la base parado: codigo {RC_PROCESO}, sin subir y con /fail, sin latido de exito",
              r.rc == RC_PROCESO and not sv.subidas and sv.latidos == ["fail"], control,
-             f"codigo {r.rc} subidas {len(sv.subidas)} latidos {sv.latidos} {r.err.strip()[-200:]}")
+             f"codigo {r.rc} subidas {len(sv.subidas)} latidos {sv.latidos}")
     ejecutar(["docker", "start", IDS["bd"]])
     pasa(esperar_sano(IDS["bd"]) == "healthy", "f) la base vuelve a estar healthy tras la prueba")
     # f2: age falla (el ultimo proceso de la tuberia).
     sv = ServidorB2()
     r = correr("base", sv, bd=IDS["bd"], age=f"docker run --rm -i --entrypoint false {IMG_HERR}")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[-200:]!r}")
     negativo(f"f) age que falla: codigo {RC_PROCESO}, sin subir y con /fail, sin latido de exito",
              r.rc == RC_PROCESO and not sv.subidas and sv.latidos == ["fail"] and "age falla" in r.err, control,
-             f"codigo {r.rc} subidas {len(sv.subidas)} latidos {sv.latidos} {r.err.strip()[-200:]}")
+             f"codigo {r.rc} subidas {len(sv.subidas)} latidos {sv.latidos}")
     # Control reforzado: la misma llamada sin fallos sube y hace el latido de exito.
     sv = ServidorB2()
     r = correr("base", sv, bd=IDS["bd"])
@@ -896,10 +976,12 @@ def seccion_i():
     pasa(control_rota, "i) control: manipular el actor de la fila 2 rompe la cadena en la secuencia 2 (verificar_cadena_auditoria = 2)")
     pasa(restaurada, "i) control: restaurado el actor, la cadena vuelve a estar intacta (NULL)")
     nombres = [s["nombre"] for s in sv.subidas]
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[-200:]!r}")
     negativo(f"i) cadena rota: codigo {RC_BASE}, sube SOLO a cuarentena/ y hace /fail con el motivo",
              r.rc == RC_BASE and len(nombres) == 1 and es_reciente(nombres[0], "cuarentena") and sv.latidos == ["fail"]
              and b"cadena_rota_en=2" in sv.pings[-1]["cuerpo"] and b"ID-ARCHIVO-1" in sv.pings[-1]["cuerpo"],
-             control_rota and control_ok, f"codigo {r.rc} subidas {nombres} latidos {sv.latidos} {r.err.strip()[-200:]}")
+             control_rota and control_ok, f"codigo {r.rc} subidas {nombres} latidos {sv.latidos}")
     if len(sv.subidas) == 1 and control_rota:
         miembros, _ = abrir_tar(sv.subidas[0]["cuerpo"])
         manifiesto = json.loads(miembros["manifiesto.json"]) if miembros else {}
@@ -912,7 +994,9 @@ def destinatario_clasico():
     r = ejecutar(["docker", "run", "--rm", "--network", "none", "--entrypoint", "age-keygen", IMG_HERR])
     m = re.search(r"(age1(?!pq1)[a-z0-9]{50,})", r.out)
     if r.rc != 0 or m is None:
-        raise Parada(f"age-keygen (clasica) no da un destinatario age1...: {r.err.strip()[-200:]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-200:]!r}")
+        raise Parada("age-keygen (clasica) no da un destinatario age1...")
     return m.group(1)
 
 
@@ -933,45 +1017,61 @@ def seccion_j():
         fichero.write_text("\n".join(lineas) + "\n", encoding="ascii", newline="\n")
         sv = ServidorB2()
         r = correr("base", sv, bd=IDS["bd"], destinatarios=fichero)
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-200:]!r}")
         negativo(f"j) destinatarios {nombre}: codigo {RC_CONFIG}, ni una peticion a B2 y nada subido",
                  r.rc == RC_CONFIG and "dos destinatarios" in r.err and not sv.peticiones and not sv.subidas,
-                 control, f"codigo {r.rc} {r.err.strip()[-200:]}")
+                 control, f"codigo {r.rc}")
 
     # Bucket distinto del esperado (la configuracion dice otro).
     sv = ServidorB2()
     r = correr("base", sv, bd=IDS["bd"], bucket_id="BUCKET-OTRO")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[-200:]!r}")
     negativo(f"j) clave de un bucket distinto del esperado: codigo {RC_CLAVE}, sin subir y con /fail",
              r.rc == RC_CLAVE and "bucket distinto" in r.err and not sv.subidas and sv.latidos == ["fail"],
-             control, f"codigo {r.rc} subidas {len(sv.subidas)} {r.err.strip()[-200:]}")
+             control, f"codigo {r.rc} subidas {len(sv.subidas)}")
 
     # Subida con 500 repetido: se reintenta INTENTOS_SUBIDA (3, literal) veces y falla.
     sv = ServidorB2(subida_estado=500)
     r = correr("base", sv, bd=IDS["bd"])
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[-200:]!r}")
     negativo(f"j) subida que devuelve 500 repetido: tres intentos, codigo {RC_SUBIDA}, nada subido y /fail",
              r.rc == RC_SUBIDA and sv.intentos_subida == 3 and not sv.subidas and sv.latidos == ["fail"]
-             and "HTTP 500" in r.err, control, f"codigo {r.rc} intentos {sv.intentos_subida} {r.err.strip()[-200:]}")
+             and "HTTP 500" in r.err, control, f"codigo {r.rc} intentos {sv.intentos_subida}")
 
     # B2 confirma otro SHA1 que el enviado.
     sv = ServidorB2(sha1_confirmado="0" * 40)
     r = correr("base", sv, bd=IDS["bd"])
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[-200:]!r}")
     negativo(f"j) B2 confirma otro SHA1: codigo {RC_SUBIDA}, sin latido de exito y con /fail",
              r.rc == RC_SUBIDA and "distinta" in r.err and sv.latidos == ["fail"], control,
-             f"codigo {r.rc} latidos {sv.latidos} {r.err.strip()[-200:]}")
+             f"codigo {r.rc} latidos {sv.latidos}")
 
-    # Presupuesto de tiempo agotado (1 s, imposible para docker exec + pg_dump + age).
-    sv = ServidorB2()
+    # Presupuesto de tiempo agotado: 1 s de presupuesto y b2_authorize_account,
+    # la primera operación (despliegue/copias.py, hacer_base), tarda 3. Así se
+    # agota siempre en el mismo sitio, sin depender de lo rápido que sea el
+    # anfitrión. La rama de docker exec fuera de presupuesto (copias.py:287)
+    # queda sin probar aquí: es un hueco declarado, asignado a la oleada 2.
+    sv = ServidorB2(retraso_autorizar=3)
     r = correr("base", sv, bd=IDS["bd"], presupuesto=1)
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[-200:]!r}")
     negativo(f"j) presupuesto de tiempo agotado: codigo {RC_TIEMPO}, nada subido y /fail con el motivo",
              r.rc == RC_TIEMPO and "presupuesto" in r.err and not sv.subidas and sv.latidos == ["fail"]
              and b"presupuesto" in sv.pings[-1]["cuerpo"], control,
-             f"codigo {r.rc} subidas {len(sv.subidas)} latidos {sv.latidos} {r.err.strip()[-200:]}")
+             f"codigo {r.rc} subidas {len(sv.subidas)} latidos {sv.latidos}")
 
     # Argumentos no validos: codigo 2 antes de tocar nada.
     for texto, extra in (("un presupuesto de 0", ["base", "--presupuesto", "0"]), ("una orden desconocida", ["otra"])):
         r = ejecutar([sys.executable, "-I", str(COPIAS), *extra])
         SALIDAS_SCRIPT.append(r.todo)
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-200:]!r}")
         negativo(f"j) argumentos no validos ({texto}): codigo {RC_ARGUMENTOS}", r.rc == RC_ARGUMENTOS, control,
-                 f"codigo {r.rc} {r.err.strip()[-200:]}")
+                 f"codigo {r.rc}")
 
     # https obligatorio y abridor sin file://, con el modulo cargado desde aqui.
     spec = importlib.util.spec_from_file_location("copias_bajo_prueba", COPIAS)
@@ -1025,7 +1125,9 @@ def crear_api_falsa(nombre, opciones_log=()):
                   "--log-driver", "json-file", *opciones_log, "--entrypoint", "sh", IMG_HERR, "-c",
                   "mkfifo /tmp/f && while true; do while read -r l; do echo \"$l\" >&2; done < /tmp/f; done"])
     if r.rc != 0:
-        raise Parada(f"no arranca la API falsa: {r.todo.strip()[-300:]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.todo.strip()[-300:]!r}")
+        raise Parada("no arranca la API falsa")
     for _ in range(50):
         if ejecutar(["docker", "exec", nombre, "test", "-p", "/tmp/f"]).rc == 0:
             return
@@ -1037,14 +1139,18 @@ def escribir_log(nombre, lineas):
     r = ejecutar(["docker", "exec", "-i", nombre, "sh", "-c", "cat > /tmp/f"],
                  entrada=("\n".join(lineas) + "\n").encode("utf-8"), timeout=120)
     if r.rc != 0:
-        raise Parada(f"no se escribe en el log de la API falsa: {r.todo.strip()[-200:]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.todo.strip()[-200:]!r}")
+        raise Parada("no se escribe en el log de la API falsa")
     time.sleep(1)
 
 
 def mensajes_de(cifrado):
     miembros, r = abrir_tar(cifrado)
     if miembros is None:
-        raise Parada(f"no se descifra la copia de eventos: {r.err.strip()[-200:]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-200:]!r}")
+        raise Parada("no se descifra la copia de eventos")
     return [l.split(" ", 1)[1] for l in miembros["eventos.log"].decode("utf-8").splitlines()], miembros
 
 
@@ -1067,7 +1173,9 @@ def seccion_g():
     escribir_log(api, [EV_REDACCION, EV_NO_PERMITIDO, EV_EN_MEDIO, EV_OTRO_LOGGER, EV_NO_VERAZ])
     r1 = correr("eventos", sv, api=api, cursor=cursor)
     control = r1.rc == 0 and len(sv.subidas) == 1
-    pasa(control, f"g) primera exportacion: codigo {r1.rc} y una subida {r1.err.strip()[-200:]}")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r1.err.strip()[-200:]!r}")
+    pasa(control, f"g) primera exportacion: codigo {r1.rc} y una subida")
     if not control:
         return
     pasa(re.fullmatch(r"eventos/\d{8}T\d{6}Z\.age", sv.subidas[0]["nombre"]) is not None,
@@ -1104,10 +1212,12 @@ def seccion_g():
         malo.write_text(texto, encoding="ascii", newline="")
         svm = ServidorB2()
         rm = correr("eventos", svm, api=api, cursor=malo)
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {rm.err.strip()[-200:]!r}")
         negativo(f"g) un cursor {nombre}: codigo {RC_ERROR}, falla de forma visible, no sube nada y hace /fail",
                  rm.rc == RC_ERROR and esperado in rm.err and not svm.subidas and svm.latidos_eventos == ["fail"]
                  and malo.read_text(encoding="ascii") == texto,
-                 r3.rc == 0, f"codigo {rm.rc} {rm.err.strip()[-200:]}")
+                 r3.rc == 0, f"codigo {rm.rc}")
 
     # Hueco: contenedor con rotacion minima; tras fijar el cursor se escriben
     # muchas lineas y el log se come las anteriores.
@@ -1127,9 +1237,11 @@ def seccion_g():
     hueco_fichero.unlink(missing_ok=True)  # "reconocerlo": borrar el fichero del hueco
     rd = correr("eventos", sv2, api=api2, cursor=cursor2)
     control_hueco = ra.rc == 0 and rd.rc == 0 and existia
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {rb.err.strip()[-200:]!r}")
     negativo(f"g) una rotacion que se come lineas: codigo {RC_HUECO}, avisa del HUECO y sube lo que habia",
              rb.rc == RC_HUECO and "HUECO" in rb.err and subidas_antes_control == 2, control_hueco,
-             f"codigo {rb.rc} subidas {subidas_antes_control} {rb.err.strip()[-200:]}")
+             f"codigo {rb.rc} subidas {subidas_antes_control}")
     negativo(f"g) el hueco persiste hasta reconocerlo: la ejecucion siguiente sigue con el codigo {RC_HUECO} y sigue subiendo lo nuevo",
              rc_.rc == RC_HUECO and "sin reconocer" in rc_.err and len(sv2.subidas) == 3, control_hueco,
              f"codigo {rc_.rc} subidas {len(sv2.subidas)}")
@@ -1156,10 +1268,12 @@ def seccion_g():
     nueva = EV_REDACCION.replace("tramos=0+4", "tramos=7+7")
     escribir_log(api5, [nueva])
     r5b = correr("eventos", sv5, api=api5, cursor=cursor5)
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r5b.err.strip()[-300:]!r}")
     negativo("g) API recreada: NO hay HUECO (codigo 0), si el aviso 'contenedor_nuevo', y se exporta todo el log nuevo",
              r5a.rc == 0 and r5b.rc == 0 and "HUECO" not in r5b.todo and "EVENTO contenedor_nuevo" in r5b.err
              and len(sv5.subidas) == 2 and not (TEMPORAL / "cursor5.hueco").exists(),
-             rb.rc == RC_HUECO and "HUECO" in rb.err, f"codigos {r5a.rc} {r5b.rc} {r5b.err.strip()[-300:]}")
+             rb.rc == RC_HUECO and "HUECO" in rb.err, f"codigos {r5a.rc} {r5b.rc}")
     if len(sv5.subidas) == 2:
         mensajes5, miembros5 = mensajes_de(sv5.subidas[1]["cuerpo"])
         manifiesto5 = json.loads(miembros5["manifiesto.json"])
@@ -1339,7 +1453,10 @@ def main():
         p(f"PARADA: {parada}")
     except Exception:  # noqa: BLE001 - error inesperado del propio test: se informa y se limpia
         parada = "error inesperado en el test"
-        p("ERROR INESPERADO:\n" + traceback.format_exc())
+        # La cabecera sola, para que el filtro la publique; la traza, con !r
+        # y sangrada en otra línea que no se publica (K5c).
+        p("ERROR INESPERADO:")
+        p(f"   {traceback.format_exc()!r}")
     finally:
         limpiar()
     if parada is not None:

@@ -75,9 +75,12 @@ Solo usa la biblioteca estándar.
 """
 import concurrent.futures
 import hashlib
+import importlib.util
 import json
+import os
 import pathlib
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -86,6 +89,27 @@ import traceback
 import uuid
 
 RAIZ = pathlib.Path.cwd()
+
+# C1: fija y comprueba con stat los modos de lo que se monta en los
+# contenedores (tests/security/modos_montaje.py). Se carga desde la ruta de
+# este mismo fichero, y no con un import normal, para que funcione también con
+# python -I (que no añade el directorio del script a sys.path) y no dependa del
+# directorio actual. Se enlaza por atributo, no por import. Si la ruta es un
+# enlace simbólico o no es un fichero normal, se para: se ejecutaría código de
+# otro sitio.
+_RUTA_MODOS = pathlib.Path(__file__).resolve().parent / "modos_montaje.py"
+try:
+    _MODO_RUTA_MODOS = os.lstat(_RUTA_MODOS).st_mode
+except OSError:
+    _MODO_RUTA_MODOS = 0
+if not stat.S_ISREG(_MODO_RUTA_MODOS):
+    # Aún no existe p(): SystemExit escribe el mensaje en stderr, que
+    # ejecutar_ci.py junta con stdout, y sale con 1 (K5c).
+    raise SystemExit("PARADA: modos_montaje.py no existe o no es un fichero normal")
+_espec = importlib.util.spec_from_file_location("modos_montaje", _RUTA_MODOS)
+_modulo = importlib.util.module_from_spec(_espec)
+_espec.loader.exec_module(_modulo)
+fijar_modos = _modulo.fijar_modos
 PROYECTO = "canario_esquema"
 SALIDA = pathlib.Path(tempfile.gettempdir()) / "verificacion_esquema.txt"
 BASE = ["docker", "compose", "-p", PROYECTO, "-f", "docker-compose.yml"]
@@ -597,6 +621,9 @@ class Parada(Exception):
 
 
 def p(texto=""):
+    # Un salto de línea o un retorno de carro dentro de texto no puede crear
+    # otra línea en el log: el filtro del CI publica línea a línea (K5c).
+    texto = texto.replace("\r", "\\r").replace("\n", "\\n")
     print(texto, flush=True)
     lineas_salida.append(texto)
 
@@ -703,13 +730,18 @@ ESTADO_GIT_ARRANQUE = None
 
 def seccion_a():
     p("=== a) arranque")
+    # C1: modos de db/ (pg_hba.conf e init/) y de los secretos de postgres
+    # (secrets/ solo se comprueba).
+    fijar_modos([RAIZ / "db", RAIZ / "secrets"], excluir=("secrets",))
     r = dc("up", "-d", "--build", "--wait", "postgres")
-    p(f"up -d --build --wait postgres -> codigo {r.rc}\n{r.todo.strip()}")
+    p(f"up -d --build --wait postgres -> codigo {r.rc}")
+    p(f"   {r.todo.strip()!r}")
     pasa(r.rc == 0, "a) up -d --build --wait postgres termina con codigo 0")
     registro = dc("logs", "--no-log-prefix", "postgres").todo
     if r.rc != 0:
         p("--- log completo de postgres ---")
-        p(registro)
+        # Con !r y sangrado: la salida no puede formar una línea publicable (K5d).
+        p(f"   {registro!r}")
         raise Parada("el SQL no se aplico o el servicio no llego a healthy")
     for fichero in ("02_esquema.sql", "03_funciones.sql", "04_supresion.sql", "05_redaccion.sql"):
         pasa(f"running /docker-entrypoint-initdb.d/{fichero}" in registro,
@@ -1052,7 +1084,11 @@ def seccion_f():
                 "RESET ROLE;\n"
                 "select (proacl is not null)::text || '|' || (select count(*) from aclexplode(proacl) a where a.grantee = 0) "
                 "from pg_proc where proname = 'prueba_privilegios' and pronamespace = 'canal'::regnamespace;")
-        pasa(valor(r) == "true|0" and sin_error(r), f"f) una funcion nueva de migrador nace sin EXECUTE para PUBLIC ({valor(r)}) {r.err.strip()[:200]}")
+        # El motivo y el código en la línea de resultado; el stderr, en una
+        # línea sangrada aparte, que el filtro del CI no publica.
+        pasa(valor(r) == "true|0" and sin_error(r), f"f) una funcion nueva de migrador nace sin EXECUTE para PUBLIC ({valor(r)}) (codigo {r.rc})")
+        if r.err.strip():
+            p(f"   {r.err.strip()[:200]!r}")
     finally:
         sup("DROP FUNCTION IF EXISTS canal.prueba_privilegios();")
 
@@ -1094,14 +1130,22 @@ INSERT INTO canal.mensaje (empresa_id, denuncia_id, autor, contenido_cifrado, ve
     ('{EMPRESA_B}', '{DEN_B1}', 'denunciante', {BYTES_FALSOS}, 1);
 """
     r = dc(*PSQL[:-4], "-v", "ON_ERROR_STOP=1", "-f", "-", entrada=sql.encode())
-    pasa(sin_error(r), f"g) fixture insertado como superusuario {r.err.strip()[:300]}")
+    # El motivo y el código en la línea de resultado; el stderr, en una
+    # línea sangrada aparte, que el filtro del CI no publica.
+    pasa(sin_error(r), f"g) fixture insertado como superusuario (codigo {r.rc})")
+    if r.err.strip():
+        p(f"   {r.err.strip()[:300]!r}")
     for empresa, rol_ctx in ((EMPRESA_A, "A"), (EMPRESA_B, "B")):
         r = app(f"INSERT INTO canal.registro_auditoria (empresa_id, actor, accion, objeto_id) VALUES "
                 f"('{empresa}', 'sistema', 'crear_denuncia', '{DEN_A1 if rol_ctx == 'A' else DEN_B1}');"
                 + (f"\nINSERT INTO canal.registro_auditoria (empresa_id, actor, accion, objeto_id) VALUES "
                    f"('{empresa}', 'sistema', 'asignar_denuncia', '{DEN_A1}');" if rol_ctx == "A" else ""),
                 ctx=empresa)
-        pasa(sin_error(r), f"g) auditoria del fixture insertada como aplicacion con contexto {rol_ctx} {r.err.strip()[:200]}")
+        # El motivo y el código en la línea de resultado; el stderr, en una
+        # línea sangrada aparte, que el filtro del CI no publica.
+        pasa(sin_error(r), f"g) auditoria del fixture insertada como aplicacion con contexto {rol_ctx} (codigo {r.rc})")
+        if r.err.strip():
+            p(f"   {r.err.strip()[:200]!r}")
     r = sup("select count(*) from canal.denuncia;")
     pasa(valor(r) == "4", f"g) superusuario sin filtro ve {valor(r)} denuncias (esperado 4)")
     for nombre, ctx in (("A", EMPRESA_A), ("B", EMPRESA_B)):
@@ -1183,15 +1227,21 @@ def seccion_j():
     sql = "SET ROLE aplicacion;\n" + tx(EMPRESA_A, "tx1") + tx(None, "tx2") + tx(EMPRESA_B, "tx3") + tx(None, "tx4")
     r = sup(sql)
     real = r.lineas()
-    pasa(sin_error(r), f"j) la sesion no da errores {r.err.strip()[:200]}")
+    # El motivo y el código en la línea de resultado; el stderr, en una
+    # línea sangrada aparte, que el filtro del CI no publica.
+    pasa(sin_error(r), f"j) la sesion no da errores (codigo {r.rc})")
+    if r.err.strip():
+        p(f"   {r.err.strip()[:200]!r}")
     pasa("tx1|2" in real and "tx2|0" in real and "tx3|2" in real and "tx4|0" in real,
          f"j) tx1 con A=2, tx2 sin fijar=0, tx3 con B=2, tx4 sin fijar=0 ({real})")
     pasa(f"tx3ids|{DEN_B1},{DEN_B2}" in real, "j) en tx3 las filas son las de B (ids de B)")
     pasa(not any(l.startswith("tx2ids|") and l != "tx2ids|" for l in real) and not any(l.startswith("tx4ids|") and l != "tx4ids|" for l in real),
          "j) tx2 y tx4 no devuelven ningun id")
     r = app("select count(*) from canal.denuncia;", ctx="esto-no-es-un-uuid")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[:120]!r}")
     pasa("invalid input syntax for type uuid" in r.err and not r.lineas(),
-         f"j) contexto no uuid: falla visible con 'invalid input syntax for type uuid' y sin filas ({r.err.strip()[:120]!r})")
+         "j) contexto no uuid: falla visible con 'invalid input syntax for type uuid' y sin filas")
 
 
 def normalizar_uuid(texto):
@@ -1228,7 +1278,8 @@ def seccion_k():
         pasa("row-level security" in existente.err and "row-level security" in nuevo.err and a == b,
              "k1) INSERT con empresa_id = B: el email existente en B y uno nuevo dan el mismo error 'row-level security'")
         if a != b or "row-level security" not in a:
-            p(f"   existente: {a.strip()!r}\n   nuevo:     {b.strip()!r}")
+            p(f"   existente: {a.strip()!r}")
+            p(f"   nuevo:     {b.strip()!r}")
     # k2: mensajes con denuncia ajena frente a inexistente. El error lo da
     # canal.preparar_mensaje(), antes que la clave foránea, y tiene que ser el
     # mismo en los dos casos.
@@ -1244,7 +1295,8 @@ def seccion_k():
         pasa(TEXTO_MENSAJE_SIN_DENUNCIA in a and a == b,
              f"k2) mensaje con denuncia de B y con uuid aleatorio: mismo error {TEXTO_MENSAJE_SIN_DENUNCIA!r}")
         if a != b:
-            p(f"   ajena:       {a.strip()!r}\n   inexistente: {b.strip()!r}")
+            p(f"   ajena:       {a.strip()!r}")
+            p(f"   inexistente: {b.strip()!r}")
     # k2 bis: denuncia.asignada_a
     def denuncia(asignada):
         return f"insert into canal.denuncia (empresa_id, contenido_cifrado, version_clave, asignada_a) values ('{EMPRESA_A}', {BYTES_FALSOS}, 1, '{asignada}');"
@@ -1258,7 +1310,8 @@ def seccion_k():
         pasa("violates foreign key constraint" in a and a == b,
              "k2) asignada_a de B y uuid aleatorio: mismo error de clave foranea")
         if a != b:
-            p(f"   ajena:       {a.strip()!r}\n   inexistente: {b.strip()!r}")
+            p(f"   ajena:       {a.strip()!r}")
+            p(f"   inexistente: {b.strip()!r}")
 
 
 def seccion_l():
@@ -1422,18 +1475,30 @@ def seccion_ie():
              en_a(vincular(INSTR_A, "google", SUB_A)), "identidad_externa_una_por_identidad", sin_error(ctl))
     r = en_a(f"update canal.identidad_externa set revocada = true where usuario_id = '{ADMIN_A}';\n"
              + vincular(INSTR_A, "google", SUB_A))
-    pasa(sin_error(r), f"ie4) revocada la de ADMIN_A, INSTR_A puede vincular esa identidad {r.err.strip()[:200]}")
+    # El motivo y el código en la línea de resultado; el stderr, en una
+    # línea sangrada aparte, que el filtro del CI no publica.
+    pasa(sin_error(r), f"ie4) revocada la de ADMIN_A, INSTR_A puede vincular esa identidad (codigo {r.rc})")
+    if r.err.strip():
+        p(f"   {r.err.strip()[:200]!r}")
     # ie5) Una cuenta tiene como mucho una identidad vigente por proveedor.
     #      Control: la misma cuenta con el otro proveedor.
     ctl_github = en_a(vincular(ADMIN_A, "github", "75" * 32))
-    pasa(sin_error(ctl_github), f"ie5) control: ADMIN_A vincula ademas una de GitHub {ctl_github.err.strip()[:200]}")
+    # El motivo y el código en la línea de resultado; el stderr, en una
+    # línea sangrada aparte, que el filtro del CI no publica.
+    pasa(sin_error(ctl_github), f"ie5) control: ADMIN_A vincula ademas una de GitHub (codigo {ctl_github.rc})")
+    if ctl_github.err.strip():
+        p(f"   {ctl_github.err.strip()[:200]!r}")
     negativo("ie5) una segunda identidad de Google para ADMIN_A",
              en_a(vincular(ADMIN_A, "google", "75" * 32)), "identidad_externa_una_por_cuenta", sin_error(ctl_github))
     # ie6) El mismo HMAC en otra empresa no choca: el indice lleva la empresa,
     #      y un "duplicate key" revelaria que la identidad existe en A.
     r = app("\\set VERBOSITY verbose\n" + vincular(INSTR_B, "google", SUB_A, EMPRESA_B), ctx=EMPRESA_B,
             final="ROLLBACK")
-    pasa(sin_error(r), f"ie6) en B se vincula el mismo sub_hmac que tiene A, sin 'duplicate key' {r.err.strip()[:200]}")
+    # El motivo y el código en la línea de resultado; el stderr, en una
+    # línea sangrada aparte, que el filtro del CI no publica.
+    pasa(sin_error(r), f"ie6) en B se vincula el mismo sub_hmac que tiene A, sin 'duplicate key' (codigo {r.rc})")
+    if r.err.strip():
+        p(f"   {r.err.strip()[:200]!r}")
     # ie7) Proveedor de la lista cerrada y HMAC de 32 bytes exactos. Control:
     #      el INSERT de ie1 (google, 32 bytes).
     negativo("ie7) proveedor fuera de la lista", en_a(vincular(INSTR_A, "facebook", "76" * 32)),
@@ -1452,7 +1517,8 @@ def seccion_ie():
         pasa("violates foreign key constraint" in a and a == b,
              "ie8) cuenta de B y uuid aleatorio: mismo error de clave foranea")
         if a != b:
-            p(f"   ajena:       {a.strip()!r}\n   inexistente: {b.strip()!r}")
+            p(f"   ajena:       {a.strip()!r}")
+            p(f"   inexistente: {b.strip()!r}")
 
 
 def cliente_red(sql, rol="aplicacion", base="canario", requerir=None):
@@ -1463,6 +1529,8 @@ def cliente_red(sql, rol="aplicacion", base="canario", requerir=None):
     """
     ruta = (RAIZ / "secrets" / f"contrasena_{rol}.txt").resolve()
     entorno = ["-e", "PGCONNECT_TIMEOUT=5"] + (["-e", f"PGREQUIREAUTH={requerir}"] if requerir else [])
+    # C1: se monta un fichero de secrets/; solo se comprueba su modo con stat.
+    fijar_modos([RAIZ / "secrets"], excluir=("secrets",))
     return ejecutar([
         "docker", "run", "--rm", "-i", "--network", f"{PROYECTO}_data", *entorno,
         "--mount", f"type=bind,source={ruta},target=/s,readonly",
@@ -1485,7 +1553,8 @@ def cliente_literal(usuario, sql, contrasena="x"):
 def seccion_m():
     p("=== m) login real como aplicacion por red")
     r = cliente_red("show search_path;\nselect current_setting('is_superuser');\nselect count(*) from denuncia;\nSET ROLE migrador;\nSET ROLE postgres;\n")
-    p(f"salida: {r.lineas()}\nerrores: {r.err.strip()[:400]!r}")
+    p(f"salida: {r.lineas()}")
+    p(f"errores: {r.err.strip()[:400]!r}")
     pasa(r.lineas()[:1] == ["pg_catalog, canal"], "m) show search_path = 'pg_catalog, canal'")
     pasa(r.lineas()[1:2] == ["off"], "m) is_superuser = off")
     control = valor(sup("select count(*) from canal.denuncia;"))
@@ -1657,8 +1726,10 @@ insert into canal.mensaje (empresa_id, denuncia_id, secuencia, autor, contenido_
 insert into canal.mensaje (empresa_id, denuncia_id, autor, contenido_cifrado, version_clave) values ('{EMPRESA_A}', '{DEN_A3}', 'denunciante', {BYTES_FALSOS}, 1) returning secuencia;
 """
     r = app(cuerpo, ctx=EMPRESA_A, final="ROLLBACK")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[:200]!r}")
     pasa(sin_error(r) and r.lineas() == ["1", "2", "3", "4", "1"],
-         f"n) secuencias 1, 2, 3 en A2; la de 99 se ignora (4); la primera de otra denuncia es 1 ({r.lineas()}) {r.err.strip()[:200]}")
+         f"n) secuencias 1, 2, 3 en A2; la de 99 se ignora (4); la primera de otra denuncia es 1 ({r.lineas()})")
 
     def mensaje(autor, autor_id):
         columnas = "empresa_id, denuncia_id, autor, contenido_cifrado, version_clave" + (", autor_id" if autor_id else "")
@@ -1760,7 +1831,9 @@ def seccion_o():
     accion_original = antes[1][5]
     ins = lambda accion: f"insert into canal.registro_auditoria (empresa_id, actor, accion) values ('{EMPRESA_A}', 'prueba', '{accion}') returning secuencia;"
     r = app(ins("a1") + "\n" + ins("a2") + "\n" + ins("a3"), ctx=EMPRESA_A)
-    pasa(r.lineas() == ["3", "4", "5"], f"o) tres INSERT continuan la secuencia sin huecos ({r.lineas()}) {r.err.strip()[:200]}")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[:200]!r}")
+    pasa(r.lineas() == ["3", "4", "5"], f"o) tres INSERT continuan la secuencia sin huecos ({r.lineas()})")
     r = app(f"insert into canal.registro_auditoria (empresa_id, secuencia, fecha, actor, accion, hash) values "
             f"('{EMPRESA_A}', 999, '2001-01-01', 'prueba', 'falsificada', '\\x00') "
             "returning secuencia, fecha = (now() at time zone 'Europe/Madrid')::date, hash <> '\\x00'::bytea;", ctx=EMPRESA_A)
@@ -1851,7 +1924,9 @@ def seccion_z():
     for tabla in ("denuncia", "mensaje"):
         datos = filas.get(tabla)
         if not datos or len(datos) != 3 or not sin_error(r):
-            sinc(f"z) {tabla}: no se pudo insertar la fila de prueba: {r.err.strip()[:300]!r}")
+            # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+            p(f"   {r.err.strip()[:300]!r}")
+            sinc(f"z) {tabla}: no se pudo insertar la fila de prueba")
             continue
         fecha, dia_sesion, dia_madrid = datos
         negativo_valor(f"z) la fecha del {tabla} es el dia de Madrid: ignora la fecha del INSERT y la zona "
@@ -1885,7 +1960,9 @@ ROLLBACK;
     for tabla in ("denuncia", "mensaje", "auditoria"):
         datos = filas.get(tabla)
         if not datos or len(datos) != 3:
-            sinc(f"z) {tabla}: no se pudo insertar con la zona de control: {r.err.strip()[:300]!r}")
+            # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+            p(f"   {r.err.strip()[:300]!r}")
+            sinc(f"z) {tabla}: no se pudo insertar con la zona de control")
             continue
         fecha, dia_zona, dia_madrid = datos
         negativo_valor(f"z) {tabla}: con la empresa en {zona}, la fecha es el dia de esa zona y no el de Madrid "
@@ -1928,7 +2005,12 @@ def seccion_p():
         futuros = [pool.submit(insertar_tres, EMPRESA_A, i) for i in range(6)]
         futuros += [pool.submit(insertar_tres, EMPRESA_B, 10 + i) for i in range(3)]
         resultados = [f.result() for f in futuros]
-    pasa(all(sin_error(x) for x in resultados), "p1) los 9 hilos terminan sin errores " + " ".join(x.err.strip()[:100] for x in resultados if not sin_error(x)))
+    pasa(all(sin_error(x) for x in resultados), "p1) los 9 hilos terminan sin errores")
+    # Los errores de los hilos van con !r en una línea sangrada: en la línea
+    # PASA/FALLA los publicaría el filtro del CI (K5a).
+    errores_hilos = [x.err.strip()[:100] for x in resultados if not sin_error(x)]
+    if errores_hilos:
+        p(f"   {errores_hilos!r}")
     for empresa, nombre, antes, nuevos in ((EMPRESA_A, "A", antes_a, 18), (EMPRESA_B, "B", antes_b, 9)):
         filas = filas_auditoria(empresa)
         secuencias = [int(f[0]) for f in filas]
@@ -1954,11 +2036,16 @@ def seccion_p():
     try:
         t2, t3 = float(valor(r2)), float(valor(r3))
     except ValueError:
-        sinc(f"p2) no se pudieron leer los tiempos: sesion2={r2.todo.strip()[:150]!r} sesion3={r3.todo.strip()[:150]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r2.todo.strip()[:150]!r}")
+        p(f"   {r3.todo.strip()[:150]!r}")
+        sinc("p2) no se pudieron leer los tiempos:")
         return
     p(f"   tiempos medidos: sesion 2 (misma empresa) = {t2} s; sesion 3 (otra empresa) = {t3} s")
     if not sin_error(r1):
-        sinc(f"p2) la sesion larga fallo: {r1.err.strip()[:200]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r1.err.strip()[:200]!r}")
+        sinc("p2) la sesion larga fallo")
     elif t2 >= 1.0 and t3 < 0.5:
         pasa(True, "p2) el INSERT de la misma empresa espera >= 1,0 s y el de otra empresa tarda < 0,5 s")
     else:
@@ -2011,7 +2098,9 @@ def seccion_y():
     r = sup(f"insert into canal.denuncia (empresa_id, id, contenido_cifrado, version_clave) "
             f"values ('{EMPRESA_A}', '{den}', {BYTES_FALSOS}, 1);")
     if not sin_error(r):
-        sinc(f"y1) no se pudo crear la denuncia de prueba: {r.err.strip()[:200]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:200]!r}")
+        sinc("y1) no se pudo crear la denuncia de prueba")
         return
     contexto = f"BEGIN;\nSELECT set_config('app.empresa_id', '{EMPRESA_A}', true) \\gset\n"
 
@@ -2034,7 +2123,9 @@ def seccion_y():
         r_personal = futuro_personal.result()
         r_denunciante = futuro_denunciante.result() if futuro_denunciante else None
     if r_denunciante is None:
-        sinc(f"y1) la sesion del personal no llego a su espera: {r_personal.err.strip()[:300]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r_personal.err.strip()[:300]!r}")
+        sinc("y1) la sesion del personal no llego a su espera")
     else:
         control = "visto|true" in r_personal.lineas() and "personal|1" in r_personal.lineas()
         p(f"   personal: {r_personal.lineas()} {r_personal.err.strip()[:200]!r}")
@@ -2085,7 +2176,9 @@ def seccion_y():
              "\\! sleep 6\nROLLBACK;\n")
     medida, sesion = con_sesion_abierta("y_ajena", ajena, "idle in transaction (aborted)")
     if medida is None:
-        sinc(f"y2) la sesion de A no quedo abierta tras el error: {sesion.err.strip()[:300]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {sesion.err.strip()[:300]!r}")
+        sinc("y2) la sesion de A no quedo abierta tras el error")
         return
     negativo_valor("y2) la sesion de A recibe el rechazo de la denuncia ajena",
                    TEXTO_MENSAJE_SIN_DENUNCIA in sesion.err, control)
@@ -2203,7 +2296,9 @@ def seccion_qp():
     # prueba nada.
     antes = exec_healthcheck(orden)
     if antes.rc != 0:
-        sinc(f"qp) el Test sin cambiar PGDATA no da 0 antes (codigo {antes.rc}): {antes.err.strip()[:300]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {antes.err.strip()[:300]!r}")
+        sinc(f"qp) el Test sin cambiar PGDATA no da 0 antes (codigo {antes.rc})")
         return
     pasa(True, "qp) control: el Test sin cambiar PGDATA da 0 (antes)")
     # Directorio propio en /tmp (tmpfs escribible por el uid 70). El prefijo fijo
@@ -2252,7 +2347,9 @@ def seccion_qp():
     pasa(resto.rc == 0, f"qp) el directorio simulado {directorio} se ha borrado")
     despues = exec_healthcheck(orden)
     if despues.rc != 0:
-        sinc(f"qp) el Test sin cambiar PGDATA no da 0 despues (codigo {despues.rc}): {despues.err.strip()[:300]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {despues.err.strip()[:300]!r}")
+        sinc(f"qp) el Test sin cambiar PGDATA no da 0 despues (codigo {despues.rc})")
     else:
         pasa(True, "qp) control: el Test sin cambiar PGDATA da 0 (despues)")
 
@@ -2289,7 +2386,9 @@ def seccion_qd():
             IMAGEN, "postgres", "-c", "listen_addresses=*",
         ])
         if r.rc != 0:
-            sinc(f"qd) no se pudo arrancar el contenedor desechable: {r.err.strip()[:300]!r}")
+            # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+            p(f"   {r.err.strip()[:300]!r}")
+            sinc("qd) no se pudo arrancar el contenedor desechable")
             return
         # Servidor REAL listo: línea 6 "*" y estado "ready". El temporal de la
         # inicialización también llega a "ready", pero con la línea 6 vacía.
@@ -2306,7 +2405,9 @@ def seccion_qd():
             time.sleep(1)
         if not listo:
             sinc("qd) el servidor real del contenedor desechable no llego a 'ready' con la linea 6 '*'")
-            p(ejecutar(["docker", "logs", nombre]).todo[-1500:])
+            registro_contenedor = ejecutar(["docker", "logs", nombre])
+            # Con !r y sangrada: el log no puede formar una línea que el filtro publique (K5b).
+            p(f"   {registro_contenedor.todo[-1500:]!r}")
             return
         # Sesión que queda abierta: sin ella, la parada "smart" terminaría enseguida.
         ejecutar(["docker", "exec", "-d", nombre, "psql", "-U", "postgres", "-d", "postgres", "-X", "-q",
@@ -2327,7 +2428,9 @@ def seccion_qd():
         # bloqueado hasta su plazo, porque la sesión abierta impide terminar.
         parada = ejecutar(["docker", "exec", nombre, "pg_ctl", "stop", "-m", "smart", "-W"])
         if parada.rc != 0:
-            sinc(f"qd) pg_ctl stop -m smart -W fallo (codigo {parada.rc}): {parada.todo.strip()[:300]!r}")
+            # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+            p(f"   {parada.todo.strip()[:300]!r}")
+            sinc(f"qd) pg_ctl stop -m smart -W fallo (codigo {parada.rc})")
             return
         parando = False
         for _ in range(30):
@@ -2352,7 +2455,9 @@ def seccion_qd():
         else:
             sinc(f"qd) el control positivo fallo: stopping={parando}, healthcheck anterior rc={viejo.rc}, "
                  f"FATAL antes={previos}, despues={tras_viejo}")
-            p(ejecutar(["docker", "logs", nombre]).todo[-1500:])
+            registro_contenedor = ejecutar(["docker", "logs", nombre])
+            # Con !r y sangrada: el log no puede formar una línea que el filtro publique (K5b).
+            p(f"   {registro_contenedor.todo[-1500:]!r}")
             return
         # Healthcheck NUEVO, leido del compose, durante la misma parada.
         r_nuevo = ejecutar(["docker", "exec", nombre, "sh", "-c", nuevo])
@@ -2409,7 +2514,9 @@ def seccion_u():
     def contar():
         return valor(sup("select count(*) from canal.busqueda_seguimiento;"))
     ctl = registrar(HMAC1, DEN_A1, EMPRESA_A)
-    pasa(sin_error(ctl), f"u) control: registrar_codigo(hmac1, A1) con contexto A funciona {ctl.err.strip()[:200]}")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {ctl.err.strip()[:200]!r}")
+    pasa(sin_error(ctl), "u) control: registrar_codigo(hmac1, A1) con contexto A funciona")
     r = app(f"select * from canal.buscar_codigo({bytea_hex(HMAC1)});")
     pasa(r.lineas() == [f"{EMPRESA_A}|{DEN_A1}"], f"u) buscar_codigo(hmac1) sin contexto devuelve (A, A1) ({r.lineas()})")
     ctl_propia = registrar(HMAC2, DEN_A2, EMPRESA_A, final="ROLLBACK")
@@ -2423,7 +2530,8 @@ def seccion_u():
         a, b = normalizar_uuid(ajena.err), normalizar_uuid(inexistente.err)
         pasa("violates foreign key constraint" in a and a == b, "u) denuncia de B y uuid aleatorio: mismo error de clave foranea")
         if a != b:
-            p(f"   ajena:       {a.strip()!r}\n   inexistente: {b.strip()!r}")
+            p(f"   ajena:       {a.strip()!r}")
+            p(f"   inexistente: {b.strip()!r}")
     antes = contar()
     sin_ctx = registrar(HMAC3, DEN_A2, SIN)
     vacio = registrar(HMAC3, DEN_A2, "")
@@ -2522,7 +2630,9 @@ def seccion_v():
         return sup(f"BEGIN;\n{preparacion}SET ROLE propietario_funciones;\n{insercion}\nROLLBACK;\n")
     control = prueba_s2("")
     control_s2 = sin_error(control) and re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", valor(control)) is not None
-    pasa(control_s2, f"v) suposicion 2, control: propietario_funciones inserta en empresa y recibe el id ({valor(control)!r}) {control.err.strip()[:200]}")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {control.err.strip()[:200]!r}")
+    pasa(control_s2, f"v) suposicion 2, control: propietario_funciones inserta en empresa y recibe el id ({valor(control)!r})")
     negativo("v) suposicion 2: sin la politica empresa_select_definidor el INSERT ... RETURNING falla",
              prueba_s2("DROP POLICY empresa_select_definidor ON canal.empresa;\n"), "row-level security", control_s2)
     negativo("v) suposicion 2: sin SELECT sobre empresa(id) el INSERT ... RETURNING falla",
@@ -2621,7 +2731,9 @@ COMMIT;
 """
     r = dc(*PSQL[:-4], "-v", "ON_ERROR_STOP=1", "-f", "-", entrada=sql.encode())
     if not sin_error(r):
-        sinc(f"su) no se pudieron preparar los datos de prueba: {r.err.strip()[:300]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:300]!r}")
+        sinc("su) no se pudieron preparar los datos de prueba")
         return
     r = sup("select count(*) from pg_trigger where not tgisinternal and tgenabled <> 'O' "
             "and tgrelid in ('canal.denuncia'::regclass, 'canal.mensaje'::regclass);")
@@ -2643,7 +2755,9 @@ COMMIT;
     #      devolveria cero filas en silencio.
     r = plataforma(contar)
     control = sin_error(r) and valor(r) == "8"
-    pasa(control, f"su1) contar_denuncias_caducadas como plataforma = {valor(r)!r} (esperado 8) {r.err.strip()[:200]}")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[:200]!r}")
+    pasa(control, f"su1) contar_denuncias_caducadas como plataforma = {valor(r)!r} (esperado 8)")
     negativo("su1) aplicacion no puede ejecutar suprimir_denuncias_caducadas",
              app("select * from canal.suprimir_denuncias_caducadas(1);"),
              "permission denied for function suprimir_denuncias_caducadas", control)
@@ -2715,8 +2829,11 @@ COMMIT;
             siguen = sesion_en("su_confirma", abiertas) and sesion_en("su_deshace", abiertas)
         r_confirma, r_deshace = f_confirma.result(), f_deshace.result()
     if not listas:
-        sinc(f"su3) las sesiones del personal no quedaron abiertas: {r_confirma.err.strip()[:200]!r} "
-             f"{r_deshace.err.strip()[:200]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r_confirma.err.strip()[:200]!r}")
+        p(f"   {r_deshace.err.strip()[:200]!r}")
+        sinc("su3) las sesiones del personal no quedaron abiertas "
+             "")
         return
     control = "could not obtain lock" in nowait.err and siguen and sin_error(r_confirma) and sin_error(r_deshace)
     pasa(control, f"su3) control: las tres filas estaban bloqueadas de verdad y las dos sesiones seguian abiertas "
@@ -2781,7 +2898,9 @@ def seccion_ra():
             f"values ('{EMPRESA_A}', 'ra1@ejemplo.test', '{{}}') returning rol;")
     r = en_a(alta.format("auditor"))
     control = sin_error(r) and valor(r) == "auditor"
-    pasa(control, f"ra1) aplicacion crea una cuenta con rol auditor ({valor(r)!r}) {r.err.strip()[:200]}")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[:200]!r}")
+    pasa(control, f"ra1) aplicacion crea una cuenta con rol auditor ({valor(r)!r})")
     negativo("ra1) un rol que no existe", en_a(alta.format("superadmin")), "violates check constraint", control)
 
     # ra2) El trigger, con una cuenta de auditor creada como superusuario
@@ -2799,7 +2918,9 @@ def seccion_ra():
 
     r = con_auditor(reasignar(INSTR_A))
     control = sin_error(r) and valor(r) == DEN_A2
-    pasa(control, f"ra2) control: aplicacion reasigna la denuncia a un instructor ({valor(r)!r}) {r.err.strip()[:200]}")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[:200]!r}")
+    pasa(control, f"ra2) control: aplicacion reasigna la denuncia a un instructor ({valor(r)!r})")
     negativo("ra2) reasignarla a un auditor", con_auditor(reasignar(AUDITOR_A)), TEXTO_ASIGNACION_NO_INSTRUYE, control)
 
     # ra3) Al insertarla: aplicacion puede insertar todas las columnas de
@@ -2810,8 +2931,10 @@ def seccion_ra():
 
     r = con_auditor(insertar(INSTR_A))
     control = sin_error(r) and valor(r) == INSTR_A
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[:200]!r}")
     pasa(control, f"ra3) control: aplicacion inserta una denuncia asignada a un instructor ({valor(r)!r}) "
-                  f"{r.err.strip()[:200]}")
+                  "")
     negativo("ra3) insertarla asignada a un auditor", con_auditor(insertar(AUDITOR_A)), TEXTO_ASIGNACION_NO_INSTRUYE,
              control)
 
@@ -2844,8 +2967,10 @@ def seccion_sr():
     r = en_c(nueva("sr1@ejemplo.test", "71") + " returning (caduca > now() + interval '23 hours 59 minutes' "
              "and caduca <= now() + interval '24 hours')::text || '|' || verificada || '|' || cerrada;")
     control = sin_error(r) and valor(r) == "true|false|false"
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[:200]!r}")
     pasa(control, f"sr1) aplicacion crea una solicitud: caduca en 24 horas, sin verificar y abierta ({valor(r)!r}) "
-                  f"{r.err.strip()[:200]}")
+                  "")
     # sr2) Una abierta por email y empresa; otro email cabe.
     ctl = en_c(nueva("sr2@ejemplo.test", "72") + ";\n" + nueva("sr2b@ejemplo.test", "73") + ";")
     negativo("sr2) dos solicitudes abiertas con el mismo email en la empresa (indice parcial)",
@@ -2856,7 +2981,9 @@ def seccion_sr():
     r = en_c(nueva("sr3@ejemplo.test", "75") + f";\n{verificar} returning "
              "(caduca > now() + interval '29 days 23 hours' and caduca <= now() + interval '30 days')::text;")
     ctl_verificar = sin_error(r) and valor(r) == "true"
-    pasa(ctl_verificar, f"sr3) al verificar, la caducidad pasa a 30 dias ({valor(r)!r}) {r.err.strip()[:200]}")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[:200]!r}")
+    pasa(ctl_verificar, f"sr3) al verificar, la caducidad pasa a 30 dias ({valor(r)!r})")
     negativo("sr3) una verificada no deja de estarlo",
              en_c(nueva("sr3@ejemplo.test", "75") + f";\n{verificar};\n"
                   "update canal.solicitud_registro set verificada = false where email = 'sr3@ejemplo.test';"),
@@ -2918,12 +3045,16 @@ COMMIT;
 """
     r = dc(*PSQL[:-4], "-v", "ON_ERROR_STOP=1", "-f", "-", entrada=preparar.encode())
     if not sin_error(r):
-        sinc(f"sr7) no se pudieron preparar las solicitudes: {r.err.strip()[:300]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:300]!r}")
+        sinc("sr7) no se pudieron preparar las solicitudes")
         return
     r = podar("0")
     ctl_plataforma = TEXTO_LOTE in r.err
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[:200]!r}")
     pasa(ctl_plataforma, f"sr7) control: plataforma llega a la funcion (su validacion del lote responde) "
-                         f"{r.err.strip()[:200]}")
+                         "")
     negativo("sr7) aplicacion no puede ejecutar podar_solicitudes_registro",
              app("select canal.podar_solicitudes_registro(1);"),
              "permission denied for function podar_solicitudes_registro", ctl_plataforma)
@@ -2951,7 +3082,9 @@ COMMIT;
             sigue = sesion_en("sr_bloquea", abiertas)
         r_bloquea = futuro.result()
     if not lista:
-        sinc(f"sr7) la sesion que bloquea no quedo abierta: {r_bloquea.err.strip()[:200]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r_bloquea.err.strip()[:200]!r}")
+        sinc("sr7) la sesion que bloquea no quedo abierta")
         return
     control = "could not obtain lock" in nowait.err and sigue and sin_error(r_bloquea)
     pasa(control, f"sr7) control: la solicitud en uso estaba bloqueada de verdad durante la poda ({sigue})")
@@ -2994,7 +3127,9 @@ COMMIT;
 """
     r = dc(*PSQL[:-4], "-v", "ON_ERROR_STOP=1", "-f", "-", entrada=sql.encode())
     if not sin_error(r):
-        sinc(f"re) no se pudieron preparar los datos de prueba: {r.err.strip()[:300]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:300]!r}")
+        sinc("re) no se pudieron preparar los datos de prueba")
         return
     foto = {"A": conteos_contexto(EMPRESA_A), "B": conteos_contexto(EMPRESA_B)}
 
@@ -3024,11 +3159,15 @@ COMMIT;
     r = redactar_denuncia(RE_D1, ADMIN_D, "0d01", "0d11")
     actual = contenido("denuncia", f"id = '{RE_D1}'")
     control = sin_error(r) and actual == "0d11|2"
-    pasa(control, f"re1) control: redactar_denuncia reescribe la denuncia asignada ({actual}) {r.err.strip()[:200]}")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[:200]!r}")
+    pasa(control, f"re1) control: redactar_denuncia reescribe la denuncia asignada ({actual})")
     r = redactar_mensaje(1, ADMIN_D, "0d0a", "0d1a")
     actual = contenido("mensaje", f"id = '{RE_M1}'")
     control_mensaje = sin_error(r) and actual == "0d1a|2"
-    pasa(control_mensaje, f"re1) control: redactar_mensaje reescribe el mensaje 1 ({actual}) {r.err.strip()[:200]}")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[:200]!r}")
+    pasa(control_mensaje, f"re1) control: redactar_mensaje reescribe el mensaje 1 ({actual})")
     filas_esperadas = [f"1|personal:{ADMIN_D}|redaccion_denuncia|{RE_D1}|",
                        f"2|personal:{ADMIN_D}|redaccion_mensaje|{RE_D1}|{RE_M1}"]
     comparar("re1) una fila de auditoria por redaccion, con actor, denuncia y mensaje", auditoria(), filas_esperadas)
@@ -3224,7 +3363,10 @@ def main():
         p(f"PARADA: {parada}")
     except Exception:  # noqa: BLE001 - error inesperado del propio test: se informa y se limpia
         parada = "error inesperado en el test"
-        p("ERROR INESPERADO:\n" + traceback.format_exc())
+        # La cabecera sola, para que el filtro la publique; la traza, con !r
+        # y sangrada en otra línea que no se publica (K5c).
+        p("ERROR INESPERADO:")
+        p(f"   {traceback.format_exc()!r}")
     finally:
         if parada is not None:
             dc("down", "-v", "--rmi", "local")

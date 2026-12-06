@@ -22,7 +22,10 @@ Qué hace, en orden:
   corren F1 y dan de alta un admin con gestion: webkit corre F2 y F3 y no deja
   ningún token vivo. El token de invitación del admin no se imprime nunca: va
   a datos.json, en otro temporal montado de solo lectura en el contenedor (ni
-  por argv ni por -e, donde lo vería docker inspect). El contenedor está
+  por argv ni por -e, donde lo vería docker inspect). datos.json se crea en
+  0o600 sin seguir enlaces y su directorio en 0o700, del uid 1001 (pwuser y
+  el usuario del runner): C1 no lo toca, y antes de cada docker run se
+  comprueban modos y dueño con lstat (plan v8, decisión 3). El contenedor está
   endurecido como en verificar_spa.py y, mientras corre, se comprueba que
   docker inspect no contiene ningún token (con un marcador público como
   control). Antes de las pruebas, cada motor pasa un humo (humo.json): si
@@ -48,12 +51,15 @@ import argparse
 import base64
 import hashlib
 import html
+import importlib.util
 import json
+import os
 import pathlib
 import re
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -61,6 +67,28 @@ import traceback
 import urllib.parse
 
 RAIZ = pathlib.Path(__file__).resolve().parent.parent.parent
+
+# C1: fija y comprueba con stat los modos de lo que se monta en los
+# contenedores (tests/security/modos_montaje.py). Se carga desde la ruta de
+# este mismo fichero, y no con un import normal, para que funcione también con
+# python -I (que no añade el directorio del script a sys.path) y no dependa del
+# directorio actual. Se enlaza por atributo, no por import. Si la ruta es un
+# enlace simbólico o no es un fichero normal, se para: se ejecutaría código de
+# otro sitio.
+_RUTA_MODOS = RAIZ / "tests" / "security" / "modos_montaje.py"
+try:
+    _MODO_RUTA_MODOS = os.lstat(_RUTA_MODOS).st_mode
+except OSError:
+    _MODO_RUTA_MODOS = 0
+if not stat.S_ISREG(_MODO_RUTA_MODOS):
+    # Aún no existe p(): SystemExit escribe el mensaje en stderr, que
+    # ejecutar_ci.py junta con stdout, y sale con 1 (K5c).
+    raise SystemExit("PARADA: modos_montaje.py no existe o no es un fichero normal")
+_espec = importlib.util.spec_from_file_location("modos_montaje", _RUTA_MODOS)
+_modulo = importlib.util.module_from_spec(_espec)
+_espec.loader.exec_module(_modulo)
+fijar_modos = _modulo.fijar_modos
+escribir_privado = _modulo.escribir_privado
 DIR_PRUEBAS = RAIZ / "tests" / "funcionales"
 PROYECTO = "canario_funcionales"
 SALIDA_TEXTO = pathlib.Path(tempfile.gettempdir()) / "verificacion_funcionales.txt"
@@ -97,6 +125,11 @@ INTERMEDIA_CA = "/data/caddy/pki/authorities/local/intermediate.crt"
 IMG_PLAYWRIGHT = ("mcr.microsoft.com/playwright/python:v1.63.0-noble"
                   "@sha256:72bd171a9ffc2b4b59532aaa6210e21014d07093120dc25528870c0b840da1f0")
 USUARIO_PLAYWRIGHT = "1001:1001"  # pwuser
+# datos.json (con el token del admin) es del uid que lo escribe, en 0o600: solo
+# lo puede leer pwuser si el anfitrión tiene su mismo uid. Es el caso del
+# runner de GitHub; si no, PARADA, y el plan B (un volumen escrito por stdin
+# como 1001) está sin hacer (plan v8, decisión 3, supuesto S31).
+UID_DATOS = 1001
 
 PATRON_ALTA = re.compile(r"empresa creada: empresa_id=([0-9a-f-]{36}) identificador_publico=([0-9a-f]{32})")
 PATRON_INVITACION = re.compile(r"token_invitacion=([0-9a-f]{32}\.[A-Za-z0-9_-]{43})\n")
@@ -157,6 +190,9 @@ class Parada(Exception):
 
 
 def p(texto=""):
+    # Un salto de línea o un retorno de carro dentro de texto no puede crear
+    # otra línea en el log: el filtro del CI publica línea a línea (K5c).
+    texto = texto.replace("\r", "\\r").replace("\n", "\\n")
     print(texto, flush=True)
     lineas_salida.append(texto)
 
@@ -416,10 +452,14 @@ def arrancar(temporal):
                for nombre, ruta in rutas.items()):
         raise Parada("los secretos de Google no salen del directorio temporal")
     pasa(True, f"la pila monta los marcadores de Google del directorio temporal ({sorted(rutas)})")
+    # C1: modos de db/ (postgres), de los secretos de compose y de los del temporal
+    # (Google, correo y la CA del cartero); secrets/ solo se comprueba.
+    fijar_modos([RAIZ / "db", RAIZ / "secrets", temporal / "secretos_google", temporal / "correo"],
+                excluir=("secrets",))
     r = dc("up", "-d", "--build", "--wait", "api", "caddy", "mailpit", "cartero", "broker", timeout=1800)
     p(f"up -d --build --wait api caddy mailpit cartero broker -> codigo {r.rc}")
     if r.rc != 0:
-        p(r.todo.strip()[-1500:])
+        p(f"   {r.todo.strip()[-1500:]!r}")
         raise Parada("no arranca la pila")
     registro = dc("logs", "--no-color", "--no-log-prefix", "api").todo
     limites_ok = TEXTO_LIMITES_PRUEBA in registro
@@ -445,7 +485,9 @@ def alta_empresa(motor):
            "Europe/Madrid")
     alta = PATRON_ALTA.search(r.out)
     if r.rc != 0 or alta is None:
-        raise Parada(f"no se pudo dar de alta la empresa de prueba de {motor}: {r.err.strip()[-300:]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-300:]!r}")
+        raise Parada(f"no se pudo dar de alta la empresa de prueba de {motor}")
     identificador = alta.group(2)
     p(f"   {motor}: empresa de prueba {identificador}")
     if motor not in MOTORES_CON_ADMIN:
@@ -457,6 +499,24 @@ def alta_empresa(motor):
     if r.rc != 0 or invitacion is None:
         raise Parada(f"no se pudo emitir la invitacion del admin de {motor} (codigo {r.rc})")
     return identificador, invitacion.group(1)
+
+
+def comprobar_datos(datos):
+    """Decisión 3 del plan v8: justo antes de cada docker run, con lstat (sin
+    seguir enlaces), datos.json en 0o600, datos/ y su raíz (datos.parent, el
+    temporal de datos) en 0o700, y los tres del uid 1001. Si no, PARADA: el
+    token del admin quedaría legible para otros o no lo podría leer pwuser."""
+    if os.name == "nt":
+        # La misma rama que C1: en Windows los modos los fija Docker Desktop.
+        p("   datos: Windows, los modos los fija Docker Desktop (sin comprobar)")
+        return
+    if os.getuid() != UID_DATOS:
+        raise Parada("uid del runner distinto de 1001: falta el plan B de datos")
+    for ruta, modo in ((datos / "datos.json", 0o600), (datos, 0o700), (datos.parent, 0o700)):
+        estado = os.lstat(ruta)
+        if stat.S_IMODE(estado.st_mode) != modo or estado.st_uid != UID_DATOS:
+            raise Parada(f"datos: modo o dueno inesperado en {ruta}: {stat.S_IMODE(estado.st_mode):04o}, "
+                         f"uid {estado.st_uid}; se esperaba {modo:04o}, uid {UID_DATOS}")
 
 
 def ejecutar_pruebas(motor, datos, salida, temporal, spki, hojas_b64, tokens):
@@ -477,6 +537,13 @@ def ejecutar_pruebas(motor, datos, salida, temporal, spki, hojas_b64, tokens):
     # un motor arranque (nada de --ipc=host, SYS_ADMIN, seccomp=unconfined ni
     # root): si no arranca, el humo da PARADA. La red la usa pip. Sin --rm:
     # docker inspect y docker logs se leen antes de borrarlo (en finally).
+    # C1: modos de las pruebas y de su salida (que el contenedor escribe como
+    # pwuser). datos/ no entra: se queda en 0o700 y datos.json en 0o600, y se
+    # comprueban justo después, ya sin nada que los cambie antes del run.
+    # Límite declarado (plan v9): si pwuser y el runner comparten uid, C8a no
+    # prueba esta llamada (sin ella el contenedor seguiría pudiendo leer).
+    fijar_modos([DIR_PRUEBAS, salida])
+    comprobar_datos(datos)
     r = ejecutar(["docker", "run", "-d", "--name", contenedor, "--network", f"container:{caddy}",
                   "--user", USUARIO_PLAYWRIGHT, "--read-only", "--cap-drop", "ALL",
                   "--security-opt", "no-new-privileges", "--shm-size", "512m", "--tmpfs", "/tmp:size=600m,exec",
@@ -488,7 +555,9 @@ def ejecutar_pruebas(motor, datos, salida, temporal, spki, hojas_b64, tokens):
                   motor, hojas_b64],
                  timeout=900)
     if r.rc != 0:
-        raise Parada(f"no arranca el contenedor de Playwright de {motor}: {r.err.strip()[-500:]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-500:]!r}")
+        raise Parada(f"no arranca el contenedor de Playwright de {motor}")
 
     # Mientras corre: la configuración del contenedor (órdenes, entorno y
     # montajes) no lleva ningún token de admin. Control: sí lleva el SPKI, que
@@ -654,8 +723,9 @@ def main():
         terminar_con_parada()
     r = dc("config", "--quiet")
     if r.rc != 0:
-        p(f"PARADA: docker compose config falla (genere los secretos con scripts/generar_secretos.py): "
-          f"{r.err.strip()[:300]}")
+        p("PARADA: docker compose config falla (genere los secretos con scripts/generar_secretos.py)")
+        # La salida de la orden va aparte, sangrada y con !r: el filtro del CI no la publica (K5).
+        p(f"   {r.err.strip()[:300]!r}")
         terminar_con_parada()
 
     temporal = pathlib.Path(tempfile.mkdtemp(prefix="canario_funcionales_"))
@@ -682,12 +752,13 @@ def main():
             salida = salidas[motor] = salida_raiz / motor
             salida.mkdir()
             datos = datos_raiz / motor
-            datos.mkdir()
+            # 0o700 en el propio mkdir (la umask solo puede quitar permisos).
+            datos.mkdir(mode=0o700)
             identificador, token = alta_empresa(motor)
             if token is not None:
                 tokens.append(token)
-            (datos / "datos.json").write_text(json.dumps({"identificador": identificador, "token_admin": token}),
-                                              encoding="utf-8", newline="\n")
+            # 0o600, O_EXCL y sin seguir enlaces (modos_montaje.escribir_privado).
+            escribir_privado(datos / "datos.json", json.dumps({"identificador": identificador, "token_admin": token}))
             codigo, texto = ejecutar_pruebas(motor, datos, salida, temporal, spki, hojas_b64, tokens)
             # secretos.json se lee, se usa y se borra: nunca se publica. El
             # token del admin lo conoce el host; el resto lo registra
@@ -721,7 +792,10 @@ def main():
         p(f"PARADA: {parada}")
     except Exception:  # noqa: BLE001 - error inesperado del propio lanzador: se informa y se limpia
         parada = "error inesperado en el lanzador"
-        p("ERROR INESPERADO:\n" + traceback.format_exc())
+        # La cabecera sola, para que el filtro la publique; la traza, con !r
+        # y sangrada en otra línea que no se publica (K5c).
+        p("ERROR INESPERADO:")
+        p(f"   {traceback.format_exc()!r}")
     finally:
         for motor in MOTORES:
             (salida_raiz / motor / "secretos.json").unlink(missing_ok=True)

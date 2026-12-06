@@ -1,0 +1,2292 @@
+#!/usr/bin/env python3
+"""Verificación estática del CI de Canario, sin Docker ni red.
+
+Comprueba con una lista blanca .github/ (los dos workflows y dependabot.yml)
+y lo que el CI exige del código de tests/ (C1, el modo hostil, el detalle de
+negativo(), la cadena prohibida del mecanismo de desactivar C1 y K5, lo que
+puede llegar a una línea que publica el filtro, y C5: el RUN chmod literal
+tras los COPY del contexto de las imágenes). Después aplica 200 mutantes, cada uno
+sobre una copia en memoria, y exige que salga su motivo literal entre los
+motivos (o entre los SIN CONCLUSION, en el mutante de la firma) (plan del CI,
+v3 §5.1 a v9, y oleada 1). Los de ejecución (MUTANTES_EJECUCION) se miden con
+la autoprueba de la copia mutada de ejecutar_ci.py, lanzada en un subproceso.
+Además, 6 casos de YAML fuera del subconjunto que se admite tienen que dar SIN
+CONCLUSION.
+
+Control: los ficheros reales tienen que dar 0 motivos. Si no, todos los
+mutantes son SIN CONCLUSION (un mutante solo prueba algo si el original está
+limpio). Un mutante que da SIN CONCLUSION es un defecto del mutante y el
+resultado global es NO OK.
+
+El YAML se lee con un lector propio de un subconjunto pequeño (mapas y
+secuencias de bloque, escalares simples y entre comillas, bloques "|" y el
+flujo vacío "{}"): sin dependencias, y todo lo que no entiende (anclas,
+"<<:", claves duplicadas, tabuladores, flujo) es SIN CONCLUSION, nunca una
+interpretación a medias.
+
+Uso (desde la raíz del repositorio): python3 tests/security/verificar_ci.py
+"""
+
+import ast
+import contextlib
+import io
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+
+RAIZ = pathlib.Path(__file__).resolve().parent.parent.parent
+
+CI = ".github/workflows/ci.yml"
+CONTROL = ".github/workflows/control-token.yml"
+DEPENDABOT = ".github/dependabot.yml"
+SHA_CHECKOUT = "3d3c42e5aac5ba805825da76410c181273ba90b1"
+ACCIONES_PERMITIDAS = ("actions/checkout",)
+RUNNER = "ubuntu-24.04"
+
+BATERIAS = ("arranque", "copias", "denuncia", "despliegue", "escaneos", "esqueleto", "esquema", "externo",
+            "inyeccion", "login_externo", "personal", "registro", "sesion", "spa", "unitarios", "web")
+# Orden fijo de R en veredicto (v6 §1).
+ORDEN_R = ("workflows", "ruff", "vitest", "c5", "arranque", "copias", "denuncia", "despliegue", "escaneos",
+           "esqueleto", "esquema", "externo", "inyeccion", "login_externo", "personal", "registro", "sesion", "spa",
+           "unitarios", "web", "funcionales")
+JOBS_CI = (*ORDEN_R, "veredicto")
+# K3: literal entero, escrito a mano y no construido con join: así no se
+# deriva de ORDEN_R, que es lo que se compara.
+R_LITERAL = (
+    "${{ needs.workflows.result }},${{ needs.ruff.result }},${{ needs.vitest.result }},${{ needs.c5.resul"
+    "t }},${{ needs.arranque.result }},${{ needs.copias.result }},${{ needs.denuncia.result }},${{ needs.d"
+    "espliegue.result }},${"
+    "{ needs.escaneos.result }},${{ needs.esqueleto.result }},${{ needs.esquema.result }},${{ needs.exter"
+    "no.result }},${{ needs.inyeccion.result }},${{ needs.login_externo.result }},${{ needs.personal.resu"
+    "lt }},${{ needs.registro.result }},${{ needs.sesion.result }},${{ needs.spa.result }},${{ needs.unit"
+    "arios.result }},${{ needs.web.result }},${{ needs.funcionales.result }}"
+)
+# K2: los timeouts de ci.yml, provisionales hasta medir R0 (v5 §2).
+TIMEOUTS = {"workflows": 10, "ruff": 10, "vitest": 30, "c5": 45, "arranque": 45, "copias": 45, "denuncia": 60,
+            "despliegue": 45, "escaneos": 90, "esqueleto": 45, "esquema": 60, "externo": 45, "inyeccion": 45,
+            "login_externo": 60, "personal": 120, "registro": 60, "sesion": 45, "spa": 120, "unitarios": 60,
+            "web": 45, "funcionales": 120, "veredicto": 5}
+TEST_LITERAL = 'test "$R" = "' + ",".join(["success"] * 21) + '"'
+GRUPO_LITERAL = "${{ github.workflow }}-${{ github.ref }}"
+PASO_IMAGEN = 'echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"\ntest -n "$ImageVersion"\n'
+ORDENES = {"workflows": ["python3 tests/security/verificar_ci.py", "python3 tests/security/ejecutar_ci.py autoprueba"],
+           "ruff": ["python3 tests/security/ejecutar_ci.py ruff"],
+           "vitest": ["python3 tests/security/ejecutar_ci.py vitest"],
+           "c5": ["python3 tests/security/ejecutar_ci.py c5"],
+           "funcionales": ["python3 tests/security/ejecutar_ci.py funcionales"]}
+for _b in BATERIAS:
+    ORDENES[_b] = [f"python3 tests/security/ejecutar_ci.py bateria {_b}"]
+
+DISPARADORES = {CI: ("pull_request", "push", "workflow_dispatch", "schedule"), CONTROL: ("workflow_dispatch",)}
+RUTAS_PROHIBIDAS = ("tests/produccion", "tests/estres", "verificar_google_real", "trazas/", "informe_bruto",
+                    "datos.json", "secretos.json")
+LINEA_TOKEN = "GH_TOKEN: ${{ github.token }}"
+
+# Los 18 ficheros con llamadas a fijar_modos: una justo antes de cada
+# montaje, así que puede haber varias por fichero (v6 §4, v8 enmienda E).
+OBLIGADOS_C1 = {f"tests/security/verificar_{b}.py": b for b in BATERIAS}
+OBLIGADOS_C1["tests/funcionales/lanzar.py"] = "funcionales"
+OBLIGADOS_C1["tests/security/ejecutar_ci.py"] = "ruff"
+# K6: por fichero, el primer argumento (el árbol) de cada llamada a
+# fijar_modos, en el orden del fichero (línea y columna), tal como lo da
+# ast.unparse. Literales escritos a mano (plan v8); C8a desactiva exactamente
+# estas llamadas.
+TABLA_C1 = {
+    "tests/security/verificar_arranque.py": [
+        "[RAIZ / 'db', RAIZ / 'secrets']",
+        "[fichero, TEMPORAL / 'claves_falsas']",
+    ],
+    "tests/security/verificar_copias.py": [
+        "[CLAVES]",
+        "[CLAVES]",
+        "[RAIZ / 'db', TEMPORAL / 'secretos']",
+        "[TEMPORAL / 'solo_roles', TEMPORAL / 'copia']",
+    ],
+    "tests/security/verificar_denuncia.py": [
+        "[RAIZ / 'secrets', maestra]",
+        "[RAIZ / 'db', RAIZ / 'secrets', DIRECTORIO_CLAVES]",
+        "[d]",
+        "[d]",
+        "[fichero]",
+        "[TEMPORAL / 'eco_procesos']",
+        "[d]",
+        "[d]",
+    ],
+    "tests/security/verificar_despliegue.py": [
+        "[TEMPORAL]",
+        "[RAIZ / 'db', RAIZ / 'secrets', RAIZ / 'despliegue' / 'traefik' / 'canario.yml']",
+    ],
+    "tests/security/verificar_escaneos.py": [
+        "[espejo]",
+        "[copia]",
+        "[candidatos]",
+        "[guion.parent, control, RAIZ / 'requirements.txt', RAIZ / 'tests' / 'security' / 'requisitos_escaneos.txt', "
+        "RAIZ / 'app']",
+        "[TEMPORAL / 'imagenes' if rootfs is None else rootfs, *([vex] if vex is not None else [])]",
+        "[rfs]",
+        "[caddyfile.parent]",
+        "[control_h2.parent]",
+        "[cliente.parent]",
+        "[cfg]",
+        "[directorio, *([vex] if vex is not None else [])]",
+        "[TEMPORAL / 'imagenes']",
+    ],
+    "tests/security/verificar_esqueleto.py": [
+        "[TEMPORAL]",
+        "[RAIZ / 'db', RAIZ / 'secrets']",
+        "[TEMPORAL / 'control_autosave' / 'Caddyfile']",
+        "[TEMPORAL]",
+        "[TEMPORAL / 'control_log' / 'Caddyfile']",
+        "[TEMPORAL / 'eco', RAIZ / 'db', RAIZ / 'secrets']",
+        "[TEMPORAL / 'control_escucha' / 'Caddyfile']",
+        "[TEMPORAL / 'api_falsa']",
+        "[TEMPORAL]",
+    ],
+    "tests/security/verificar_esquema.py": [
+        "[RAIZ / 'db', RAIZ / 'secrets']",
+        "[RAIZ / 'secrets']",
+    ],
+    "tests/security/verificar_externo.py": [
+        "[TEMPORAL]",
+        "[TEMPORAL]",
+        "[TEMPORAL / 'certificados' / 'ca_bateria.pem', TEMPORAL / 'client_id', TEMPORAL / 'client_secret']",
+        "[TEMPORAL / 'certificados.py', TEMPORAL / 'certificados']",
+    ],
+    "tests/security/verificar_inyeccion.py": [
+        "[RAIZ / 'db', RAIZ / 'secrets', TEMPORAL / 'secretos_compose']",
+    ],
+    "tests/security/verificar_login_externo.py": [
+        "[PRUEBA]",
+        "[SECRETOS / 'contrasena_redis', SECRETOS / 'redis_acl']",
+        "[PRUEBA / 'certificados.py', PRUEBA / 'certificados']",
+        "[RAIZ / 'db', RAIZ / 'secrets', SECRETOS, PRUEBA / 'certificados' / 'ca_bateria.pem', "
+        "PRUEBA / 'certificados' / 'correo_ca.pem', PRUEBA / 'certificados' / 'mailpit_certificado.pem', "
+        "PRUEBA / 'certificados' / 'mailpit_clave.pem']",
+    ],
+    "tests/security/verificar_personal.py": [
+        "[guion]",
+        "[RAIZ / 'db', RAIZ / 'secrets', TEMPORAL / 'secretos_compose', TEMPORAL / 'ca_cartero']",
+    ],
+    "tests/security/verificar_registro.py": [
+        "[guion]",
+        "[RAIZ / 'db', RAIZ / 'secrets', TEMPORAL / 'secretos_compose', PRUEBA / 'correo_ca.pem', "
+        "PRUEBA / 'mailpit_certificado.pem', PRUEBA / 'mailpit_clave.pem']",
+        "[d]",
+        "[PRUEBA / 'ca_ajena.pem']",
+    ],
+    "tests/security/verificar_sesion.py": [
+        "[RAIZ / 'db', RAIZ / 'secrets']",
+    ],
+    "tests/security/verificar_spa.py": [
+        "[directorio]",
+        "[RAIZ / 'db', RAIZ / 'secrets', TEMPORAL / 'secretos_google', TEMPORAL / 'correo']",
+    ],
+    "tests/security/verificar_unitarios.py": [
+        "[pruebas, *([app] if app is not None else [])]",
+    ],
+    "tests/security/verificar_web.py": [
+        "[RAIZ / 'db', RAIZ / 'secrets', TEMPORAL / 'eco']",
+    ],
+    "tests/funcionales/lanzar.py": [
+        "[RAIZ / 'db', RAIZ / 'secrets', temporal / 'secretos_google', temporal / 'correo']",
+        "[DIR_PRUEBAS, salida]",
+    ],
+    "tests/security/ejecutar_ci.py": [
+        "[RAIZ / 'app', RAIZ / 'tests', RAIZ / 'scripts', RAIZ / 'ruff.toml']",
+    ],
+}
+# K6 (plan v8, decisión 5): llamadas de los ficheros reales con IfExp o
+# Starred, que tienen que pasar la gramática cerrada (control del mutante 79).
+LLAMADAS_C1_CONDICIONALES = 3
+# K5 (plan v9): lo que llega a una línea que el filtro del CI publica.
+# Formas de la salida de una orden: un atributo o nombre de ATRIBUTOS_SALIDA,
+# una llamada a logs_*() y la clave "cuerpo" de una respuesta HTTP.
+ATRIBUTOS_SALIDA = ("err", "out", "todo", "stdout", "stderr")
+PREFIJO_LOGS = "logs_"
+CLAVE_CUERPO = "cuerpo"
+# Prefijos de las líneas que publica el filtro: PREFIJOS_PUBLICABLES,
+# CABECERA_SECCION y el comienzo de CABECERA_ERROR de ejecutar_ci.py. Se copian
+# a mano y se comparan con los de ejecutar_ci.py (si no coinciden, SIN
+# CONCLUSION: la tabla de K5 hablaría de otro filtro).
+PREFIJOS_PUBLICABLES = ("PASA  ", "FALLA ", "SIN CONCLUSION", "PARADA: ", "RESULTADO GLOBAL: ")
+CABECERA_SECCION = "=== "
+CABECERA_ERROR = "ERROR INESPERADO:"
+PREFIJOS_RESULTADO = (*PREFIJOS_PUBLICABLES, CABECERA_SECCION, "ERROR INESPERADO")
+# K5a: los argumentos que son mensaje de resultado, por posición. Además, todos
+# los argumentos de cualquier raise <llamada>, las claves texto= y nombre= de
+# estas llamadas y todos los argumentos de un p() o print() cuyo primer literal
+# empieza por un prefijo de PREFIJOS_RESULTADO. Las condiciones (pasa[0]) no.
+ARGUMENTOS_RESULTADO = {"pasa": (1,), "sinc": (0,), "falla": (0,), "negativo": (0,)}
+ARGUMENTOS_POR_FICHERO = {
+    "tests/security/verificar_esquema.py": {"negativo": (0, 2, 4)},
+    "tests/security/ejecutar_ci.py": {"negativo": (2,), "caso": (1,)},
+    "tests/security/modos_montaje.py": {"negativo": (2,), "caso": (1,)},
+}
+CLAVES_RESULTADO = ("texto", "nombre")
+# Firmas literales, por fichero, de los ayudantes que imprimen: las posiciones
+# de arriba solo valen si los parámetros son estos. Si no coinciden, SIN
+# CONCLUSION. Ningún fichero del alcance queda fuera.
+AYUDANTES = ("pasa", "sinc", "falla", "negativo", "caso", "p", "solo_terminal")
+_FIRMAS_BATERIA = {"p": ("texto",), "pasa": ("cond", "texto"), "sinc": ("texto",),
+                   "negativo": ("nombre", "cond", "control_ok", "detalle")}
+FIRMAS_K5 = {
+    "tests/security/ejecutar_ci.py": {"p": ("texto",), "caso": ("cond", "texto"),
+                                      "negativo": ("cond", "control", "texto")},
+    "tests/security/modos_montaje.py": {"p": ("texto",), "caso": ("cond", "texto"),
+                                        "negativo": ("cond", "control", "texto")},
+    "tests/security/verificar_arranque.py": _FIRMAS_BATERIA,
+    "tests/security/verificar_ci.py": {"p": ("texto",)},
+    "tests/security/verificar_copias.py": _FIRMAS_BATERIA,
+    "tests/security/verificar_denuncia.py": _FIRMAS_BATERIA,
+    "tests/security/verificar_despliegue.py": _FIRMAS_BATERIA,
+    "tests/security/verificar_escaneos.py": _FIRMAS_BATERIA,
+    "tests/security/verificar_esqueleto.py": _FIRMAS_BATERIA,
+    "tests/security/verificar_esquema.py": {"p": ("texto",), "pasa": ("cond", "texto"), "sinc": ("texto",),
+                                            "negativo": ("nombre", "r", "texto", "control_ok", "no_texto")},
+    "tests/security/verificar_externo.py": _FIRMAS_BATERIA,
+    "tests/security/verificar_github.py": {"p": ("texto",)},
+    "tests/security/verificar_google_real.py": {**_FIRMAS_BATERIA, "solo_terminal": ("texto",)},
+    "tests/security/verificar_inyeccion.py": _FIRMAS_BATERIA,
+    "tests/security/verificar_login_externo.py": _FIRMAS_BATERIA,
+    "tests/security/verificar_personal.py": _FIRMAS_BATERIA,
+    "tests/security/verificar_registro.py": _FIRMAS_BATERIA,
+    "tests/security/verificar_sesion.py": _FIRMAS_BATERIA,
+    "tests/security/verificar_spa.py": _FIRMAS_BATERIA,
+    "tests/security/verificar_unitarios.py": _FIRMAS_BATERIA,
+    "tests/security/verificar_web.py": _FIRMAS_BATERIA,
+    "tests/funcionales/lanzar.py": {"p": ("texto",), "pasa": ("cond", "texto"), "sinc": ("texto",),
+                                    "negativo": ("nombre", "cond", "control_ok")},
+}
+# K5c: los dos cuerpos canónicos de p() (sin y con lineas_salida); el de
+# solo_terminal() es el primero. Empiezan por el escape: un salto o un retorno
+# de carro dentro de texto no puede crear otra línea en el log, que el filtro
+# lee línea a línea. Solo p() y solo_terminal() llaman a print().
+CUERPO_P = ('texto = texto.replace("\\r", "\\\\r").replace("\\n", "\\\\n")\n'
+            "print(texto, flush=True)\n")
+CUERPO_P_SALIDA = CUERPO_P + "lineas_salida.append(texto)\n"
+CON_PRINT = ("p", "solo_terminal")
+# C-b: otras formas de escribir en la salida, prohibidas fuera de p() y
+# solo_terminal(): cualquier uso de sys.stdout o sys.stderr, os.write,
+# builtins.print, las funciones de traceback que imprimen y logging.
+ESCRITURAS_PROHIBIDAS = {("sys", "stdout"), ("sys", "stderr"), ("sys", "__stdout__"), ("sys", "__stderr__"),
+                         ("os", "write"), ("builtins", "print"), ("traceback", "print_exc"),
+                         ("traceback", "print_exception"), ("traceback", "print_stack")}
+# warnings también: warnings.warn escribe en stderr sin pasar por p().
+MODULOS_PROHIBIDOS = ("logging", "warnings")
+# Pasada mínima de la oleada 0: los módulos con escrituras de la tabla de
+# arriba. Un alias suyo (import sys as s, s = sys, from sys import ...) o un
+# getattr no constante esquivarían la comparación por nombre literal, así que
+# fuera de la forma <módulo>.<atributo> dan motivo. Medido por AST en los 22
+# ficheros del alcance: ningún alias, ningún from-import de estos módulos y
+# solo un uso desnudo, getattr(os, "O_NOFOLLOW", 0) en modos_montaje.
+MODULOS_SALIDA = ("builtins", "os", "sys", "traceback")
+# Salidas indirectas: exit() y quit() (de site) y sys.exit con un argumento que
+# no es entero imprimen ese argumento en stderr sin escapar. Se tratan como
+# escrituras también cuando llegan por getattr o por builtins.
+SALIDAS_INDIRECTAS = {("sys", "exit"), ("builtins", "exit"), ("builtins", "quit")}
+# 2.ª vuelta: lista blanca de atributos de sys, los únicos que usan los 22
+# ficheros (medido por AST: argv, executable y exit). Cualquier otro da
+# motivo: cierra sys.modules["sys"].stdout, sys.__dict__["stdout"] y
+# sys.excepthook = h, que llegan a la salida sin nombrar stdout.
+ATRIBUTOS_SYS = ("argv", "executable", "exit")
+# Nombres prohibidos en cualquier uso: exit y quit imprimen su argumento,
+# __builtins__ es builtins con otro nombre, __import__ cargaría un módulo sin
+# import (y sin la regla de alias) e input escribe su texto en stdout. Ninguno
+# se usa en el alcance (medido por AST).
+NOMBRES_PROHIBIDOS = ("exit", "quit", "__builtins__", "__import__", "input")
+# Límite declarado para la condición C (siguiente oleada): open(1, "w"),
+# os.fdopen, os.system y subprocess sin captura siguen escribiendo en la
+# salida sin pasar por p(); también la ligadura de main desde otro fichero,
+# gc (gc.get_referrers) y lo que haga el código que ejecuta un exec (por eso
+# un exec en el fichero invalida main). K5 lee formas, no sigue descriptores
+# ni datos.
+# K5d: el primer trozo del argumento de p() es literal de texto, salvo estas
+# excepciones, con su cuenta exacta (el texto del argumento, ast.unparse). En
+# ejecutar_ci.py, linea son las líneas ya filtradas y USO el texto de uso.
+EXCEPCIONES_K5D = {"tests/security/ejecutar_ci.py": {"linea": 5, "USO": 2}}
+# Límite declarado (plan v9): K5 lee formas, no sigue datos. Con K5d cada p()
+# empieza por un literal, así que el límite queda en los valores que pasan por
+# una variable, una excepción capturada o un valor derivado y acaban DENTRO de
+# un mensaje de resultado (por ejemplo, un diccionario de respuesta entero en
+# una línea PASA, externo l.833 "({lista})"): eso no se detecta aquí. Lo cubren los detectores exacto y de forma de
+# ejecutar_ci.py para los secretos reales; queda el residuo de los secretos
+# sintéticos de TEMPORAL (el client_secret de externo). La causa raíz (registrar
+# lo capturado y que p() lo sustituya) es la condición C de la siguiente oleada.
+LANZAR = "tests/funcionales/lanzar.py"
+EXCLUSIONES_PERMITIDAS = ("secrets",)
+EJECUTAR_CI = "tests/security/ejecutar_ci.py"
+ESPERADO_PRECONTROL = {"umask": "0077", "checkout": "700", "app/cripto.py": "600", "fichero_nuevo": "600"}
+# Regla de up (oleada 1b, §5.3): las opciones de "docker compose up" que usa
+# hoy el árbol, en dos conjuntos literales cerrados.
+OPCIONES_CON_VALOR_UP = ("--wait-timeout",)
+OPCIONES_SIN_VALOR_UP = ("-d", "--build", "--wait", "--force-recreate", "--no-deps")
+# Construida por partes para que este fichero no se detecte a sí mismo.
+CADENA_SIN_C1 = ("CANARIO_" + "SIN_C1").encode()
+# C5 (plan de la oleada 1b, §2): cada COPY o ADD del contexto de las dos
+# imágenes es de la tabla, sin --chmod y seguido de su RUN con ORDEN_C5 sobre
+# su destino (ficheros 644 y directorios 755 de root, sea cual sea el modo del
+# anfitrión), o está en la lista de exentos con su porqué. Un COPY nuevo que
+# no está en ninguna de las dos da motivo: si no, entraría con el modo del
+# anfitrión sin que nadie lo decida. Sin --chmod: con a=r,u+w,a+X un fichero
+# en 755 salió 755 en el run 2 (BuildKit da x con X si ya tenía alguna).
+DOCKERFILES_C5 = ("Dockerfile", "proxy/Dockerfile")
+# Literal propio, escrito a mano; DESTINO es el destino de cada COPY.
+ORDEN_C5 = "find DESTINO -type d -exec chmod 0755 {} + && find DESTINO -type f -exec chmod 0644 {} +"
+# Origen y destino de cada COPY de la tabla, y el destino de su RUN.
+TABLA_C5 = {
+    "Dockerfile": {"app/ /srv/app/": "/srv/app"},
+    "proxy/Dockerfile": {"Caddyfile Caddyfile.produccion global.caddy servidor.caddy comun.caddy /etc/caddy/":
+                         "/etc/caddy",
+                         "estatico/ /srv/estatico/": "/srv/estatico"},
+}
+# El control de C5 de ejecutar_ci.py (BASES_CONTROL_C5) se construye sobre la
+# base final de cada imagen: la última etapa de su Dockerfile.
+DOCKERFILE_DE_BASE_C5 = {"api": "Dockerfile", "proxy": "proxy/Dockerfile"}
+# Fuera de la tabla, la línea entera y literal:
+# - Dockerfile, requirements.txt: lo lee root en la etapa de construcción
+#   (pip install), y esa etapa no llega a la imagen final.
+# - proxy/Dockerfile, los tres COPY --from=spa: --chown=node, y quien los lee
+#   (npm y ng build, como node) es su dueño. Tampoco llegan a la imagen final.
+EXENTOS_C5 = {
+    "Dockerfile": ("COPY requirements.txt /tmp/requirements.txt",),
+    "proxy/Dockerfile": ("COPY --from=spa --chown=node:node package.json package-lock.json .npmrc ./",
+                         "COPY --from=spa --chown=node:node angular.json tsconfig.json tsconfig.app.json "
+                         "tsconfig.spec.json ./",
+                         "COPY --from=spa --chown=node:node src/ src/"),
+}
+# COPY --from=<etapa>: copian de otra etapa de la misma imagen, no del
+# contexto, así que no son de C5.
+ETAPAS_C5 = {"Dockerfile": ("construccion",), "proxy/Dockerfile": ("compilacion",)}
+
+
+def p(texto=""):
+    # Un salto de línea o un retorno de carro dentro de texto no puede crear
+    # otra línea en el log: el filtro del CI publica línea a línea (K5c).
+    texto = texto.replace("\r", "\\r").replace("\n", "\\n")
+    print(texto, flush=True)
+
+
+# ---------------------------------------------------------------------------
+# Lector del subconjunto de YAML
+# ---------------------------------------------------------------------------
+
+class FueraDelSubconjunto(Exception):
+    pass
+
+
+PATRON_CLAVE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+PATRON_ENTERO = re.compile(r"-?[0-9]+")
+
+
+def _escalar(texto):
+    t = texto.strip()
+    if t == "":
+        return None
+    if t[0] in "&*":
+        raise FueraDelSubconjunto("ancla o alias")
+    if t[0] == "{":
+        if t == "{}" or re.fullmatch(r"\{\}\s+#.*", t):
+            return {}
+        raise FueraDelSubconjunto("flujo {...}")
+    if t[0] == "[":
+        raise FueraDelSubconjunto("flujo [...]")
+    if t[0] in "|>!%@`?":
+        raise FueraDelSubconjunto(f"escalar que empieza por {t[0]}")
+    if t[0] == "'":
+        valor, i = [], 1
+        while True:
+            if i >= len(t):
+                raise FueraDelSubconjunto("comilla simple sin cerrar")
+            if t[i] == "'":
+                if t[i + 1:i + 2] == "'":
+                    valor.append("'")
+                    i += 2
+                    continue
+                break
+            valor.append(t[i])
+            i += 1
+        resto = t[i + 1:].strip()
+        if resto and not resto.startswith("#"):
+            raise FueraDelSubconjunto("texto detras de una comilla")
+        return "".join(valor)
+    if t[0] == '"':
+        valor, i = [], 1
+        while True:
+            if i >= len(t):
+                raise FueraDelSubconjunto("comilla doble sin cerrar")
+            c = t[i]
+            if c == "\\":
+                siguiente = t[i + 1:i + 2]
+                if siguiente not in ('"', "\\"):
+                    raise FueraDelSubconjunto("escape no admitido")
+                valor.append(siguiente)
+                i += 2
+                continue
+            if c == '"':
+                break
+            valor.append(c)
+            i += 1
+        resto = t[i + 1:].strip()
+        if resto and not resto.startswith("#"):
+            raise FueraDelSubconjunto("texto detras de una comilla")
+        return "".join(valor)
+    corte = t.find(" #")
+    if corte != -1:
+        t = t[:corte].rstrip()
+    if ": " in t or t.endswith(":"):
+        raise FueraDelSubconjunto("escalar con dos puntos")
+    if t in ("true", "false"):
+        return t == "true"
+    if t in ("null", "~"):
+        return None
+    if PATRON_ENTERO.fullmatch(t):
+        return int(t)
+    return t
+
+
+class _Lector:
+    def __init__(self, texto):
+        if "\t" in texto:
+            raise FueraDelSubconjunto("tabulador")
+        self.lineas = texto.split("\n")
+        self.i = 0
+        self.virtuales = {}
+
+    def _actual(self):
+        while self.i < len(self.lineas):
+            if self.i in self.virtuales:
+                return self.virtuales[self.i]
+            cruda = self.lineas[self.i]
+            contenido = cruda.strip()
+            if not contenido or contenido.startswith("#"):
+                self.i += 1
+                continue
+            if contenido in ("---", "...") or cruda.startswith("%"):
+                raise FueraDelSubconjunto("varios documentos o directivas")
+            return len(cruda) - len(cruda.lstrip(" ")), contenido
+        return None
+
+    def _avanzar(self):
+        self.virtuales.pop(self.i, None)
+        self.i += 1
+
+    def documento(self):
+        valor = self._nodo(0)
+        if self._actual() is not None:
+            raise FueraDelSubconjunto(f"sangria inesperada en la linea {self.i + 1}")
+        return valor
+
+    def _nodo(self, minimo):
+        actual = self._actual()
+        if actual is None or actual[0] < minimo:
+            return None
+        sangria, contenido = actual
+        if contenido == "-" or contenido.startswith("- "):
+            return self._secuencia(sangria)
+        return self._mapa(sangria)
+
+    def _mapa(self, sangria):
+        resultado = {}
+        while True:
+            actual = self._actual()
+            if actual is None or actual[0] < sangria:
+                return resultado
+            if actual[0] > sangria:
+                raise FueraDelSubconjunto(f"sangria inesperada en la linea {self.i + 1}")
+            contenido = actual[1]
+            if contenido == "-" or contenido.startswith("- "):
+                raise FueraDelSubconjunto(f"secuencia dentro de un mapa en la linea {self.i + 1}")
+            if contenido.startswith("<<"):
+                raise FueraDelSubconjunto("fusion <<:")
+            if contenido.endswith(":") and ": " not in contenido:
+                clave, resto = contenido[:-1], ""
+            elif ": " in contenido:
+                clave, resto = contenido.split(": ", 1)
+            else:
+                raise FueraDelSubconjunto(f"linea sin clave en la linea {self.i + 1}")
+            if not PATRON_CLAVE.fullmatch(clave):
+                raise FueraDelSubconjunto(f"clave fuera del subconjunto: {clave!r}")
+            if clave in resultado:
+                raise FueraDelSubconjunto(f"clave duplicada: {clave}")
+            resto = resto.strip()
+            if resto.startswith("#"):
+                resto = ""
+            self._avanzar()
+            if resto == "":
+                resultado[clave] = self._nodo(sangria + 1)
+            elif resto in ("|", "|-"):
+                resultado[clave] = self._bloque(sangria, resto)
+            else:
+                resultado[clave] = _escalar(resto)
+
+    def _secuencia(self, sangria):
+        resultado = []
+        while True:
+            actual = self._actual()
+            if actual is None or actual[0] < sangria:
+                return resultado
+            if actual[0] > sangria:
+                raise FueraDelSubconjunto(f"sangria inesperada en la linea {self.i + 1}")
+            contenido = actual[1]
+            if not (contenido == "-" or contenido.startswith("- ")):
+                return resultado
+            elemento = contenido[1:].lstrip(" ")
+            if elemento == "":
+                self._avanzar()
+                resultado.append(self._nodo(sangria + 1))
+            elif elemento.startswith("-"):
+                raise FueraDelSubconjunto("secuencia anidada en una linea")
+            elif elemento[0] not in "'\"" and (": " in elemento or elemento.endswith(":")):
+                interior = sangria + len(contenido) - len(elemento)
+                self.virtuales[self.i] = (interior, elemento)
+                resultado.append(self._mapa(interior))
+            else:
+                self._avanzar()
+                resultado.append(_escalar(elemento))
+
+    def _bloque(self, sangria, indicador):
+        contenido, sangria_bloque = [], None
+        while self.i < len(self.lineas):
+            cruda = self.lineas[self.i]
+            if cruda.strip() == "":
+                contenido.append("")
+                self.i += 1
+                continue
+            propia = len(cruda) - len(cruda.lstrip(" "))
+            if propia <= sangria:
+                break
+            if sangria_bloque is None:
+                sangria_bloque = propia
+            if propia < sangria_bloque:
+                raise FueraDelSubconjunto("bloque mal sangrado")
+            contenido.append(cruda[sangria_bloque:])
+            self.i += 1
+        while contenido and contenido[-1] == "":
+            contenido.pop()
+        return "\n".join(contenido) + ("\n" if indicador == "|" and contenido else "")
+
+
+def cargar_yaml(texto):
+    return _Lector(texto).documento()
+
+
+# ---------------------------------------------------------------------------
+# Reglas
+# ---------------------------------------------------------------------------
+
+def _texto(arbol, ruta):
+    return arbol[ruta].decode("utf-8", "replace")
+
+
+def _reglas_github(arbol, motivos):
+    for ruta in sorted(r for r in arbol if r.startswith(".github/")):
+        resto = ruta[len(".github/"):]
+        if resto == "dependabot.yml":
+            continue
+        if resto.startswith("workflows/"):
+            if ruta not in (CI, CONTROL):
+                motivos.append(f"fichero fuera de la lista blanca: {ruta}")
+        elif "/" in resto:
+            motivos.append(f"directorio fuera de la lista blanca: .github/{resto.split('/')[0]}/")
+        else:
+            motivos.append(f"fichero fuera de la lista blanca: {ruta}")
+    for ruta in (CI, CONTROL, DEPENDABOT):
+        if ruta not in arbol:
+            motivos.append(f"falta {ruta}")
+
+
+def _permisos(valor, motivos):
+    if isinstance(valor, str):
+        motivos.append(f"permisos globales: {valor}")
+    elif isinstance(valor, dict):
+        for permiso, nivel in valor.items():
+            if nivel not in ("read", "none"):
+                motivos.append(f"permiso de escritura: {permiso}")
+    elif valor is not None:
+        motivos.append("permisos con una forma no admitida")
+
+
+def _expresiones(texto):
+    return [m.group(1).strip() for m in re.finditer(r"\$\{\{(.*?)\}\}", texto)]
+
+
+def _reglas_run(run, motivos):
+    if "|| true" in run:
+        motivos.append("|| true en run")
+    if "set +e" in run:
+        motivos.append("set +e en run")
+    if re.search(r"\bsudo\b", run):
+        motivos.append("sudo en run")
+    if "--privileged" in run or "/var/run/docker.sock" in run or "docker login" in run:
+        motivos.append("docker privilegiado, socket o login en run")
+    if "--conservar" in run:
+        motivos.append("opcion --conservar en el CI")
+    for bateria in re.findall(r"verificar_[a-z_]+\.py", run):
+        if bateria != "verificar_ci.py":
+            motivos.append(f"bateria sin filtro: {bateria}")
+    if "tests/funcionales/lanzar.py" in run:
+        motivos.append("lanzador sin filtro: tests/funcionales/lanzar.py")
+    for expresion in _expresiones(run):
+        if "github.event" in expresion:
+            motivos.append("expresion prohibida en run: github.event")
+        elif "github.head_ref" in expresion:
+            motivos.append("expresion prohibida en run: github.head_ref")
+        else:
+            motivos.append(f"expresion prohibida en run: {expresion}")
+
+
+def _reglas_uses(uses, paso, motivos):
+    if not isinstance(uses, str):
+        motivos.append("uses con una forma no admitida")
+        return
+    if uses.startswith("./"):
+        motivos.append("accion local: ./")
+        return
+    if uses.startswith("docker://"):
+        motivos.append("accion docker://")
+        return
+    nombre, _, referencia = uses.partition("@")
+    if not re.fullmatch(r"[0-9a-f]{40}", referencia):
+        motivos.append(f"accion sin SHA de 40 hex: {uses}")
+    if nombre not in ACCIONES_PERMITIDAS:
+        motivos.append(f"accion fuera de la lista blanca: {nombre}")
+        return
+    if re.fullmatch(r"[0-9a-f]{40}", referencia) and referencia != SHA_CHECKOUT:
+        motivos.append("SHA de checkout distinto del literal")
+    con = paso.get("with") if isinstance(paso.get("with"), dict) else {}
+    if con.get("persist-credentials") is not False:
+        motivos.append("checkout sin persist-credentials: false")
+
+
+def _reglas_comunes(ruta, doc, texto, motivos):
+    if not isinstance(doc, dict):
+        motivos.append(f"{ruta} no es un mapa")
+        return
+    disparadores = doc.get("on")
+    if isinstance(disparadores, dict):
+        nombres = list(disparadores)
+    elif isinstance(disparadores, list):
+        nombres = [d if isinstance(d, str) else repr(d) for d in disparadores]
+    else:
+        nombres = [str(disparadores)]
+    for nombre in nombres:
+        if nombre not in DISPARADORES[ruta]:
+            motivos.append(f"disparador prohibido: {nombre}")
+    if isinstance(disparadores, dict):
+        if isinstance(disparadores.get("pull_request"), dict):
+            for filtro in disparadores["pull_request"]:
+                motivos.append(f"filtro en pull_request: {filtro}")
+        elif disparadores.get("pull_request") is not None:
+            motivos.append("pull_request con una forma no admitida")
+        manual = disparadores.get("workflow_dispatch")
+        if isinstance(manual, dict) and "inputs" in manual:
+            motivos.append("workflow_dispatch con inputs")
+    if doc.get("permissions") != {}:
+        motivos.append("falta permissions: {} en la raiz")
+    _permisos(doc.get("permissions"), motivos)
+    if "env" in doc:
+        motivos.append("env en la raiz del workflow")
+    if "ACTIONS_ALLOW_UNSECURE_COMMANDS" in texto:
+        motivos.append("ACTIONS_ALLOW_UNSECURE_COMMANDS")
+    if "secrets." in texto:
+        motivos.append("referencia a secrets.")
+    for prohibida in RUTAS_PROHIBIDAS:
+        if prohibida in texto:
+            motivos.append(f"ruta prohibida en el CI: {prohibida}")
+    jobs = doc.get("jobs")
+    if not isinstance(jobs, dict):
+        motivos.append("jobs ausente o con una forma no admitida")
+        return
+    for nombre, job in jobs.items():
+        if not isinstance(job, dict):
+            motivos.append(f"job con una forma no admitida: {nombre}")
+            continue
+        if "uses" in job:
+            motivos.append("workflow reutilizable a nivel de job")
+        if "container" in job:
+            motivos.append("container en un job")
+        if "services" in job:
+            motivos.append("services en un job")
+        if "continue-on-error" in job:
+            motivos.append("continue-on-error en un job")
+        if not isinstance(job.get("timeout-minutes"), int) or isinstance(job.get("timeout-minutes"), bool):
+            motivos.append(f"job sin timeout-minutes: {nombre}")
+        elif ruta == CI and job.get("timeout-minutes") != TIMEOUTS.get(nombre):
+            motivos.append(f"timeout distinto del literal: {nombre}")
+        if "uses" not in job and job.get("runs-on") != RUNNER:
+            motivos.append(f"runner no permitido: {job.get('runs-on')}")
+        _permisos(job.get("permissions"), motivos)
+        if "env" in job:
+            motivos.append(f"env a nivel de job: {nombre}")
+        pasos = job.get("steps")
+        if "uses" in job:
+            continue
+        if not isinstance(pasos, list) or not pasos:
+            motivos.append(f"job sin pasos: {nombre}")
+            continue
+        primero = pasos[0] if isinstance(pasos[0], dict) else {}
+        if primero.get("name") == "ImageOS e ImageVersion":
+            if 'test -n "$ImageVersion"' not in str(primero.get("run")):
+                motivos.append("paso de ImageVersion sin comprobar que no este vacia")
+            elif primero.get("run") != PASO_IMAGEN:
+                motivos.append(f"paso de ImageVersion distinto del literal: {nombre}")
+        else:
+            motivos.append(f"job sin paso de ImageVersion: {nombre}")
+        for paso in pasos:
+            if not isinstance(paso, dict):
+                motivos.append(f"paso con una forma no admitida en {nombre}")
+                continue
+            if "continue-on-error" in paso:
+                motivos.append("continue-on-error en un paso")
+            if "if" in paso:
+                motivos.append("if de paso fuera de la lista blanca")
+            if "uses" in paso:
+                _reglas_uses(paso["uses"], paso, motivos)
+            if "run" in paso:
+                _reglas_run(str(paso["run"]), motivos)
+
+
+def _pasos_run(job):
+    return [p["run"].strip() for p in job.get("steps") or [] if isinstance(p, dict) and isinstance(p.get("run"), str)]
+
+
+def _reglas_ci(doc, texto, motivos):
+    if not isinstance(doc, dict) or not isinstance(doc.get("jobs"), dict):
+        return
+    if "github.token" in texto:
+        motivos.append("github.token en ci.yml")
+    disparadores = doc.get("on") if isinstance(doc.get("on"), dict) else {}
+    if "push" in disparadores and disparadores.get("push") != {"branches": ["main"]}:
+        motivos.append("push distinto del literal (solo main)")
+    if "schedule" in disparadores and disparadores.get("schedule") != [{"cron": "17 6 * * 1"}]:
+        motivos.append("schedule distinto del literal")
+    if doc.get("concurrency") != {"group": GRUPO_LITERAL, "cancel-in-progress": True}:
+        motivos.append("concurrency distinta del literal")
+    for linea in texto.splitlines():
+        limpia = linea.strip()
+        if "${{" in limpia and limpia != f"group: {GRUPO_LITERAL}" and not limpia.startswith("R: "):
+            motivos.append("expresion fuera de la lista blanca en ci.yml")
+    jobs = doc["jobs"]
+    for nombre in jobs:
+        if nombre not in JOBS_CI:
+            motivos.append(f"job fuera de la lista blanca: {nombre}")
+    for nombre in JOBS_CI:
+        if nombre not in jobs:
+            motivos.append(f"job ausente: {nombre}")
+    for nombre, job in jobs.items():
+        if not isinstance(job, dict):
+            continue
+        for paso in job.get("steps") or []:
+            if not isinstance(paso, dict) or not isinstance(paso.get("env"), dict):
+                continue
+            for clave, valor in paso["env"].items():
+                if "${{" in str(valor) and not (nombre == "veredicto" and clave == "R"):
+                    motivos.append("expresion no permitida en el env de veredicto" if nombre == "veredicto"
+                                   else "expresion en env de ci.yml")
+        if nombre in ORDENES and "uses" not in job:
+            pasos = job.get("steps") or []
+            checkout = pasos[1] if len(pasos) > 1 and isinstance(pasos[1], dict) else {}
+            if not str(checkout.get("uses", "")).startswith("actions/checkout@"):
+                motivos.append(f"el segundo paso no es el checkout: {nombre}")
+            con = checkout.get("with") if isinstance(checkout.get("with"), dict) else {}
+            if nombre == "escaneos" and con.get("fetch-depth") != 0:
+                motivos.append("escaneos con clon superficial")
+            ordenes = _pasos_run(job)[1:]
+            if ordenes != ORDENES[nombre]:
+                otra = [re.fullmatch(r"python3 tests/security/ejecutar_ci\.py bateria (\S+)", o) for o in ordenes]
+                if nombre in BATERIAS and any(m and m.group(1) != nombre for m in otra):
+                    motivos.append(f"job y bateria no coinciden: {nombre}")
+                else:
+                    motivos.append(f"ordenes distintas del literal en {nombre}")
+    veredicto = jobs.get("veredicto")
+    if not isinstance(veredicto, dict):
+        return
+    if veredicto.get("if") != "always()":
+        motivos.append("veredicto sin if: always()")
+    necesita = veredicto.get("needs")
+    if not isinstance(necesita, list) or sorted(map(str, necesita)) != sorted(ORDEN_R) or len(necesita) != 21:
+        motivos.append("veredicto no depende de los 21 jobs")
+    pasos = [p for p in veredicto.get("steps") or [] if isinstance(p, dict)]
+    if len(pasos) != 2 or not isinstance(pasos[-1].get("env"), dict):
+        motivos.append("veredicto con pasos distintos de los literales")
+        return
+    r = str(pasos[-1]["env"].get("R"))
+    if "success" in r.split(","):
+        motivos.append("veredicto con un resultado fijo")
+    if r != R_LITERAL:
+        motivos.append("veredicto: R distinta del literal")
+    if str(pasos[-1].get("run")).strip() != TEST_LITERAL:
+        motivos.append("veredicto: cadena de test distinta del literal")
+
+
+def _reglas_control(doc, texto, motivos):
+    con_expresion = [linea.strip() for linea in texto.splitlines() if "${{" in linea]
+    if con_expresion != [LINEA_TOKEN]:
+        motivos.append("expresion no permitida en control-token.yml")
+
+
+def _llamadas(arbol_ast, nombre):
+    return [n for n in ast.walk(arbol_ast) if isinstance(n, ast.Call)
+            and ((isinstance(n.func, ast.Name) and n.func.id == nombre)
+                 or (isinstance(n.func, ast.Attribute) and n.func.attr == nombre))]
+
+
+_CACHE_AST = {}
+_CACHE_K5 = {}
+# Vuelta final: _llamadas y llamadas_c1 sobre un fichero entero recorrían su
+# árbol en cada revisar (el 86 % del tiempo con cProfile). Caché con la misma
+# clave que _analizar, el contenido en bytes, más el nombre buscado: nunca la
+# ruta ni id(), que no cambian cuando un mutante cambia el fichero. El valor
+# es una tupla, para que nadie pueda modificar lo guardado.
+_CACHE_LLAMADAS = {}
+_CACHE_C1 = {}
+# Regla de up (oleada 1b, §5.3), con la misma caché por fichero y contenido.
+_CACHE_UP = {}
+
+
+def _condicion_literal(nodo):
+    """La condición de un IfExp admitida: un nombre, o "x is None" / "x is
+    not None"."""
+    if isinstance(nodo, ast.Name):
+        return True
+    return (isinstance(nodo, ast.Compare) and isinstance(nodo.left, ast.Name) and len(nodo.ops) == 1
+            and isinstance(nodo.ops[0], (ast.Is, ast.IsNot)) and len(nodo.comparators) == 1
+            and isinstance(nodo.comparators[0], ast.Constant) and nodo.comparators[0].value is None)
+
+
+def _elemento_literal(nodo):
+    """Gramática cerrada de un elemento del árbol de C1 (K6): nombre,
+    atributo de un nombre, constante de cadena, ruta con / y expresión
+    condicional entre dos elementos. Nada que se calcule en tiempo de
+    ejecución (comprensiones, llamadas, índices)."""
+    if isinstance(nodo, ast.Constant):
+        return isinstance(nodo.value, str)
+    if isinstance(nodo, ast.Name):
+        return True
+    if isinstance(nodo, ast.Attribute):
+        return isinstance(nodo.value, (ast.Name, ast.Attribute)) and _elemento_literal(nodo.value)
+    if isinstance(nodo, ast.BinOp):
+        return isinstance(nodo.op, ast.Div) and _elemento_literal(nodo.left) and _elemento_literal(nodo.right)
+    if isinstance(nodo, ast.IfExp):
+        return _condicion_literal(nodo.test) and _elemento_literal(nodo.body) and _elemento_literal(nodo.orelse)
+    return False
+
+
+def _lista_literal(nodo):
+    return isinstance(nodo, ast.List) and all(_elemento_literal(e) for e in nodo.elts)
+
+
+def arbol_literal(nodo):
+    """El primer argumento de fijar_modos: una lista cuyos elementos son de la
+    gramática cerrada o un *(lista if condición else lista)."""
+    if not isinstance(nodo, ast.List):
+        return False
+    for elemento in nodo.elts:
+        if isinstance(elemento, ast.Starred):
+            valor = elemento.value
+            if not (isinstance(valor, ast.IfExp) and _condicion_literal(valor.test)
+                    and _lista_literal(valor.body) and _lista_literal(valor.orelse)):
+                return False
+        elif not _elemento_literal(elemento):
+            return False
+    return True
+
+
+def _con_git(nodo):
+    """Una constante de cadena del árbol con un componente .git."""
+    return any(isinstance(n, ast.Constant) and isinstance(n.value, str)
+               and ".git" in re.split(r"[/\\]", n.value) for n in ast.walk(nodo))
+
+
+def llamadas_c1(arbol_ast):
+    """Las llamadas a fijar_modos en el orden del fichero (ast.walk no lo da)."""
+    return sorted(_llamadas(arbol_ast, "fijar_modos"), key=lambda c: (c.lineno, c.col_offset))
+
+
+def _llamadas_fichero(contenido, nombre):
+    """_llamadas sobre el árbol entero de un fichero, con caché por contenido y
+    nombre. El árbol es el de _analizar, el mismo que ve el resto de reglas."""
+    clave = (contenido, nombre)
+    if clave not in _CACHE_LLAMADAS:
+        _CACHE_LLAMADAS[clave] = tuple(_llamadas(_analizar(contenido), nombre))
+    return _CACHE_LLAMADAS[clave]
+
+
+def llamadas_c1_fichero(contenido):
+    """llamadas_c1 sobre el árbol entero de un fichero, con caché por
+    contenido (el nombre es siempre fijar_modos)."""
+    clave = (contenido, "fijar_modos")
+    if clave not in _CACHE_C1:
+        _CACHE_C1[clave] = tuple(llamadas_c1(_analizar(contenido)))
+    return _CACHE_C1[clave]
+
+
+def _analizar(contenido):
+    """ast.parse con caché por contenido: cada mutante cambia como mucho un
+    fichero y el resto se reutiliza (el árbol no se modifica nunca)."""
+    if contenido not in _CACHE_AST:
+        _CACHE_AST[contenido] = ast.parse(contenido.decode("utf-8"))
+    return _CACHE_AST[contenido]
+
+
+def _nombre_llamada(llamada):
+    funcion = llamada.func
+    return (funcion.id if isinstance(funcion, ast.Name) else
+            funcion.attr if isinstance(funcion, ast.Attribute) else None)
+
+
+def _forma_salida(nodo):
+    """La forma de la salida de una orden que es el nodo (K5), o None."""
+    if isinstance(nodo, ast.Attribute) and nodo.attr in ATRIBUTOS_SALIDA:
+        return nodo.attr
+    if isinstance(nodo, ast.Name) and nodo.id in ATRIBUTOS_SALIDA:
+        return nodo.id
+    if isinstance(nodo, ast.Call) and (_nombre_llamada(nodo) or "").startswith(PREFIJO_LOGS):
+        return f"{_nombre_llamada(nodo)}()"
+    if isinstance(nodo, ast.Constant) and nodo.value == CLAVE_CUERPO:
+        return CLAVE_CUERPO
+    return None
+
+
+def _primeros_literales(nodo):
+    """Los literales con que puede empezar el texto, a través de JoinedStr,
+    BinOp e IfExp (las dos ramas). La concatenación implícita ya es un solo
+    Constant o JoinedStr en el árbol."""
+    if isinstance(nodo, ast.Constant):
+        return [nodo.value] if isinstance(nodo.value, str) else []
+    if isinstance(nodo, ast.JoinedStr):
+        return [v.value for v in nodo.values if isinstance(v, ast.Constant)][:1]
+    if isinstance(nodo, ast.BinOp):
+        return _primeros_literales(nodo.left) or _primeros_literales(nodo.right)
+    if isinstance(nodo, ast.IfExp):
+        return _primeros_literales(nodo.body) + _primeros_literales(nodo.orelse)
+    return []
+
+
+def _trozo_literal(nodo):
+    """K5d: el primer trozo es literal de texto NO vacío (una constante, un
+    f-string que empieza por texto, el lado izquierdo de una concatenación con
+    + o las dos ramas de un IfExp). Un "" delante o un "%s" % x no fijan el
+    comienzo de la línea (plan v9, C-a)."""
+    if isinstance(nodo, ast.Constant):
+        return isinstance(nodo.value, str) and nodo.value != ""
+    if isinstance(nodo, ast.JoinedStr):
+        return bool(nodo.values) and isinstance(nodo.values[0], ast.Constant) and nodo.values[0].value != ""
+    if isinstance(nodo, ast.BinOp):
+        return isinstance(nodo.op, ast.Add) and _trozo_literal(nodo.left)
+    if isinstance(nodo, ast.IfExp):
+        return _trozo_literal(nodo.body) and _trozo_literal(nodo.orelse)
+    return False
+
+
+def _entero(nodo, main_entero):
+    """El argumento de sys.exit es seguro: una constante entera, un IfExp con
+    las dos ramas así, o main(...) si todos los return de main lo son (el
+    intérprete solo imprime el código de salida cuando no es un entero)."""
+    if isinstance(nodo, ast.Constant):
+        return type(nodo.value) is int
+    if isinstance(nodo, ast.IfExp):
+        return _entero(nodo.body, main_entero) and _entero(nodo.orelse, main_entero)
+    if isinstance(nodo, ast.Call) and isinstance(nodo.func, ast.Name) and nodo.func.id == "main":
+        return main_entero
+    return False
+
+
+def _liga_main(nodo):
+    """El nodo liga el nombre main (2.ª vuelta, S1): def o class, una
+    asignación de cualquier tipo (Name en Store o Del: =, anotada, +=, for,
+    with, walrus, comprensiones, del), un import, un parámetro, global o
+    nonlocal, except ... as main o un patrón de match."""
+    if isinstance(nodo, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return nodo.name == "main"
+    if isinstance(nodo, ast.Name):
+        return nodo.id == "main" and not isinstance(nodo.ctx, ast.Load)
+    if isinstance(nodo, (ast.Import, ast.ImportFrom)):
+        # import * puede traer un main: cuenta como ligadura.
+        return any(a.name == "*" or (a.asname or a.name.split(".")[0]) == "main" for a in nodo.names)
+    if isinstance(nodo, ast.arg):
+        return nodo.arg == "main"
+    if isinstance(nodo, (ast.Global, ast.Nonlocal)):
+        return "main" in nodo.names
+    if isinstance(nodo, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+        return nodo.name == "main"
+    if isinstance(nodo, ast.MatchMapping):
+        return nodo.rest == "main"
+    return False
+
+
+def _liga_dinamica(nodo, padres):
+    """Una vía que puede ligar main sin un nodo de ligadura (vuelta final):
+    globals(), locals(), vars() sin argumentos, exec, eval (puede llamar a
+    exec o a setattr), setattr, delattr, import_module, un import de __main__
+    o la constante "__main__" fuera de __name__ == "__main__" (el módulo
+    principal por otro camino). Medido por AST: en el alcance solo hay
+    globals() en modos_montaje y exec en verificar_ci, que no usan
+    sys.exit(main())."""
+    padre = padres.get(nodo)
+    if isinstance(nodo, ast.Name):
+        if nodo.id in ("globals", "locals", "exec", "eval", "setattr", "delattr", "import_module"):
+            return True
+        if nodo.id == "vars":
+            # vars(objeto) solo lee; vars() es locals(), y vars sin llamar
+            # puede acabar llamándose sin argumentos.
+            return not (isinstance(padre, ast.Call) and padre.func is nodo and padre.args)
+    if isinstance(nodo, ast.Attribute) and nodo.attr == "import_module":
+        return True
+    if isinstance(nodo, ast.Import):
+        return any(a.name.split(".")[0] == "__main__" for a in nodo.names)
+    if isinstance(nodo, ast.ImportFrom):
+        return (nodo.module or "").split(".")[0] == "__main__"
+    if isinstance(nodo, ast.Constant) and nodo.value == "__main__":
+        return not (isinstance(padre, ast.Compare) and isinstance(padre.left, ast.Name)
+                    and padre.left.id == "__name__" and len(padre.ops) == 1 and isinstance(padre.ops[0], ast.Eq)
+                    and len(padre.comparators) == 1 and padre.comparators[0] is nodo)
+    return False
+
+
+def _main_entero(arbol_ast):
+    """La función main de nivel superior, única, sin decoradores, solo
+    devuelve enteros literales (o nada, que es None y no imprime). Ningún otro
+    nodo del fichero, a cualquier nivel, liga el nombre main (un decorador,
+    main = otra, main = lambda, un def dentro de un if o un import cambiarían
+    lo que llama sys.exit(main())), ni aparece una vía dinámica que podría
+    ligarlo sin que se vea (_liga_dinamica). Sin main, False."""
+    mains = [f for f in arbol_ast.body if isinstance(f, ast.FunctionDef) and f.name == "main"]
+    if len(mains) != 1 or mains[0].decorator_list:
+        return False
+    padres = {hijo: nodo for nodo in ast.walk(arbol_ast) for hijo in ast.iter_child_nodes(nodo)}
+    for nodo in ast.walk(arbol_ast):
+        if nodo is not mains[0] and _liga_main(nodo):
+            return False
+        if _liga_dinamica(nodo, padres):
+            return False
+    return all(r.value is None or _entero(r.value, False) for r in ast.walk(mains[0]) if isinstance(r, ast.Return))
+
+
+def _escritura(nodo, padres, main_entero=False):
+    """C-b: una forma de escribir en la salida que no pasa por p(), o None."""
+    padre = padres.get(nodo)
+    if isinstance(nodo, ast.Attribute) and isinstance(nodo.value, ast.Name):
+        if (nodo.value.id, nodo.attr) in ESCRITURAS_PROHIBIDAS:
+            return f"{nodo.value.id}.{nodo.attr}"
+        if (nodo.value.id, nodo.attr) in SALIDAS_INDIRECTAS and nodo.value.id != "sys":
+            return f"{nodo.value.id}.{nodo.attr}"
+        if nodo.value.id == "sys" and nodo.attr not in ATRIBUTOS_SYS:
+            return f"sys.{nodo.attr} fuera de la lista blanca"
+        if (nodo.value.id, nodo.attr) == ("sys", "exit"):
+            # Solo llamada, sin argumentos o con un entero: con otro valor,
+            # el intérprete lo imprime en stderr al salir.
+            if not (isinstance(padre, ast.Call) and padre.func is nodo):
+                return "sys.exit sin llamar (alias)"
+            if padre.keywords or len(padre.args) > 1 or (padre.args and not _entero(padre.args[0], main_entero)):
+                return "sys.exit con argumento no entero"
+    if isinstance(nodo, ast.Name) and nodo.id in MODULOS_PROHIBIDOS:
+        return nodo.id
+    if isinstance(nodo, ast.Name) and nodo.id in NOMBRES_PROHIBIDOS:
+        return nodo.id
+    if isinstance(nodo, ast.Name) and nodo.id in MODULOS_SALIDA:
+        # El módulo solo como base de un atributo (sys.argv) o como primer
+        # argumento de getattr, que se mira abajo; asignarlo o pasarlo es un
+        # alias que esquivaría la tabla.
+        base = isinstance(padre, ast.Attribute) and padre.value is nodo
+        de_getattr = (isinstance(padre, ast.Call) and isinstance(padre.func, ast.Name)
+                      and padre.func.id == "getattr" and padre.args[:1] == [nodo])
+        if not (base or de_getattr):
+            return f"{nodo.id} sin atributo (alias)"
+    if (isinstance(nodo, ast.Call) and isinstance(nodo.func, ast.Name) and nodo.func.id == "getattr"
+            and nodo.args and isinstance(nodo.args[0], ast.Name) and nodo.args[0].id in MODULOS_SALIDA):
+        modulo = nodo.args[0].id
+        # getattr(sys, "stdout") es sys.stdout sin llamar; con un nombre que no
+        # es constante no se puede saber qué lee.
+        if len(nodo.args) < 2 or not isinstance(nodo.args[1], ast.Constant):
+            return f"getattr({modulo}, no constante)"
+        # Para sys, además, la misma lista blanca que en sys.<atributo>.
+        if (modulo, nodo.args[1].value) in ESCRITURAS_PROHIBIDAS | SALIDAS_INDIRECTAS or (
+                modulo == "sys" and nodo.args[1].value not in ATRIBUTOS_SYS):
+            return f"getattr({modulo}, {nodo.args[1].value!r})"
+    if isinstance(nodo, ast.Import):
+        for alias in nodo.names:
+            if alias.name.split(".")[0] in MODULOS_PROHIBIDOS:
+                return f"import {alias.name}"
+            if alias.name.split(".")[0] in MODULOS_SALIDA and alias.asname:
+                return f"import {alias.name} as {alias.asname}"
+    if isinstance(nodo, ast.ImportFrom) and nodo.module:
+        if nodo.module.split(".")[0] in MODULOS_PROHIBIDOS:
+            return f"from {nodo.module} import"
+        # Cualquier from-import de estos módulos (from sys import stdout,
+        # from os import write as w, from sys import *): el nombre local ya no
+        # es <módulo>.<atributo> y la tabla no lo vería.
+        if nodo.module.split(".")[0] in MODULOS_SALIDA:
+            return f"from {nodo.module} import {nodo.names[0].name}"
+    if isinstance(nodo, ast.Assert) and nodo.msg is not None:
+        # Un AssertionError sin capturar imprime el mensaje sin escapar. Los
+        # dos assert del alcance (esquema) no llevan mensaje (medido por AST).
+        return "assert con mensaje"
+    if isinstance(nodo, ast.Name) and nodo.id == "print":
+        # print solo como función llamada; asignarlo o pasarlo es un alias.
+        padre = padres.get(nodo)
+        if not (isinstance(padre, ast.Call) and padre.func is nodo):
+            return "print sin llamar (alias)"
+    return None
+
+
+def _cuerpo(texto):
+    return [ast.dump(s) for s in ast.parse(texto).body]
+
+
+def _firma(funcion):
+    a = funcion.args
+    return (tuple(x.arg for x in a.posonlyargs + a.args + a.kwonlyargs)
+            + ((f"*{a.vararg.arg}",) if a.vararg else ()) + ((f"**{a.kwarg.arg}",) if a.kwarg else ()))
+
+
+def _reglas_prefijos(arbol_ast, sin_conclusion):
+    """Los prefijos de K5 son los del filtro de ejecutar_ci.py."""
+    valores = {}
+    for nodo in ast.walk(arbol_ast):
+        if isinstance(nodo, ast.Assign):
+            for objetivo in nodo.targets:
+                if isinstance(objetivo, ast.Name) and objetivo.id in ("PREFIJOS_PUBLICABLES", "CABECERA_SECCION",
+                                                                      "CABECERA_ERROR"):
+                    try:
+                        valores[objetivo.id] = ast.literal_eval(nodo.value)
+                    except ValueError:
+                        valores[objetivo.id] = None
+    if valores != {"PREFIJOS_PUBLICABLES": PREFIJOS_PUBLICABLES, "CABECERA_SECCION": CABECERA_SECCION,
+                   "CABECERA_ERROR": CABECERA_ERROR}:
+        sin_conclusion.append("prefijos del filtro distintos de los de K5")
+
+
+def _reglas_k5(ruta, arbol_ast, motivos, sin_conclusion):
+    """K5a a K5d en un fichero del alcance."""
+    funciones = [f for f in ast.walk(arbol_ast) if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    # Firmas: las posiciones de ARGUMENTOS_RESULTADO solo valen con estas.
+    firmas = sorted((f.name, _firma(f)) for f in funciones if f.name in AYUDANTES)
+    if ruta not in FIRMAS_K5 or firmas != sorted(FIRMAS_K5[ruta].items()):
+        sin_conclusion.append(f"firma distinta de la tabla K5: {ruta}")
+    # K5c: el cuerpo de p() y de solo_terminal() es el literal.
+    for f in funciones:
+        cuerpo = [ast.dump(s) for s in f.body]
+        if f.name == "p" and cuerpo not in (_cuerpo(CUERPO_P), _cuerpo(CUERPO_P_SALIDA)):
+            motivos.append(f"p() distinto del literal: {ruta}")
+        if f.name == "solo_terminal" and cuerpo != _cuerpo(CUERPO_P):
+            motivos.append(f"solo_terminal() distinto del literal: {ruta}")
+    dentro_ayudante = {id(n) for f in funciones if f.name in AYUDANTES for n in ast.walk(f)}
+    dentro_con_print = {id(n) for f in funciones if f.name in CON_PRINT for n in ast.walk(f)}
+    padres = {hijo: nodo for nodo in ast.walk(arbol_ast) for hijo in ast.iter_child_nodes(nodo)}
+    tabla = {**ARGUMENTOS_RESULTADO, **ARGUMENTOS_POR_FICHERO.get(ruta, {})}
+    no_literales = {}
+    main_entero = _main_entero(arbol_ast)
+    for nodo in ast.walk(arbol_ast):
+        # C-b: nada escribe en la salida sin pasar por p() o solo_terminal().
+        if id(nodo) not in dentro_con_print:
+            forma = _escritura(nodo, padres, main_entero)
+            if forma:
+                motivos.append(f"escritura fuera de p() ({forma}): {ruta}")
+        # C-b: una excepción ya construida (raise e) puede llevar cualquier
+        # cosa en su mensaje y K5a no la ve; solo se admite el re-raise desnudo.
+        if isinstance(nodo, ast.Raise) and nodo.exc is not None and not isinstance(nodo.exc, ast.Call):
+            motivos.append(f"raise de una excepcion ya construida: {ruta}")
+        resultado = []
+        if isinstance(nodo, ast.Raise) and isinstance(nodo.exc, ast.Call):
+            # Cualquier excepción puede acabar en una línea publicada (una
+            # PARADA, o una SIN CONCLUSION como SinRed en escaneos).
+            resultado = [*nodo.exc.args, *(k.value for k in nodo.exc.keywords)]
+        imprime = (isinstance(nodo, ast.Call) and isinstance(nodo.func, ast.Name)
+                   and nodo.func.id in ("p", "print", "solo_terminal"))
+        if isinstance(nodo, ast.Call) and _nombre_llamada(nodo) in tabla:
+            resultado = ([nodo.args[i] for i in tabla[_nombre_llamada(nodo)] if i < len(nodo.args)]
+                         + [k.value for k in nodo.keywords if k.arg in CLAVES_RESULTADO])
+        if imprime and nodo.args and any(t.startswith(PREFIJOS_RESULTADO) for t in _primeros_literales(nodo.args[0])):
+            resultado = list(nodo.args)
+        # K5a: en un mensaje de resultado ninguna forma, ni siquiera con !r.
+        for argumento in resultado:
+            for n in ast.walk(argumento):
+                forma = _forma_salida(n)
+                if forma:
+                    motivos.append(f"salida de orden en una linea de resultado ({forma}): {ruta}")
+        if not imprime:
+            continue
+        for argumento in [*nodo.args, *(k.value for k in nodo.keywords)]:
+            for n in ast.walk(argumento):
+                # K5b: cada forma dentro de un {...!r} o {...!a}: repr escapa
+                # los saltos y la línea sangrada no se puede partir.
+                forma = _forma_salida(n)
+                if forma:
+                    m = padres.get(n)
+                    while m is not None and m is not nodo and not isinstance(m, ast.FormattedValue):
+                        m = padres.get(m)
+                    if not (isinstance(m, ast.FormattedValue) and m.conversion in (ord("r"), ord("a"))):
+                        motivos.append(f"salida de orden sin !r en un print ({forma}): {ruta}")
+                # K5c: una línea por p(); un salto literal la juntaría con la
+                # siguiente (y una cabecera ERROR INESPERADO dejaría de publicarse).
+                if isinstance(n, ast.Constant) and isinstance(n.value, str) and ("\n" in n.value or "\r" in n.value):
+                    motivos.append(f"p() con un salto de linea literal: {ruta}")
+        if nodo.func.id == "print" and id(nodo) not in dentro_con_print:
+            motivos.append(f"print() fuera de p(): {ruta}")
+        if nodo.func.id == "p" and id(nodo) not in dentro_ayudante and nodo.args and not _trozo_literal(nodo.args[0]):
+            texto = ast.unparse(nodo.args[0])
+            no_literales[texto] = no_literales.get(texto, 0) + 1
+    # K5d: el primer trozo literal, salvo las excepciones de la tabla, con su cuenta exacta.
+    if no_literales != EXCEPCIONES_K5D.get(ruta, {}):
+        motivos.append(f"p() con un primer trozo no literal: {ruta}")
+
+
+def _reglas_up(ruta, arbol_ast):
+    """199 y 200: en toda llamada o lista con la constante "up", los
+    elementos posicionales que la siguen nombran al menos un servicio. Un up
+    sin servicios levanta todo el compose, también lo que monta ficheros que
+    el CI no tiene (el cartero y secrets/correo_ca.pem). Servicio es una
+    constante de texto que no empieza por "-" y no es el valor de una opción
+    de OPCIONES_CON_VALOR_UP. Falla cerrada: una opción fuera de los dos
+    conjuntos literales da motivo (si no, su valor pasaría por servicio), y
+    un elemento que no es constante ni *NOMBRE de una lista de constantes de
+    módulo también. Los argumentos con nombre no cuentan. Límite declarado: un
+    up construido sin la constante "up" en la llamada o en su lista (una
+    variable con la orden) no lo ve esta regla."""
+    listas = {}
+    for nodo in arbol_ast.body:
+        if (isinstance(nodo, ast.Assign) and len(nodo.targets) == 1 and isinstance(nodo.targets[0], ast.Name)
+                and isinstance(nodo.value, (ast.List, ast.Tuple))):
+            constantes = all(isinstance(e, ast.Constant) and isinstance(e.value, str) and not e.value.startswith("-")
+                             for e in nodo.value.elts)
+            listas[nodo.targets[0].id] = len(nodo.value.elts) if constantes else 0
+    motivos = []
+    for nodo in ast.walk(arbol_ast):
+        if isinstance(nodo, ast.Call):
+            elementos = nodo.args
+        elif isinstance(nodo, ast.List):
+            elementos = nodo.elts
+        else:
+            continue
+        posiciones = [i for i, e in enumerate(elementos) if isinstance(e, ast.Constant) and e.value == "up"]
+        if not posiciones:
+            continue
+        servicios, cerrada, i = 0, False, posiciones[0] + 1
+        while i < len(elementos):
+            elemento = elementos[i]
+            i += 1
+            if isinstance(elemento, ast.Constant) and isinstance(elemento.value, str):
+                if not elemento.value.startswith("-"):
+                    servicios += 1
+                elif elemento.value in OPCIONES_CON_VALOR_UP:
+                    i += 1
+                elif elemento.value not in OPCIONES_SIN_VALOR_UP:
+                    motivos.append(f"up con una opcion desconocida: {ruta}:{nodo.lineno}: {elemento.value}")
+            elif (isinstance(elemento, ast.Starred) and isinstance(elemento.value, ast.Name)
+                  and listas.get(elemento.value.id)):
+                servicios += listas[elemento.value.id]
+            else:
+                cerrada = True
+        if servicios == 0 or cerrada:
+            motivos.append(f"up sin lista de servicios: {ruta}:{nodo.lineno}")
+    return motivos
+
+
+def _reglas_codigo(arbol, motivos, sin_conclusion):
+    # 65: el mecanismo para desactivar C1 no existe en ningún fichero.
+    for ruta, contenido in sorted(arbol.items()):
+        if CADENA_SIN_C1 in contenido:
+            motivos.append(f"{CADENA_SIN_C1.decode()} prohibido: {ruta}")
+    arboles = {}
+    for ruta in sorted(arbol):
+        if ruta.endswith(".py") and (ruta.startswith("tests/security/") and ruta.count("/") == 2
+                                     or ruta in OBLIGADOS_C1 or ruta == LANZAR):
+            try:
+                arboles[ruta] = _analizar(arbol[ruta])
+            except (SyntaxError, UnicodeDecodeError) as error:
+                sin_conclusion.append(f"{ruta} no se puede analizar: {type(error).__name__}")
+    # 66: negativo() no arrastra el detalle a la línea SIN CONCLUSION.
+    for ruta, arbol_ast in arboles.items():
+        if not (ruta.startswith("tests/security/") and ruta.count("/") == 2):
+            continue
+        for llamada in _llamadas_fichero(arbol[ruta], "sinc"):
+            for arg in llamada.args:
+                textos = [n.value for n in ast.walk(arg) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+                nombres = [n.id for n in ast.walk(arg) if isinstance(n, ast.Name)]
+                if any("el control positivo fallo" in t for t in textos) and "detalle" in nombres:
+                    motivos.append("negativo con detalle en la linea SIN CONCLUSION")
+    # K5: lo que puede llegar a una línea que el filtro publica (plan v9).
+    if EJECUTAR_CI in arboles:
+        _reglas_prefijos(arboles[EJECUTAR_CI], sin_conclusion)
+    for ruta, arbol_ast in arboles.items():
+        if (ruta.startswith("tests/security/") and ruta.count("/") == 2) or ruta == LANZAR:
+            # Caché por fichero y contenido, como la de ast.parse: cada
+            # mutante cambia como mucho un fichero (el job workflows tiene un
+            # timeout de 10 minutos).
+            clave = (ruta, arbol[ruta])
+            if clave not in _CACHE_K5:
+                motivos_k5, sin_k5 = [], []
+                _reglas_k5(ruta, arbol_ast, motivos_k5, sin_k5)
+                _CACHE_K5[clave] = (motivos_k5, sin_k5)
+            motivos.extend(_CACHE_K5[clave][0])
+            sin_conclusion.extend(_CACHE_K5[clave][1])
+    # 199 y 200: todo up de compose nombra sus servicios (oleada 1b, §5.3).
+    for ruta, arbol_ast in arboles.items():
+        if (ruta.startswith("tests/security/") and ruta.count("/") == 2) or ruta == LANZAR:
+            clave = (ruta, arbol[ruta])
+            if clave not in _CACHE_UP:
+                _CACHE_UP[clave] = tuple(_reglas_up(ruta, arbol_ast))
+            motivos.extend(_CACHE_UP[clave])
+    # 67, 69, 78, 79, 80 y K6: las llamadas a fijar_modos de la tabla literal.
+    for ruta, nombre in OBLIGADOS_C1.items():
+        if ruta not in arboles:
+            motivos.append(f"C1 ausente o duplicado: {nombre}")
+            continue
+        llamadas = llamadas_c1_fichero(arbol[ruta])
+        esperado = TABLA_C1.get(ruta) or []
+        arboles_c1 = [ast.unparse(c.args[0]) if c.args else "<sin arbol>" for c in llamadas]
+        # Cada entrada de la tabla tiene que estar tantas veces como en la
+        # tabla: si falta o sobra una, la llamada está ausente o duplicada.
+        if not esperado or any(arboles_c1.count(e) != esperado.count(e) for e in esperado):
+            motivos.append(f"C1 ausente o duplicado: {nombre}")
+        # Una llamada que no está en la tabla, o el orden cambiado.
+        if any(a not in esperado for a in arboles_c1) or (sorted(arboles_c1) == sorted(esperado)
+                                                         and arboles_c1 != esperado):
+            motivos.append(f"C1 con un arbol distinto del literal: {nombre}")
+        for llamada in llamadas:
+            primero = llamada.args[0] if llamada.args else None
+            if primero is None or not arbol_literal(primero):
+                motivos.append(f"C1 con un arbol no literal: {nombre}")
+            if primero is not None and _con_git(primero):
+                motivos.append(f"C1 sobre .git: {ruta}")
+            elementos = primero.elts if isinstance(primero, (ast.List, ast.Tuple)) else [primero]
+            if any(isinstance(e, ast.Name) and e.id == "RAIZ" for e in elementos):
+                motivos.append(f"C1 sobre RAIZ entero: {ruta}")
+            for clave in llamada.keywords:
+                if clave.arg != "excluir":
+                    continue
+                try:
+                    valor = ast.literal_eval(clave.value)
+                except ValueError:
+                    valor = None
+                if not isinstance(clave.value, ast.Tuple) or valor != EXCLUSIONES_PERMITIDAS:
+                    motivos.append(f"excluir fuera de la lista literal: {ruta}")
+    # 58, 59 y 68: el modo hostil de ejecutar_ci.py.
+    if EJECUTAR_CI not in arboles:
+        motivos.append("modo hostil ausente")
+        return
+    funciones = {n.name: n for n in ast.walk(arboles[EJECUTAR_CI]) if isinstance(n, ast.FunctionDef)}
+    hostil = funciones.get("modo_hostil")
+    umask = hostil and [c for c in _llamadas(hostil, "umask")
+                        if c.args and isinstance(c.args[0], ast.Constant) and c.args[0].value == 0o077]
+    if not hostil or not umask or not _llamadas(hostil, "cerrar_checkout") or not _llamadas(hostil, "evaluar_precontrol"):
+        motivos.append("modo hostil ausente")
+    for suborden in ("suborden_pila", "suborden_ruff", "suborden_vitest", "suborden_c5"):
+        if suborden not in funciones or not _llamadas(funciones[suborden], "modo_hostil"):
+            motivos.append("modo hostil ausente")
+    # C5: suborden_c5 usa el resultado del control temporal antes de informar
+    # de las imágenes. Por forma, no basta con que la llamada exista: un if
+    # cuya condición es exactamente "not control_c5(...)" (UnaryOp(Not,
+    # Call(Name("control_c5")))), con return False en su cuerpo y antes de la
+    # primera llamada a informar_c5. Así un control ignorado o neutralizado
+    # ("if not (control_c5(t) or True)") da motivo. Límite declarado: ningún
+    # caso sin Docker ejecuta suborden_c5; esto lo cubre la forma, no la
+    # ejecución.
+    c5 = funciones.get("suborden_c5")
+    informes = [c.lineno for c in _llamadas(c5, "informar_c5")] if c5 else []
+    guardas = [n for n in ast.walk(c5) if isinstance(n, ast.If)
+               and isinstance(n.test, ast.UnaryOp) and isinstance(n.test.op, ast.Not)
+               and isinstance(n.test.operand, ast.Call) and isinstance(n.test.operand.func, ast.Name)
+               and n.test.operand.func.id == "control_c5"
+               and any(isinstance(s, ast.Return) and isinstance(s.value, ast.Constant) and s.value.value is False
+                       for s in n.body)
+               and all(n.lineno < linea for linea in informes)] if c5 else []
+    if not guardas:
+        motivos.append("C5 sin control positivo en suborden_c5")
+    # C5: el control de ejecutar_ci.py prueba la misma orden que los
+    # Dockerfile, sobre la misma base final de cada imagen; si no, su PASA no
+    # diría nada de las imágenes.
+    constantes = {}
+    for nodo in ast.walk(arboles[EJECUTAR_CI]):
+        if isinstance(nodo, ast.Assign):
+            for objetivo in nodo.targets:
+                if isinstance(objetivo, ast.Name) and objetivo.id in ("ORDEN_CHMOD_C5", "BASES_CONTROL_C5"):
+                    try:
+                        constantes[objetivo.id] = ast.literal_eval(nodo.value)
+                    except ValueError:
+                        constantes[objetivo.id] = None
+    if constantes.get("ORDEN_CHMOD_C5") != ORDEN_C5:
+        motivos.append("C5 control con una orden distinta de la de los Dockerfile")
+    bases = constantes.get("BASES_CONTROL_C5")
+    for imagen, dockerfile in DOCKERFILE_DE_BASE_C5.items():
+        froms = [linea.split()[1] for linea in _texto(arbol, dockerfile).split("\n")
+                 if len(linea.split()) > 1 and linea.split()[0].upper() == "FROM"] if dockerfile in arbol else []
+        if not isinstance(bases, dict) or not froms or bases.get(imagen) != froms[-1]:
+            motivos.append(f"C5 control sobre una base distinta de la imagen: {imagen}")
+    literal = None
+    for nodo in ast.walk(arboles[EJECUTAR_CI]):
+        if isinstance(nodo, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "ESPERADO_PRECONTROL"
+                                                for t in nodo.targets):
+            literal = ast.literal_eval(nodo.value)
+    if literal != ESPERADO_PRECONTROL:
+        motivos.append("precontrol con literal distinto")
+
+
+def _reglas_c5(arbol, motivos, sin_conclusion):
+    """C5: los COPY y ADD de los dos Dockerfile, contra TABLA_C5, EXENTOS_C5 y
+    ETAPAS_C5. El motivo lleva la ruta y la línea del fichero."""
+    for ruta in DOCKERFILES_C5:
+        if ruta not in arbol:
+            motivos.append(f"C5 falta {ruta}")
+            continue
+        vistos = []
+        lineas = _texto(arbol, ruta).split("\n")
+        for numero, cruda in enumerate(lineas, 1):
+            # Sin "# syntax=": traería el frontend de Dockerfile de Docker Hub
+            # en cada build. Más estricta que BuildKit, que solo la lee al
+            # principio: aquí cuenta en cualquier línea. Hueco de la oleada 2:
+            # BUILDKIT_SYNTAX por --build-arg o por build.args del compose.
+            if re.match(r"\s*#\s*syntax\s*=", cruda, re.IGNORECASE):
+                motivos.append(f"C5 con # syntax=: {ruta}")
+            linea = cruda.strip()
+            palabras = linea.split()
+            if not palabras or palabras[0].upper() not in ("COPY", "ADD"):
+                continue
+            if linea.endswith("\\"):
+                # Una instrucción partida no se lee a medias.
+                sin_conclusion.append(f"C5 COPY en varias lineas: {ruta}:{numero}")
+                continue
+            inicio = 1
+            while inicio < len(palabras) and palabras[inicio].startswith("--"):
+                inicio += 1
+            opciones, resto = palabras[1:inicio], " ".join(palabras[inicio:])
+            etapas = [o[len("--from="):] for o in opciones if o.startswith("--from=")]
+            if palabras[0].upper() == "COPY" and len(etapas) == 1 and etapas[0] in ETAPAS_C5[ruta]:
+                continue
+            if linea in EXENTOS_C5[ruta]:
+                continue
+            if palabras[0].upper() == "COPY" and not etapas and resto in TABLA_C5[ruta]:
+                vistos.append(resto)
+                if any(o.startswith("--chmod") for o in opciones):
+                    motivos.append(f"C5 COPY de la tabla con --chmod: {ruta}:{numero}")
+                # La primera línea no vacía y no comentario tras el COPY tiene
+                # que ser su RUN literal: entre los dos no cabe nada que lea
+                # los ficheros con el modo del anfitrión.
+                siguiente = next((x.strip() for x in lineas[numero:] if x.strip() and not x.strip().startswith("#")),
+                                 None)
+                if siguiente != "RUN " + ORDEN_C5.replace("DESTINO", TABLA_C5[ruta][resto]):
+                    motivos.append(f"C5 sin RUN chmod literal tras el COPY: {ruta}:{numero}")
+                continue
+            motivos.append(f"C5 COPY del contexto fuera de la tabla: {ruta}")
+        for resto in TABLA_C5[ruta]:
+            if vistos.count(resto) != 1:
+                motivos.append(f"C5 COPY de la tabla ausente o duplicado: {ruta}: {resto}")
+
+
+def revisar(arbol):
+    """Devuelve (motivos, sin_conclusion)."""
+    motivos, sin_conclusion = [], []
+    _reglas_github(arbol, motivos)
+    _reglas_c5(arbol, motivos, sin_conclusion)
+    for ruta in (CI, CONTROL):
+        if ruta not in arbol:
+            continue
+        texto = _texto(arbol, ruta)
+        try:
+            doc = cargar_yaml(texto)
+        except FueraDelSubconjunto as error:
+            sin_conclusion.append(f"yaml fuera del subconjunto en {ruta}: {error}")
+            continue
+        _reglas_comunes(ruta, doc, texto, motivos)
+        if ruta == CI:
+            _reglas_ci(doc, texto, motivos)
+        else:
+            _reglas_control(doc, texto, motivos)
+    if DEPENDABOT in arbol:
+        try:
+            cargar_yaml(_texto(arbol, DEPENDABOT))
+        except FueraDelSubconjunto as error:
+            sin_conclusion.append(f"yaml fuera del subconjunto en {DEPENDABOT}: {error}")
+    _reglas_codigo(arbol, motivos, sin_conclusion)
+    return motivos, sin_conclusion
+
+
+# ---------------------------------------------------------------------------
+# Mutantes
+# ---------------------------------------------------------------------------
+
+class MutanteDefectuoso(Exception):
+    pass
+
+
+def _reemplazar(texto, original, mutado):
+    if texto.count(original) != 1:
+        raise MutanteDefectuoso(f"el original aparece {texto.count(original)} veces: {original[:50]!r}")
+    return texto.replace(original, mutado)
+
+
+def _bloque_job(texto, job):
+    inicio = texto.find(f"\n  {job}:\n")
+    if inicio == -1 or texto.count(f"\n  {job}:\n") != 1:
+        raise MutanteDefectuoso(f"job {job} no encontrado una sola vez")
+    inicio += 1
+    siguiente = re.search(r"\n  [A-Za-z#]", texto[inicio + 1:])
+    fin = len(texto) if siguiente is None else inicio + 1 + siguiente.start() + 1
+    return inicio, fin
+
+
+def en_fichero(ruta, original, mutado):
+    def aplicar(arbol):
+        arbol[ruta] = _reemplazar(arbol[ruta].decode("utf-8"), original, mutado).encode("utf-8")
+    return aplicar
+
+
+def en_job(job, original, mutado):
+    def aplicar(arbol):
+        texto = arbol[CI].decode("utf-8")
+        inicio, fin = _bloque_job(texto, job)
+        arbol[CI] = (texto[:inicio] + _reemplazar(texto[inicio:fin], original, mutado) + texto[fin:]).encode("utf-8")
+    return aplicar
+
+
+def sin_job(job, sustituto=""):
+    def aplicar(arbol):
+        texto = arbol[CI].decode("utf-8")
+        inicio, fin = _bloque_job(texto, job)
+        arbol[CI] = (texto[:inicio] + sustituto + texto[fin:]).encode("utf-8")
+    return aplicar
+
+
+def nuevo_al_final(ruta, texto):
+    def aplicar(arbol):
+        arbol[ruta] = arbol[ruta] + texto.encode("utf-8")
+    return aplicar
+
+
+def nuevo_fichero(ruta, contenido):
+    def aplicar(arbol):
+        if ruta in arbol:
+            raise MutanteDefectuoso(f"{ruta} ya existe")
+        arbol[ruta] = contenido
+    return aplicar
+
+
+# Árboles que ponen los mutantes de C1 en el primer argumento.
+ARBOLES_MUTANTES = {"raiz": "[RAIZ]", "git": '[RAIZ / "db" / ".git"]', "comprension": '[x for x in [RAIZ / "db"]]'}
+
+
+def c1(ruta, modo):
+    """Mutantes de C1 sobre la primera sentencia con una llamada a fijar_modos
+    (la que tenga excluir, en el modo "excluir"): "menos" la comenta (con un
+    pass para que siga siendo Python; es la misma transformación que usa C8a
+    en cada llamada), "mas" la duplica, "excluir" amplía la lista y "raiz",
+    "git" y "comprension" cambian el árbol por el de ARBOLES_MUTANTES."""
+    def aplicar(arbol):
+        texto = arbol[ruta].decode("utf-8")
+        lineas = texto.split("\n")
+        sentencias = [n for n in ast.walk(ast.parse(texto)) if isinstance(n, ast.Expr)
+                      and isinstance(n.value, ast.Call) and _llamadas(n, "fijar_modos")]
+        if modo == "excluir":
+            sentencias = [s for s in sentencias if any(k.arg == "excluir" for k in s.value.keywords)]
+        if not sentencias:
+            raise MutanteDefectuoso(f"{ruta} no tiene la llamada a fijar_modos que necesita el mutante")
+        s = min(sentencias, key=lambda n: n.lineno)
+        bloque = lineas[s.lineno - 1:s.end_lineno]
+        sangria = bloque[0][:len(bloque[0]) - len(bloque[0].lstrip())]
+        if modo == "menos":
+            nuevo = [sangria + "pass  # " + bloque[0].lstrip()] + ["# " + linea for linea in bloque[1:]]
+        elif modo == "mas":
+            nuevo = bloque + bloque
+        elif modo == "excluir":
+            unido = "\n".join(bloque)
+            nuevo = _reemplazar(unido, 'excluir=("secrets",)', 'excluir=("secrets", "app")').split("\n")
+        else:
+            arg = s.value.args[0]
+            inicio = lineas[arg.lineno - 1].encode()[:arg.col_offset].decode()
+            fin = lineas[arg.end_lineno - 1].encode()[arg.end_col_offset:].decode()
+            lineas[arg.lineno - 1:arg.end_lineno] = [inicio + ARBOLES_MUTANTES[modo] + fin]
+            arbol[ruta] = "\n".join(lineas).encode("utf-8")
+            return
+        lineas[s.lineno - 1:s.end_lineno] = nuevo
+        arbol[ruta] = "\n".join(lineas).encode("utf-8")
+    return aplicar
+
+
+RUN_RUFF = "        run: python3 tests/security/ejecutar_ci.py ruff\n"
+USES_CHECKOUT = f"actions/checkout@{SHA_CHECKOUT} # v7.0.1"
+OTRO_SHA = "1" * 40
+PERMISOS_RUFF = "    permissions:\n      contents: read\n"
+BLOQUE_ON = ("on:\n  pull_request:\n  push:\n    branches:\n      - main\n  workflow_dispatch:\n  schedule:\n"
+             "    - cron: '17 6 * * 1'\n")
+NEG_NUEVO = ('        sinc(f"{nombre}: el control positivo fallo")\n'
+             '        if detalle:\n'
+             '            p(f"   {detalle}")\n')
+NEG_VIEJO = '        sinc(f"{nombre}: el control positivo fallo {detalle}".rstrip())\n'
+WEB = "tests/security/verificar_web.py"
+# El arranque final de ejecutar_ci.py, para ligar main justo antes (S1).
+FIN_EJECUTAR_CI = '\nif __name__ == "__main__":\n'
+VERIFICAR_CI = "tests/security/verificar_ci.py"
+ESCANEOS = "tests/security/verificar_escaneos.py"
+ESQUEMA = "tests/security/verificar_esquema.py"
+INYECCION = "tests/security/verificar_inyeccion.py"
+UP_INYECCION = 'dc("up", "-d", "--build", "--wait", "postgres", "redis", "api", "caddy")'
+GOOGLE_REAL = "tests/security/verificar_google_real.py"
+MODOS = "tests/security/modos_montaje.py"
+DOCKERFILE = "Dockerfile"
+PROXY_DOCKERFILE = "proxy/Dockerfile"
+COPY_API = "COPY app/ /srv/app/\n"
+# Las dos bases finales, para el mutante 198.
+BASE_CADDY = "caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0"
+BASE_PYTHON = "python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1"
+BASE_PROXY_CONTROL = f'    "proxy": "{BASE_CADDY}",\n'
+RUN_API = "RUN find /srv/app -type d -exec chmod 0755 {} + && find /srv/app -type f -exec chmod 0644 {} +\n"
+# Motivos literales de K5a y K5b.
+_K5A = "salida de orden en una linea de resultado ({forma}): {ruta}"
+_K5B = "salida de orden sin !r en un print ({forma}): {ruta}"
+_ESCRITURA = "escritura fuera de p() ({forma}): {ruta}"
+# La línea del escape, tal como está en el cuerpo de p() (con sangría).
+ESCAPE_P = '    texto = texto.replace("\\r", "\\\\r").replace("\\n", "\\\\n")\n'
+# Control positivo estático de K5 (plan v9): una condición con r.out, un !r
+# en una línea sangrada, un literal, una variable con !r, una concatenación
+# con un literal no vacío delante y el re-raise desnudo no dan motivo. Pasada
+# mínima: tampoco import sys sin alias, sys.argv, getattr con una constante
+# que no escribe, sys.exit() sin argumento, con un entero, con un IfExp de
+# enteros o con main() (web no tiene return en main), ni un assert sin
+# mensaje. Si una regla nueva es demasiado amplia, este control lo nota.
+# vars(x) con argumento solo lee: no invalida el sys.exit(main()) del control.
+CONTROL_K5 = ('\n\ndef _control_k5(r, x):\n    pasa(r.out == "x", "lit")\n    p(f"   {r.err!r}")\n'
+              '    p("literal")\n    p(f"   {x!r}")\n    p("PASA  " + x)\n'
+              "    try:\n        pass\n    except ValueError:\n        raise\n"
+              '    import sys\n    p(f"   {sys.argv!r}")\n    getattr(os, "O_NOFOLLOW", 0)\n    assert x\n'
+              "    sys.exit()\n    sys.exit(1)\n    sys.exit(0 if x else 1)\n    sys.exit(main())\n"
+              '    getattr(sys, "argv")\n    vars(x)\n')
+
+
+def _run_ruff(mutado):
+    return en_job("ruff", RUN_RUFF, f"        run: {mutado}\n")
+
+
+def _k5(n, codigo, esperado, ruta=WEB):
+    """Mutante de K5: una función nueva al final del fichero con la línea."""
+    return n, nuevo_al_final(ruta, f"\n\ndef _mutante_k5(r, x, proceso, linea):\n    {codigo}\n"), esperado
+
+
+def intercambiar(ruta, primera, segunda):
+    """Intercambia dos líneas que aparecen una sola vez cada una."""
+    def aplicar(arbol):
+        texto = arbol[ruta].decode("utf-8")
+        for linea in (primera, segunda):
+            if texto.count(linea) != 1:
+                raise MutanteDefectuoso(f"la linea aparece {texto.count(linea)} veces: {linea.strip()[:50]!r}")
+        marca = "\0INTERCAMBIO\0"
+        texto = texto.replace(primera, marca).replace(segunda, primera).replace(marca, segunda)
+        arbol[ruta] = texto.encode("utf-8")
+    return aplicar
+
+
+MUTANTES = [
+    (1, en_fichero(CI, "on:\n  pull_request:\n", "on:\n  pull_request_target:\n  pull_request:\n"),
+     "disparador prohibido: pull_request_target"),
+    (2, en_fichero(CI, "on:\n  pull_request:\n", "on:\n  workflow_run:\n  pull_request:\n"),
+     "disparador prohibido: workflow_run"),
+    (3, en_job("ruff", PERMISOS_RUFF, "    permissions:\n      contents: write\n"), "permiso de escritura: contents"),
+    (4, en_fichero(CI, "\npermissions: {}\n", "\npermissions: write-all\n"), "permisos globales: write-all"),
+    (5, en_job("ruff", USES_CHECKOUT, "actions/checkout@v7"), "accion sin SHA de 40 hex: actions/checkout@v7"),
+    (6, en_job("ruff", RUN_RUFF, RUN_RUFF + f"      - uses: actions/cache@{OTRO_SHA}\n"),
+     "accion fuera de la lista blanca: actions/cache"),
+    (7, _run_ruff("python3 tests/security/ejecutar_ci.py ruff ${{ github.event.pull_request.title }}"),
+     "expresion prohibida en run: github.event"),
+    (8, _run_ruff("python3 tests/security/ejecutar_ci.py ruff secrets.X"), "referencia a secrets."),
+    (9, en_job("ruff", RUN_RUFF, RUN_RUFF + f"      - uses: actions/upload-artifact@{OTRO_SHA}\n"),
+     "accion fuera de la lista blanca: actions/upload-artifact"),
+    *[(10 + i, _run_ruff(f"python3 tests/security/ejecutar_ci.py ruff {ruta}"), f"ruta prohibida en el CI: {ruta}")
+      for i, ruta in enumerate(RUTAS_PROHIBIDAS)],
+    (17, en_job("ruff", f"    runs-on: {RUNNER}\n", "    runs-on: self-hosted\n"), "runner no permitido: self-hosted"),
+    (18, en_job("ruff", "    timeout-minutes: 10\n", ""), "job sin timeout-minutes: ruff"),
+    (19, en_job("ruff", "          persist-credentials: false\n", "          persist-credentials: true\n"),
+     "checkout sin persist-credentials: false"),
+    (20, en_job("veredicto", "    if: always()\n", ""), "veredicto sin if: always()"),
+    (21, en_fichero(CI, "  # veredicto corre siempre",
+                    "  extra:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 5\n    permissions: {}\n    steps:\n"
+                    "      - run: echo hola\n\n  # veredicto corre siempre"), "job fuera de la lista blanca: extra"),
+    (22, en_job("ruff", "    timeout-minutes: 10\n", "    timeout-minutes: 10\n    continue-on-error: true\n"),
+     "continue-on-error en un job"),
+    (23, en_job("ruff", RUN_RUFF, RUN_RUFF + "        continue-on-error: true\n"), "continue-on-error en un paso"),
+    (24, en_job("ruff", "      - name: ruff\n", "      - name: ruff\n        if: false\n"),
+     "if de paso fuera de la lista blanca"),
+    (25, _run_ruff("python3 tests/security/ejecutar_ci.py ruff || true"), "|| true en run"),
+    (26, _run_ruff("set +e && python3 tests/security/ejecutar_ci.py ruff"), "set +e en run"),
+    (27, en_fichero(CI, "\npermissions: {}\n", "\n"), "falta permissions: {} en la raiz"),
+    (28, en_job("veredicto", "      - funcionales\n", ""), "veredicto no depende de los 21 jobs"),
+    (29, en_job("veredicto", 'test "$R" = "success,', 'test "$R" = "'),
+     "veredicto: cadena de test distinta del literal"),
+    *[(30 + i, en_job("ruff", PERMISOS_RUFF, PERMISOS_RUFF + f"      {permiso}: write\n"),
+       f"permiso de escritura: {permiso}") for i, permiso in enumerate(("id-token", "actions", "pull-requests", "checks"))],
+    (34, en_job("ruff", USES_CHECKOUT, "./x"), "accion local: ./"),
+    (35, en_job("ruff", USES_CHECKOUT, "docker://x"), "accion docker://"),
+    (36, sin_job("ruff", f"  ruff:\n    uses: org/repo/.github/workflows/x.yml@{OTRO_SHA}\n\n"),
+     "workflow reutilizable a nivel de job"),
+    (37, en_job("ruff", "    timeout-minutes: 10\n", "    timeout-minutes: 10\n    container: ubuntu:24.04\n"),
+     "container en un job"),
+    (38, en_job("ruff", "    timeout-minutes: 10\n",
+                "    timeout-minutes: 10\n    services:\n      bd:\n        image: postgres\n"), "services en un job"),
+    (39, en_job("ruff", RUN_RUFF, "        env:\n          X: ${{ github.sha }}\n" + RUN_RUFF),
+     "expresion en env de ci.yml"),
+    (40, _run_ruff("python3 tests/security/ejecutar_ci.py ruff ${{ github.head_ref }}"),
+     "expresion prohibida en run: github.head_ref"),
+    (41, _run_ruff("python3 tests/security/ejecutar_ci.py ruff github.token"), "github.token en ci.yml"),
+    (42, en_fichero(CI, BLOQUE_ON, "on:\n  - pull_request_target\n  - pull_request\n"),
+     "disparador prohibido: pull_request_target"),
+    (43, en_fichero(CI, "  pull_request:\n  push:\n", "  pull_request:\n    paths-ignore:\n      - docs\n  push:\n"),
+     "filtro en pull_request: paths-ignore"),
+    (44, en_fichero(CI, "  pull_request:\n  push:\n", "  pull_request:\n    branches:\n      - main\n  push:\n"),
+     "filtro en pull_request: branches"),
+    (45, en_job("ruff", RUN_RUFF, "        env:\n          ACTIONS_ALLOW_UNSECURE_COMMANDS: true\n" + RUN_RUFF),
+     "ACTIONS_ALLOW_UNSECURE_COMMANDS"),
+    (46, en_fichero(CI, "  workflow_dispatch:\n  schedule:\n",
+                    "  workflow_dispatch:\n    inputs:\n      x:\n        type: string\n  schedule:\n"),
+     "workflow_dispatch con inputs"),
+    (47, en_job("ruff", f"    runs-on: {RUNNER}\n", "    runs-on: ubuntu-latest\n"),
+     "runner no permitido: ubuntu-latest"),
+    (48, nuevo_fichero(".github/workflows/extra.yaml", b"name: extra\n"),
+     "fichero fuera de la lista blanca: .github/workflows/extra.yaml"),
+    (49, nuevo_fichero(".github/actions/x/action.yml", b"name: x\n"),
+     "directorio fuera de la lista blanca: .github/actions/"),
+    (50, en_job("ruff", '          test -n "$ImageVersion"\n', ""),
+     "paso de ImageVersion sin comprobar que no este vacia"),
+    (51, en_job("ruff", USES_CHECKOUT, f"actions/checkout@{OTRO_SHA}"), "SHA de checkout distinto del literal"),
+    (52, en_fichero(CONTROL, f"          {LINEA_TOKEN}\n", f"          {LINEA_TOKEN}\n          OTRO: ${{{{ github.sha }}}}\n"),
+     "expresion no permitida en control-token.yml"),
+    (53, _run_ruff("python3 tests/security/ejecutar_ci.py ruff --conservar"), "opcion --conservar en el CI"),
+    (54, _run_ruff("python3 tests/security/verificar_web.py"), "bateria sin filtro: verificar_web.py"),
+    (55, _run_ruff("python3 tests/funcionales/lanzar.py"), "lanzador sin filtro: tests/funcionales/lanzar.py"),
+    (56, en_job("veredicto", "${{ needs.ruff.result }}", "success"), "veredicto con un resultado fijo"),
+    (57, en_job("veredicto", '        run: test "$R"', '          S: ${{ github.sha }}\n        run: test "$R"'),
+     "expresion no permitida en el env de veredicto"),
+    (58, en_fichero(EJECUTAR_CI, "    cerrar_checkout(raiz)\n", ""), "modo hostil ausente"),
+    (59, en_fichero(EJECUTAR_CI, '{"umask": "0077", "checkout"', '{"umask": "0022", "checkout"'),
+     "precontrol con literal distinto"),
+    (60, en_job("escaneos", "          fetch-depth: 0\n", ""), "escaneos con clon superficial"),
+    (61, en_job("web", "bateria web", "bateria sesion"), "job y bateria no coinciden: web"),
+    (62, sin_job("arranque"), "job ausente: arranque"),
+    (63, _run_ruff("sudo python3 tests/security/ejecutar_ci.py ruff"), "sudo en run"),
+    (64, _run_ruff("python3 tests/security/ejecutar_ci.py ruff --privileged"),
+     "docker privilegiado, socket o login en run"),
+    (65, nuevo_fichero("tests/nota.txt", CADENA_SIN_C1 + b"=1\n"), f"{CADENA_SIN_C1.decode()} prohibido: tests/nota.txt"),
+    (66, en_fichero(WEB, NEG_NUEVO, NEG_VIEJO), "negativo con detalle en la linea SIN CONCLUSION"),
+    # Comentada con su sangría y un pass delante, para que el fichero siga
+    # siendo Python válido aunque la llamada sea la única sentencia del bloque.
+    (67, c1(WEB, "menos"), "C1 ausente o duplicado: web"),
+    (68, en_fichero(EJECUTAR_CI, '    p(f"   umask natural: {umask_actual()}")\n    os.umask(0o077)\n',
+                    '    p(f"   umask natural: {umask_actual()}")\n'), "modo hostil ausente"),
+    (69, c1(WEB, "excluir"), f"excluir fuera de la lista literal: {WEB}"),
+    (70, en_job("ruff", "    timeout-minutes: 10\n", "    timeout-minutes: 11\n"), "timeout distinto del literal: ruff"),
+    *[(71 + i, nuevo_al_final(WEB, f'\n\ndef _mutante_k5(r, proceso):\n    pasa(True, f"x {{{expresion}}}")\n'),
+       f"salida de orden en una linea de resultado ({atributo}): {WEB}")
+      for i, (atributo, expresion) in enumerate((("err", "r.err"), ("out", "r.out"), ("todo", "r.todo"),
+                                                 ("stdout", "proceso.stdout"), ("stderr", "proceso.stderr")))],
+    (76, c1(WEB, "mas"), "C1 ausente o duplicado: web"),
+    (77, c1(WEB, "raiz"), f"C1 sobre RAIZ entero: {WEB}"),
+    # Plan v8: un .git en el árbol (decisión 1), un árbol fuera de la
+    # gramática cerrada (decisión 5) y datos/ de vuelta en C1 (decisión 3).
+    (78, c1(WEB, "git"), f"C1 sobre .git: {WEB}"),
+    (79, c1(WEB, "comprension"), "C1 con un arbol no literal: web"),
+    (80, en_fichero(LANZAR, "fijar_modos([DIR_PRUEBAS, salida])", "fijar_modos([DIR_PRUEBAS, datos, salida])"),
+     "C1 ausente o duplicado: funcionales"),
+    # Plan v9, condición 5: dos llamadas C1 intercambiadas, el orden cambia.
+    (81, intercambiar(ESCANEOS, "    fijar_modos([control_h2.parent])\n", "    fijar_modos([cliente.parent])\n"),
+     "C1 con un arbol distinto del literal: escaneos"),
+    # Plan v9, K5a y K5b: una forma por mutante.
+    _k5(82, 'pasa(True, "x " + r.err)', _K5A.format(forma="err", ruta=WEB)),
+    _k5(83, 'p(" ".join(x.err))', _K5B.format(forma="err", ruta=WEB)),
+    _k5(84, 'raise Parada(f"x {logs_broker()}")', _K5A.format(forma="logs_broker()", ruta=WEB)),
+    _k5(85, 'pasa(True, f"x {r.get(\'cuerpo\')}")', _K5A.format(forma="cuerpo", ruta=WEB)),
+    _k5(86, 'p("PARADA: " f"{r.err}")', _K5A.format(forma="err", ruta=WEB)),
+    _k5(87, 'p(f"FALLA {r.out}")', _K5A.format(forma="out", ruta=WEB)),
+    _k5(88, 'negativo(f"x {r.out}", True, True)', _K5A.format(forma="out", ruta=WEB)),
+    _k5(89, 'p(f"   {r.out}")', _K5B.format(forma="out", ruta=WEB)),
+    _k5(90, 'p("   " + r.out)', _K5B.format(forma="out", ruta=WEB)),
+    _k5(91, 'raise SinRed(f"{r.err}")', _K5A.format(forma="err", ruta=WEB)),
+    _k5(92, "raise OtraExcepcion(r.out)", _K5A.format(forma="out", ruta=WEB)),
+    # La firma de negativo cambiada: las posiciones de la tabla ya no valen,
+    # SIN CONCLUSION (MUTANTES_SIN_CONCLUSION).
+    (93, en_fichero(EJECUTAR_CI, "    def negativo(cond, control, texto):\n", "    def negativo(cond, texto, control):\n"),
+     f"firma distinta de la tabla K5: {EJECUTAR_CI}"),
+    _k5(94, 'negativo(True, True, f"x {r.out}")', _K5A.format(forma="out", ruta=MODOS), ruta=MODOS),
+    # K5c: el cuerpo canónico, print() solo en p() y solo_terminal(), una
+    # línea por p() (ERROR INESPERADO y esquema) y el cargador.
+    (95, en_fichero(WEB, ESCAPE_P, ""), f"p() distinto del literal: {WEB}"),
+    (96, en_fichero(GOOGLE_REAL, "    # Es la única función, además de p(), que puede llamar a print() (K5c).\n"
+                    "    # Un salto de línea o un retorno de carro dentro de texto no puede crear\n"
+                    "    # otra línea en el log: el filtro del CI publica línea a línea (K5c).\n" + ESCAPE_P, ""),
+     f"solo_terminal() distinto del literal: {GOOGLE_REAL}"),
+    _k5(97, 'print("hola")', f"print() fuera de p(): {WEB}"),
+    (98, en_fichero(WEB, '        p("ERROR INESPERADO:")\n        p(f"   {traceback.format_exc()!r}")\n',
+                    '        p("ERROR INESPERADO:\\n" + traceback.format_exc())\n'),
+     f"p() con un salto de linea literal: {WEB}"),
+    (99, en_fichero(ESQUEMA, '    p(f"salida: {r.lineas()}")\n    p(f"errores: {r.err.strip()[:400]!r}")\n',
+                    '    p(f"salida: {r.lineas()}\\nerrores: {r.err.strip()[:400]!r}")\n'),
+     f"p() con un salto de linea literal: {ESQUEMA}"),
+    (100, en_fichero(WEB, '    raise SystemExit("PARADA: modos_montaje.py no existe o no es un fichero normal")\n',
+                     '    raise SystemExit("PARADA: modos_montaje.py no existe: " + r.err)\n'),
+     _K5A.format(forma="err", ruta=WEB)),
+    # K5d: el primer trozo de p() literal, y la cuenta exacta de excepciones.
+    _k5(101, "p(r.out)", f"p() con un primer trozo no literal: {WEB}"),
+    _k5(102, "p(x)", f"p() con un primer trozo no literal: {WEB}"),
+    _k5(103, "p(linea)", f"p() con un primer trozo no literal: {EJECUTAR_CI}", ruta=EJECUTAR_CI),
+    # 5.ª pasada, C-a: un literal vacío delante o un % no fijan el comienzo.
+    _k5(104, 'p("" + x)', f"p() con un primer trozo no literal: {WEB}"),
+    _k5(105, 'p("%s" % x)', f"p() con un primer trozo no literal: {WEB}"),
+    _k5(106, 'p(("" if x else "") + x)', f"p() con un primer trozo no literal: {WEB}"),
+    # C-b: escrituras que no pasan por p(), una por forma, y raise de una
+    # excepción ya construida.
+    _k5(107, 'builtins.print("x")', _ESCRITURA.format(forma="builtins.print", ruta=WEB)),
+    _k5(108, "escribir = print", _ESCRITURA.format(forma="print sin llamar (alias)", ruta=WEB)),
+    _k5(109, 'sys.stdout.write("x")', _ESCRITURA.format(forma="sys.stdout", ruta=WEB)),
+    _k5(110, 'sys.stderr.write("x")', _ESCRITURA.format(forma="sys.stderr", ruta=WEB)),
+    _k5(111, 'os.write(1, b"x")', _ESCRITURA.format(forma="os.write", ruta=WEB)),
+    _k5(112, "traceback.print_exc()", _ESCRITURA.format(forma="traceback.print_exc", ruta=WEB)),
+    _k5(113, "traceback.print_exception(x)", _ESCRITURA.format(forma="traceback.print_exception", ruta=WEB)),
+    _k5(114, "traceback.print_stack()", _ESCRITURA.format(forma="traceback.print_stack", ruta=WEB)),
+    _k5(115, "import logging", _ESCRITURA.format(forma="import logging", ruta=WEB)),
+    _k5(116, 'logging.warning("x")', _ESCRITURA.format(forma="logging", ruta=WEB)),
+    _k5(117, "e = Parada(r.out)\n    raise e", f"raise de una excepcion ya construida: {WEB}"),
+    # Q3: los huecos de cobertura de K5a, uno por posición, clave, rama y prefijo.
+    _k5(118, 'sinc(f"x {r.err}")', _K5A.format(forma="err", ruta=WEB)),
+    _k5(119, 'falla(f"x {r.err}")', _K5A.format(forma="err", ruta=WEB)),
+    _k5(120, 'pasa(True, texto=f"x {r.out}")', _K5A.format(forma="out", ruta=WEB)),
+    _k5(121, 'negativo(nombre=f"x {r.out}", cond=True, control_ok=True)', _K5A.format(forma="out", ruta=WEB)),
+    _k5(122, 'caso(True, f"x {r.out}")', _K5A.format(forma="out", ruta=EJECUTAR_CI), ruta=EJECUTAR_CI),
+    _k5(123, 'negativo("n", r, f"x {r.err}", True)', _K5A.format(forma="err", ruta=ESQUEMA), ruta=ESQUEMA),
+    _k5(124, 'negativo("n", r, "t", True, f"x {r.err}")', _K5A.format(forma="err", ruta=ESQUEMA), ruta=ESQUEMA),
+    _k5(125, 'p(("PASA  " if x else "FALLA ") + f"{r.out!r}")', _K5A.format(forma="out", ruta=WEB)),
+    _k5(126, 'p(f"SIN CONCLUSION {r.out!r}")', _K5A.format(forma="out", ruta=WEB)),
+    _k5(127, 'p(f"=== {r.out!r}")', _K5A.format(forma="out", ruta=WEB)),
+    _k5(128, 'p(f"RESULTADO GLOBAL: {r.out!r}")', _K5A.format(forma="out", ruta=WEB)),
+    _k5(129, 'p(f"ERROR INESPERADO: {r.out!r}")', _K5A.format(forma="out", ruta=WEB)),
+    # Pasada mínima de la oleada 0: alias de los módulos que escriben,
+    # getattr y salidas indirectas (exit, quit, warnings y assert con mensaje),
+    # una forma por mutante.
+    _k5(130, 'sys.__stdout__.write("x")', _ESCRITURA.format(forma="sys.__stdout__", ruta=WEB)),
+    _k5(131, "from sys import stdout", _ESCRITURA.format(forma="from sys import stdout", ruta=WEB)),
+    _k5(132, 'import sys as s\n    s.stdout.write("x")', _ESCRITURA.format(forma="import sys as s", ruta=WEB)),
+    _k5(133, "s = sys", _ESCRITURA.format(forma="sys sin atributo (alias)", ruta=WEB)),
+    _k5(134, 'getattr(sys, "stdout")', _ESCRITURA.format(forma="getattr(sys, 'stdout')", ruta=WEB)),
+    _k5(135, "getattr(sys, x)", _ESCRITURA.format(forma="getattr(sys, no constante)", ruta=WEB)),
+    _k5(136, "sys.exit(r.out)", _ESCRITURA.format(forma="sys.exit con argumento no entero", ruta=WEB)),
+    _k5(137, "salir = sys.exit", _ESCRITURA.format(forma="sys.exit sin llamar (alias)", ruta=WEB)),
+    _k5(138, "exit(r.out)", _ESCRITURA.format(forma="exit", ruta=WEB)),
+    _k5(139, "quit(r.out)", _ESCRITURA.format(forma="quit", ruta=WEB)),
+    _k5(140, "builtins.exit(r.out)", _ESCRITURA.format(forma="builtins.exit", ruta=WEB)),
+    _k5(141, 'getattr(sys, "exit")(r.out)', _ESCRITURA.format(forma="getattr(sys, 'exit')", ruta=WEB)),
+    _k5(142, '__builtins__.print("x")', _ESCRITURA.format(forma="__builtins__", ruta=WEB)),
+    _k5(143, "import warnings", _ESCRITURA.format(forma="import warnings", ruta=WEB)),
+    _k5(144, 'warnings.warn("x")', _ESCRITURA.format(forma="warnings", ruta=WEB)),
+    _k5(145, "assert x, r.out", _ESCRITURA.format(forma="assert con mensaje", ruta=WEB)),
+    _k5(146, 'assert x, "x"', _ESCRITURA.format(forma="assert con mensaje", ruta=WEB)),
+    # sys.exit(main(...)) solo vale si main devuelve enteros: un return que no
+    # lo es en el main de ejecutar_ci hace que su sys.exit dé motivo.
+    (147, en_fichero(EJECUTAR_CI, "    return 0 if ok else 1\n", "    return 0 if ok else str(ok)\n"),
+     _ESCRITURA.format(forma="sys.exit con argumento no entero", ruta=EJECUTAR_CI)),
+    # 2.ª vuelta, Q1: el IfExp con una rama no entera en la llamada misma.
+    _k5(148, "sys.exit(r.out if x else 0)", _ESCRITURA.format(forma="sys.exit con argumento no entero", ruta=WEB)),
+    # S1: otra ligadura de main en ejecutar_ci (decorador, reasignación,
+    # lambda, def dentro de un if e import) hace que su sys.exit(main(...))
+    # dé motivo, aunque el def main siga devolviendo enteros.
+    *[(149 + i, en_fichero(EJECUTAR_CI, original, mutado),
+       _ESCRITURA.format(forma="sys.exit con argumento no entero", ruta=EJECUTAR_CI))
+      for i, (original, mutado) in enumerate((
+          ("\ndef main(argv):\n", "\n@decorar\ndef main(argv):\n"),
+          (FIN_EJECUTAR_CI, "\nmain = str\n" + FIN_EJECUTAR_CI),
+          (FIN_EJECUTAR_CI, '\nmain = lambda argv: "x"\n' + FIN_EJECUTAR_CI),
+          (FIN_EJECUTAR_CI, '\nif True:\n    def main(argv):\n        return "x"\n' + FIN_EJECUTAR_CI),
+          (FIN_EJECUTAR_CI, "\nfrom json import dumps as main\n" + FIN_EJECUTAR_CI)))],
+    # S2: atributos de sys fuera de la lista blanca, __import__ e input.
+    _k5(154, 'sys.modules["sys"].stdout.write("x")', _ESCRITURA.format(forma="sys.modules fuera de la lista blanca",
+                                                                       ruta=WEB)),
+    _k5(155, 'sys.__dict__["stdout"].write("x")', _ESCRITURA.format(forma="sys.__dict__ fuera de la lista blanca",
+                                                                     ruta=WEB)),
+    _k5(156, "sys.excepthook = x", _ESCRITURA.format(forma="sys.excepthook fuera de la lista blanca", ruta=WEB)),
+    _k5(157, '__import__("sys")', _ESCRITURA.format(forma="__import__", ruta=WEB)),
+    _k5(158, 'input("x")', _ESCRITURA.format(forma="input", ruta=WEB)),
+    # Vuelta final: vías dinámicas (159-169) y una por rama de _liga_main
+    # (170-177), todas en ejecutar_ci justo antes del arranque final.
+    *[(159 + i, en_fichero(EJECUTAR_CI, FIN_EJECUTAR_CI, "\n" + codigo + "\n" + FIN_EJECUTAR_CI),
+       _ESCRITURA.format(forma="sys.exit con argumento no entero", ruta=EJECUTAR_CI))
+      for i, codigo in enumerate((
+          'globals()["main"] = str',
+          'locals()["main"] = str',
+          'vars()["main"] = str',
+          'ns = {}\nexec("x", ns)',
+          'exec("x")',
+          'eval("x")',
+          "import __main__",
+          'setattr(x, "main", str)',
+          'delattr(x, "main")',
+          'importlib.import_module("__main__").main = str',
+          'y = "__main__"',
+          "def f(main):\n    pass",
+          "def f():\n    global main",
+          "def f():\n    def g():\n        nonlocal main",
+          "try:\n    pass\nexcept ValueError as main:\n    pass",
+          "match x:\n    case main:\n        pass",
+          "for main in []:\n    pass",
+          "(main := str)",
+          "del main"))],
+    # La última línea de este fichero, devuelta a sys.exit(main()): como
+    # verificar_ci usa exec, su main no vale y tiene que dar motivo. El
+    # original va partido para que no aparezca dos veces en el fichero.
+    (178, en_fichero(VERIFICAR_CI, "    sys.exit(0 if main() == 0 " + "else 1)\n", "    sys.exit(main())\n"),
+     _ESCRITURA.format(forma="sys.exit con argumento no entero", ruta=VERIFICAR_CI)),
+    # Ramas que faltaban, cada una sin la constante "__main__" para que salte
+    # solo su regla: import_module como atributo y como nombre, vars sin
+    # llamar, from __main__, class main, async def main, MatchStar y
+    # MatchMapping.
+    *[(179 + i, en_fichero(EJECUTAR_CI, FIN_EJECUTAR_CI, "\n" + codigo + "\n" + FIN_EJECUTAR_CI),
+       _ESCRITURA.format(forma="sys.exit con argumento no entero", ruta=EJECUTAR_CI))
+      for i, codigo in enumerate((
+          "importlib.import_module(x).main = str",
+          "from importlib import import_module\nimport_module(x)",
+          "v = vars",
+          "from __main__ import x",
+          "class main:\n    pass",
+          "async def main():\n    pass",
+          "match x:\n    case [*main]:\n        pass",
+          "match x:\n    case {**main}:\n        pass"))],
+    # Oleada 1, C5 (§5), con los oráculos de la oleada 1b (§2.5): el RUN chmod
+    # literal tras los COPY del contexto.
+    # Oleada 1b (§2.5): 187 y 188 cambian de oráculo frente a la v6; las
+    # líneas son las del COPY en los Dockerfile ya editados (37 y 76).
+    (187, en_fichero(DOCKERFILE, COPY_API + RUN_API, COPY_API), "C5 sin RUN chmod literal tras el COPY: Dockerfile:37"),
+    (188, en_fichero(PROXY_DOCKERFILE, "\nCOPY Caddyfile ", "\nCOPY --chmod=a=r,u+w,a+X Caddyfile "),
+     "C5 COPY de la tabla con --chmod: proxy/Dockerfile:76"),
+    (189, nuevo_al_final(PROXY_DOCKERFILE, "COPY extra /x/\n"),
+     "C5 COPY del contexto fuera de la tabla: proxy/Dockerfile"),
+    # Oleada 1, de ejecución (MUTANTES_EJECUCION): el motivo es una línea de la
+    # autoprueba de la copia mutada. 190 (S2): detector_forma devuelve el texto
+    # que casó; la guarda lo publica como "fuera del conjunto" (lo comprueba
+    # además guarda_publicada) y la autoprueba ve que el literal difiere. Si la
+    # guarda se quitara, el literal seguiría difiriendo y el motivo saldría
+    # igual. 191: lineas_ruff publica la ruta con el código.
+    (190, en_fichero(EJECUTAR_CI, '            return "base64url de 43 o mas"\n', "            return m.group()\n"),
+     "FALLA filtro: un token sintetico da la linea literal (forma: base64url de 43 o mas, linea 1)"),
+    (191, en_fichero(EJECUTAR_CI, "clave = m.group(4) if", "clave = m.group(0) if"),
+     "FALLA ruff: dos lineas EXE001 dan FALLA ruff: EXE001 x2, sin la ruta"),
+    # Plan v6 §5: sin el job c5, C5 no se mide en el CI.
+    (192, sin_job("c5"), "job ausente: c5"),
+    # La llamada al control sigue, pero su resultado se ignora: la regla débil
+    # de "la llamada existe" daría 0 motivos.
+    (193, en_fichero(EJECUTAR_CI, "    if not control_c5(temporal):\n",
+                     "    control_c5(temporal)\n    if not bool(temporal):\n"),
+     "C5 sin control positivo en suborden_c5"),
+    (194, en_fichero(DOCKERFILE, "# Imagen de la API de Canario.\n",
+                     "# syntax=docker/dockerfile:1\n# Imagen de la API de Canario.\n"), "C5 con # syntax=: Dockerfile"),
+    # Un COPY de la tabla repetido: la cuenta exacta de vistos.
+    (195, nuevo_al_final(DOCKERFILE, COPY_API), "C5 COPY de la tabla ausente o duplicado: Dockerfile: app/ /srv/app/"),
+    # Oleada 1b (§2.5): el RUN con otro modo, la orden del control distinta y
+    # el control sobre otra base. 86 es la línea del COPY de estatico/.
+    (196, en_fichero(PROXY_DOCKERFILE, "find /srv/estatico -type f -exec chmod 0644",
+                     "find /srv/estatico -type f -exec chmod 0666"),
+     "C5 sin RUN chmod literal tras el COPY: proxy/Dockerfile:86"),
+    (197, en_fichero(EJECUTAR_CI, "find DESTINO -type f -exec chmod 0644 {} +\"\n",
+                     "find DESTINO -type f -exec chmod 0640 {} +\"\n"),
+     "C5 control con una orden distinta de la de los Dockerfile"),
+    (198, en_fichero(EJECUTAR_CI, BASE_PROXY_CONTROL, BASE_PROXY_CONTROL.replace(BASE_CADDY, BASE_PYTHON)),
+     "C5 control sobre una base distinta de la imagen: proxy"),
+    # Oleada 1b (§5.3): el up de inyeccion sin servicios y con una opción
+    # desconocida. 870 es la línea del up tras el commit 3.
+    (199, en_fichero(INYECCION, UP_INYECCION, 'dc("up", "-d", "--build", "--wait")'),
+     "up sin lista de servicios: tests/security/verificar_inyeccion.py:870"),
+    (200, en_fichero(INYECCION, UP_INYECCION, UP_INYECCION.replace('"--wait", ', '"--wait", "--scale", "api=2", ')),
+     "up con una opcion desconocida: tests/security/verificar_inyeccion.py:870: --scale"),
+]
+# El mutante cuyo motivo esperado sale como SIN CONCLUSION, no como motivo.
+MUTANTES_SIN_CONCLUSION = {93}
+# Los de K5, que dependen del control positivo de K5 (estático y de ejecución).
+MUTANTES_K5 = {*range(71, 76), *range(82, 201)}
+# Los que se miden también con la autoprueba de la copia mutada de
+# ejecutar_ci.py; dependen del control de ejecución.
+MUTANTES_EJECUCION = {190, 191}
+# Control de ejecución: la autoprueba real tiene que dar OK y contener estas
+# líneas, las de los casos que los mutantes de ejecución tienen que romper.
+LINEAS_CONTROL_EJECUCION = (
+    "PASA  filtro: un token sintetico da la linea literal (forma: base64url de 43 o mas, linea 1)",
+    "PASA  filtro: el token sintetico no sale en la linea del filtro",
+    "PASA  ruff: dos lineas EXE001 dan FALLA ruff: EXE001 x2, sin la ruta",
+)
+# S2: lo que publica el filtro con el token sintético, con el original (el
+# control) y con el mutante 190 (la guarda). Literales escritos a mano.
+TOKEN_SINTETICO = "AbC-_" * 8 + "xyz"
+LINEA_TOKEN_ORIGINAL = ("SIN CONCLUSION filtro: posible secreto en la salida de prueba "
+                        "(forma: base64url de 43 o mas, linea 1)")
+LINEA_TOKEN_GUARDA = ("SIN CONCLUSION filtro: posible secreto en la salida de prueba "
+                      "(forma: fuera del conjunto, linea 1)")
+LINEA_TOKEN_NO_SALE = "PASA  filtro: el token sintetico no sale en la linea del filtro"
+
+FUERA_DEL_SUBCONJUNTO = [
+    ("ancla", en_fichero(CI, "\npermissions: {}\n", "\npermissions: &p {}\n")),
+    ("<<:", en_job("ruff", "    timeout-minutes: 10\n", "    timeout-minutes: 10\n    <<: {}\n")),
+    ("clave duplicada", en_job("ruff", "    timeout-minutes: 10\n", "    timeout-minutes: 10\n    timeout-minutes: 10\n")),
+    ("tabulador", en_fichero(CI, "\npermissions: {}\n", "\npermissions:\t{}\n")),
+    ("flujo {...}", en_fichero(CI, "\npermissions: {}\n", "\npermissions: {contents: read}\n")),
+    ("flujo [...]", en_fichero(CI, "    branches:\n      - main\n", "    branches: [main]\n")),
+]
+
+
+# ---------------------------------------------------------------------------
+
+def cargar_arbol(raiz):
+    """Los ficheros versionados y los nuevos no ignorados (git ls-files), como
+    bytes. Los ignorados (secrets/*.txt, node_modules) no entran."""
+    r = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=raiz,
+                       capture_output=True, timeout=120, check=False)
+    if r.returncode != 0:
+        raise SystemExit("PARADA: git ls-files fallo")
+    arbol = {}
+    for ruta in sorted(set(r.stdout.decode("utf-8").split("\0")) - {""}):
+        fichero = raiz / ruta
+        if fichero.is_file() and not fichero.is_symlink():
+            arbol[ruta] = fichero.read_bytes()
+    return arbol
+
+
+def control_k5_estatico(arbol):
+    """Control positivo de K5 (plan v9): pasa(r.out == "x", "lit"),
+    p(f"   {r.err!r}"), p("literal") y p(f"   {x!r}") no dan ningún motivo, ni
+    las formas permitidas de la pasada mínima (las de CONTROL_K5)."""
+    copia = dict(arbol)
+    nuevo_al_final(WEB, CONTROL_K5)(copia)
+    motivos, sin_conclusion = revisar(copia)
+    ok = not motivos and not sin_conclusion
+    p(("PASA  " if ok else "SIN CONCLUSION ") + "control K5: una condicion con r.out, un !r sangrado, un literal, "
+      "una variable con !r, un literal no vacio + x, el re-raise desnudo, sys.exit con enteros, "
+      "getattr de una constante que no escribe (tambien sys.argv) y un assert sin mensaje no dan motivo")
+    return ok
+
+
+def _funcion_de(fuente, nombre):
+    """El código de la función nombre de un fichero del árbol, solo ella."""
+    arbol_ast = ast.parse(fuente)
+    funciones = [f for f in arbol_ast.body if isinstance(f, ast.FunctionDef) and f.name == nombre]
+    if len(funciones) != 1:
+        return None
+    return compile(ast.Module(body=funciones, type_ignores=[]), nombre, "exec")
+
+
+def control_k5_ejecucion(arbol):
+    """Control de ejecución de K5c (plan v9): la p() real de web (con
+    lineas_salida) y la de ejecutar_ci.py (sin ella) imprimen
+    p("PASA  a\\nPASA  b") como UNA sola línea con el \\n literal, y la cabecera
+    ERROR INESPERADO, partida como en las baterías, la sigue publicando el
+    filtrar() real de ejecutar_ci.py. Literales escritos a mano."""
+    codigo_web = _funcion_de(arbol[WEB].decode("utf-8"), "p")
+    codigo_ci = _funcion_de(arbol[EJECUTAR_CI].decode("utf-8"), "p")
+    codigo_filtro = _funcion_de(arbol[EJECUTAR_CI].decode("utf-8"), "filtrar")
+    codigo_imprimible = _funcion_de(arbol[EJECUTAR_CI].decode("utf-8"), "imprimible")
+    if None in (codigo_web, codigo_ci, codigo_filtro, codigo_imprimible):
+        p("SIN CONCLUSION control K5 (ejecucion): falta p(), filtrar() o imprimible()")
+        return False
+    web = {"lineas_salida": []}
+    exec(codigo_web, web)  # noqa: S102 - solo la función p() del fichero, para medirla
+    ci = {}
+    exec(codigo_ci, ci)  # noqa: S102
+    filtro = {"CABECERA_SECCION": CABECERA_SECCION, "PREFIJOS_PUBLICABLES": PREFIJOS_PUBLICABLES,
+              "CABECERA_ERROR": CABECERA_ERROR}
+    exec(codigo_imprimible, filtro)  # noqa: S102
+    exec(codigo_filtro, filtro)  # noqa: S102
+    salida = io.StringIO()
+    with contextlib.redirect_stdout(salida):
+        web["p"]("PASA  a\nPASA  b")
+        ci["p"]("PASA  a\nPASA  b")
+    una_linea = salida.getvalue() == "PASA  a\\nPASA  b\nPASA  a\\nPASA  b\n" and web["lineas_salida"] == [
+        "PASA  a\\nPASA  b"]
+    cabecera = io.StringIO()
+    with contextlib.redirect_stdout(cabecera):
+        web["p"]("ERROR INESPERADO:")
+        web["p"](f"   {'Traceback (most recent call last):' + chr(10) + 'PASA  falsa'!r}")
+    publicadas = filtro["filtrar"](cabecera.getvalue().encode("utf-8"))
+    ok = una_linea and publicadas == ["ERROR INESPERADO:"]
+    p(("PASA  " if ok else "SIN CONCLUSION ") + "control K5 (ejecucion): p() imprime un salto como \\n en una sola "
+      "linea y la cabecera ERROR INESPERADO se publica sola")
+    return ok
+
+
+def autoprueba_de(arbol):
+    """La autoprueba de la copia de ejecutar_ci.py del árbol, en un subproceso
+    con -I y con su modos_montaje.py al lado (lo carga desde la ruta de
+    ejecutar_ci.py). Devuelve (código, líneas). Nunca se imprime la salida."""
+    with tempfile.TemporaryDirectory() as temporal:
+        base = pathlib.Path(temporal)
+        (base / "ejecutar_ci.py").write_bytes(arbol[EJECUTAR_CI])
+        (base / "modos_montaje.py").write_bytes(arbol[MODOS])
+        r = subprocess.run([sys.executable, "-I", str(base / "ejecutar_ci.py"), "autoprueba"], capture_output=True,
+                           timeout=600, check=False)
+    return r.returncode, r.stdout.decode("utf-8", "replace").splitlines()
+
+
+def guarda_publicada(arbol):
+    """S2: lo que publica publicar_bateria de la copia de ejecutar_ci.py del
+    árbol con el token sintético en la línea 1. El módulo se ejecuta solo
+    para definir sus funciones (no es __main__)."""
+    espacio = {"__name__": "ejecutar_ci_bajo_prueba", "__file__": str(RAIZ / EJECUTAR_CI)}
+    exec(compile(arbol[EJECUTAR_CI].decode("utf-8"), EJECUTAR_CI, "exec"), espacio)  # noqa: S102
+    return espacio["publicar_bateria"]("prueba", ["PASA  x", "PASA  y " + TOKEN_SINTETICO], frozenset())
+
+
+def control_ejecucion(arbol):
+    """Control de los mutantes de ejecución: la autoprueba real da OK y
+    contiene los casos que esos mutantes rompen, y el filtro real publica la
+    línea literal del token."""
+    try:
+        codigo, lineas = autoprueba_de(arbol)
+        guarda = guarda_publicada(arbol)
+    except Exception:  # noqa: BLE001
+        # Cualquier fallo del propio control: SIN CONCLUSION, no un PASA.
+        codigo, lineas, guarda = None, [], None
+    ok = (codigo == 0 and lineas[-1:] == ["RESULTADO GLOBAL: OK"]
+          and all(linea in lineas for linea in LINEAS_CONTROL_EJECUCION)
+          and guarda == ([LINEA_TOKEN_ORIGINAL], True))
+    p(("PASA  " if ok else "SIN CONCLUSION ") + "control de ejecucion: la autoprueba real de ejecutar_ci da OK con "
+      "sus casos de filtro y de ruff, y el filtro real publica la linea literal del token")
+    return ok
+
+
+def bateria(arbol):
+    """Imprime el resultado de cada comprobación y devuelve True si todo OK."""
+    mal = False
+    motivos, sin_conclusion = revisar(arbol)
+    control = not motivos and not sin_conclusion
+    if control:
+        p("PASA  control: los ficheros reales no dan ningun motivo")
+    else:
+        mal = True
+        for motivo in motivos:
+            p(f"FALLA control: {motivo}")
+        for motivo in sin_conclusion:
+            p(f"SIN CONCLUSION control: {motivo}")
+    numeros = [n for n, _, _ in MUTANTES]
+    if numeros != list(range(1, 201)):
+        p(f"FALLA la lista de mutantes no es 1-200: {numeros}")
+        mal = True
+    control_k5 = control_k5_estatico(arbol) and control_k5_ejecucion(arbol)
+    if not control_k5:
+        mal = True
+    # Control de K6 (mutante 79): las llamadas reales con IfExp o Starred
+    # pasan la gramática cerrada, y son las del literal.
+    condicionales = [c for ruta in OBLIGADOS_C1 if ruta in arbol for c in llamadas_c1_fichero(arbol[ruta])
+                     if c.args and any(isinstance(n, (ast.IfExp, ast.Starred)) for n in ast.walk(c.args[0]))
+                     and arbol_literal(c.args[0])]
+    control_k6 = len(condicionales) == LLAMADAS_C1_CONDICIONALES
+    p(("PASA  " if control_k6 else "SIN CONCLUSION ")
+      + f"control K6: {len(condicionales)} llamadas reales con IfExp o Starred pasan la gramatica cerrada "
+        f"(se esperan {LLAMADAS_C1_CONDICIONALES})")
+    if not control_k6:
+        mal = True
+    control_ej = control_ejecucion(arbol)
+    if not control_ej:
+        mal = True
+    for n, aplicar, esperado in MUTANTES:
+        if (not control or (n == 79 and not control_k6) or (n in MUTANTES_K5 and not control_k5)
+                or (n in MUTANTES_EJECUCION and not control_ej)):
+            # mal ya es True: lo marcó el control que falló.
+            p(f"SIN CONCLUSION mutante {n}: el control positivo fallo")
+            continue
+        copia = dict(arbol)
+        try:
+            aplicar(copia)
+        except MutanteDefectuoso as error:
+            p(f"SIN CONCLUSION mutante {n}: {error}")
+            mal = True
+            continue
+        motivos_m, sin_m = revisar(copia)
+        if n in MUTANTES_EJECUCION:
+            try:
+                _, lineas_m = autoprueba_de(copia)
+                guarda = guarda_publicada(copia) if n == 190 else None
+            except Exception as error:  # noqa: BLE001
+                p(f"SIN CONCLUSION mutante {n}: la copia mutada no se pudo ejecutar ({type(error).__name__})")
+                mal = True
+                continue
+            # Los motivos de un mutante de ejecución son las líneas FALLA y
+            # SIN CONCLUSION de la autoprueba de la copia mutada.
+            motivos_m = motivos_m + [linea for linea in lineas_m if linea.startswith(("FALLA ", "SIN CONCLUSION"))]
+            if n == 190 and not (guarda == ([LINEA_TOKEN_GUARDA], True) and LINEA_TOKEN_NO_SALE in lineas_m):
+                # S2: el mutante tiene que demostrar la guarda, no solo romper
+                # el literal. La línea obtenida no se imprime.
+                p(f"FALLA mutante {n}: la guarda no publica {LINEA_TOKEN_GUARDA!r} o el token sale")
+                mal = True
+                continue
+        if n in MUTANTES_SIN_CONCLUSION:
+            # Su resultado esperado es justamente un SIN CONCLUSION literal, y
+            # solo ese: otro SIN CONCLUSION o un motivo de más lo enmascararían.
+            if sin_m == [esperado] and not motivos_m:
+                p(f"PASA  mutante {n}: SIN CONCLUSION ({esperado})")
+            else:
+                p(f"FALLA mutante {n}: no sale {esperado!r} como SIN CONCLUSION (salen {motivos_m} y {sin_m})")
+                mal = True
+        elif sin_m:
+            p(f"SIN CONCLUSION mutante {n}: {sin_m[0]}")
+            mal = True
+        elif esperado in motivos_m:
+            p(f"PASA  mutante {n}: {esperado}")
+        else:
+            p(f"FALLA mutante {n}: no sale {esperado!r} (salen {motivos_m})")
+            mal = True
+    for nombre, aplicar in FUERA_DEL_SUBCONJUNTO:
+        if not control:
+            p(f"SIN CONCLUSION yaml {nombre}: el control positivo fallo")
+            continue
+        copia = dict(arbol)
+        try:
+            aplicar(copia)
+        except MutanteDefectuoso as error:
+            p(f"SIN CONCLUSION yaml {nombre}: {error}")
+            mal = True
+            continue
+        _, sin_m = revisar(copia)
+        if sin_m:
+            p(f"PASA  yaml {nombre}: SIN CONCLUSION ({sin_m[0]})")
+        else:
+            p(f"FALLA yaml {nombre}: se interpreto en vez de dar SIN CONCLUSION")
+            mal = True
+    return not mal
+
+
+def arnes_ejecutor(arbol):
+    """K1 (v3 §5.3): una copia de ejecutar_ci.py que siempre sale con 0 se
+    lanza en un subproceso con `comprobar <entrada mala> 0` y tiene que
+    detectarse (el arnés exige rc != 0). Controles: el original con la entrada
+    mala da rc != 0 y con la buena da 0. Devuelve True si OK."""
+    original = arbol[EJECUTAR_CI].decode("utf-8")
+    try:
+        mutado = _reemplazar(original, "    sys.exit(main(sys.argv[1:]))", "    main(sys.argv[1:])\n    sys.exit(0)")
+    except MutanteDefectuoso as error:
+        p(f"SIN CONCLUSION K1: {error}")
+        return False
+    with tempfile.TemporaryDirectory() as temporal:
+        base = pathlib.Path(temporal)
+        (base / "original.py").write_text(original, encoding="utf-8")
+        (base / "mutado.py").write_text(mutado, encoding="utf-8")
+        (base / "mala.txt").write_bytes(b"RESULTADO GLOBAL: NO OK (PARADA)" + bytes([10]))
+        (base / "buena.txt").write_bytes(b"RESULTADO GLOBAL: OK" + bytes([10]))
+
+        def rc(guion, entrada):
+            return subprocess.run([sys.executable, "-I", str(base / guion), "comprobar", str(base / entrada), "0"],
+                                  capture_output=True, timeout=60, check=False).returncode
+
+        control = rc("original.py", "mala.txt") != 0 and rc("original.py", "buena.txt") == 0
+        if not control:
+            p("SIN CONCLUSION K1: el control positivo fallo")
+            return False
+        detectado = rc("mutado.py", "mala.txt") == 0
+    p(("PASA  " if detectado else "FALLA ") + "K1: la copia del ejecutor que siempre sale con 0 se detecta")
+    return detectado
+
+
+def main():
+    arbol = cargar_arbol(RAIZ)
+    ok = bateria(arbol)
+    ok = arnes_ejecutor(arbol) and ok
+    p("RESULTADO GLOBAL: " + ("OK" if ok else "NO OK"))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    # Con un IfExp de enteros y no sys.exit(main()): este fichero usa exec
+    # (control_k5_ejecucion), así que su main no vale para C-b (_main_entero),
+    # aunque solo devuelva "0 if ok else 1" (comprobado por AST). Así el
+    # código de salida es siempre un entero y nunca se imprime nada al salir.
+    sys.exit(0 if main() == 0 else 1)

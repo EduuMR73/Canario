@@ -109,6 +109,10 @@ y 6.9). Qué prueba:
   empresa cambia a mitad, SIN
   CONCLUSION. Con esas filas, la auditoría desde lo más reciente pagina sin
   huecos y coincide fila a fila con la de desde el principio.
+* Mamparo global del login (n): con los 2 turnos ocupados por logins que
+  esperan un bloqueo de fila, un login sin turno da 503 con Retry-After sin
+  contar el intento (control: un 401 sí lo cuenta), y el 503 es el mismo
+  byte a byte con la empresa y el email existentes o no.
 * Regla acceso del limitador con los límites de producción, y 503 sin Redis
   sin contar ningún intento. Regla cuenta (segunda capa, por identidad): la
   misma cuenta desde dos IPs agota su límite, otra cuenta desde la misma IP
@@ -143,11 +147,14 @@ import base64
 import concurrent.futures
 import hashlib
 import hmac
+import importlib.util
 import json
+import os
 import pathlib
 import re
 import secrets
 import shutil
+import stat
 import statistics
 import subprocess
 import sys
@@ -157,6 +164,27 @@ import traceback
 import uuid
 
 RAIZ = pathlib.Path.cwd()
+
+# C1: fija y comprueba con stat los modos de lo que se monta en los
+# contenedores (tests/security/modos_montaje.py). Se carga desde la ruta de
+# este mismo fichero, y no con un import normal, para que funcione también con
+# python -I (que no añade el directorio del script a sys.path) y no dependa del
+# directorio actual. Se enlaza por atributo, no por import. Si la ruta es un
+# enlace simbólico o no es un fichero normal, se para: se ejecutaría código de
+# otro sitio.
+_RUTA_MODOS = pathlib.Path(__file__).resolve().parent / "modos_montaje.py"
+try:
+    _MODO_RUTA_MODOS = os.lstat(_RUTA_MODOS).st_mode
+except OSError:
+    _MODO_RUTA_MODOS = 0
+if not stat.S_ISREG(_MODO_RUTA_MODOS):
+    # Aún no existe p(): SystemExit escribe el mensaje en stderr, que
+    # ejecutar_ci.py junta con stdout, y sale con 1 (K5c).
+    raise SystemExit("PARADA: modos_montaje.py no existe o no es un fichero normal")
+_espec = importlib.util.spec_from_file_location("modos_montaje", _RUTA_MODOS)
+_modulo = importlib.util.module_from_spec(_espec)
+_espec.loader.exec_module(_modulo)
+fijar_modos = _modulo.fijar_modos
 PROYECTO = "canario_personal"
 SALIDA = pathlib.Path(tempfile.gettempdir()) / "verificacion_personal.txt"
 BASE = ["docker", "compose", "-p", PROYECTO, "-f", "docker-compose.yml"]
@@ -191,6 +219,21 @@ LIMITE_CUENTA = (60, 60)
 TEXTO_EVENTO_CUENTA = "EVENTO limite_cuenta: "
 IP_CLIENTE_A = "10.88.1.3"
 IP_CLIENTE_B = "10.88.1.4"
+# CA del cartero (plan de la oleada 1b, §5.2, S1): el compose monta
+# secrets/correo_ca.pem en MONTAJE_CA_CARTERO, y ese fichero lo genera
+# scripts/generar_tls_desarrollo.py, no generar_secretos.py: no existe en el
+# CI ni en un clon limpio. La batería genera su propia CA con generar() de ese
+# guion, en la imagen de la API, sin red, de solo lectura y sin capacidades.
+# Del contenedor solo sale el certificado de la CA: el certificado y la clave
+# de Mailpit se quedan dentro y la clave de la CA no se guarda nunca. Un
+# override sustituye el montaje del repo (compose fusiona volumes por target):
+# nunca se recurre al almacén del sistema o de la imagen.
+MONTAJE_CA_CARTERO = "/usr/lib/ssl/cert.pem"
+GENERADOR_CA = r'''
+import runpy, sys
+generar = runpy.run_path(sys.argv[1])["generar"]
+print(generar()[0].decode("ascii"))
+'''
 
 PATRON_ALTA = re.compile(r"empresa creada: empresa_id=([0-9a-f-]{36}) identificador_publico=([0-9a-f]{32})")
 PATRON_INVITACION_GESTION = re.compile(r"invitacion creada: empresa_id=([0-9a-f-]{36}) usuario_id=([0-9a-f-]{36})\n"
@@ -349,6 +392,10 @@ import base64, concurrent.futures, http.client, json, socket, ssl, sys, time
 def una(pt):
     conexion = None
     try:
+        # Dentro de un grupo, "retraso" fija el orden de llegada (n: las que
+        # esperan turno en el mamparo del login llegan después).
+        if pt.get("retraso"):
+            time.sleep(pt["retraso"])
         if pt.get("tls"):
             contexto = ssl.create_default_context()
             contexto.check_hostname = False
@@ -575,6 +622,9 @@ class Parada(Exception):
 
 
 def p(texto=""):
+    # Un salto de línea o un retorno de carro dentro de texto no puede crear
+    # otra línea en el log: el filtro del CI publica línea a línea (K5c).
+    texto = texto.replace("\r", "\\r").replace("\n", "\\n")
     print(texto, flush=True)
     lineas_salida.append(texto)
 
@@ -606,7 +656,9 @@ def sup(sql):
 def valor(sql):
     r = sup(sql)
     if r.rc != 0:
-        raise Parada(f"consulta como superusuario fallida: {r.err.strip()[:300]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:300]!r}")
+        raise Parada("consulta como superusuario fallida")
     return r.out.strip()
 
 
@@ -623,7 +675,12 @@ def sinc(texto):
 
 def negativo(nombre, cond, control_ok, detalle=""):
     if not control_ok:
-        sinc(f"{nombre}: el control positivo fallo {detalle}".rstrip())
+        # El detalle va en una línea sangrada aparte, como en pasa(): el
+        # filtro del CI publica la línea SIN CONCLUSION y el detalle puede
+        # arrastrar la salida de una orden (tests/security/ejecutar_ci.py).
+        sinc(f"{nombre}: el control positivo fallo")
+        if detalle:
+            p(f"   {detalle}")
         return
     pasa(cond, nombre)
     if not cond and detalle:
@@ -716,7 +773,9 @@ def http(peticiones, red="app", ip=None):
     try:
         respuestas = json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        raise Parada(f"el cliente HTTP no devolvio resultado: {r.err.strip()[-400:]!r}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        raise Parada("el cliente HTTP no devolvio resultado") from None
     for respuesta in respuestas:
         # Diagnóstico: una petición sin respuesta deja un control SIN
         # CONCLUSION; se imprime el tipo de error para que la causa sea
@@ -911,8 +970,9 @@ def preparar_totp(metodo, ruta, token, nombre, datos=None):
     """preparar() para una operación de admin con código: si falla, PARADA."""
     respuesta = una_totp(metodo, ruta, token, datos)
     if respuesta.get("estado") not in (200, 201, 204):
-        raise Parada(f"preparacion fallida ({nombre}): {respuesta.get('estado')} "
-                     f"{respuesta.get('cuerpo', b'')[:200]!r}")
+        # El cuerpo va en una línea sangrada: la PARADA la publica el filtro (K5a).
+        p(f"   {respuesta.get('cuerpo', b'')[:200]!r}")
+        raise Parada(f"preparacion fallida ({nombre}): {respuesta.get('estado')}")
     return respuesta
 
 
@@ -1032,29 +1092,99 @@ EMPRESAS = {}
 CUENTAS = {}
 
 
+def preparar_ca_cartero():
+    """Construye la imagen de la API, genera con ella la CA de la batería (solo
+    su certificado) en TEMPORAL / "ca_cartero" y añade a BASE y a
+    BASE_PRODUCCION el override que la monta en el cartero."""
+    r = dc("build", "api")
+    p(f"build api -> codigo {r.rc}")
+    if r.rc != 0:
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.todo.strip()[-1500:]!r}")
+        raise Parada("no se construye la imagen de la API")
+    guion = RAIZ / "scripts" / "generar_tls_desarrollo.py"
+    # C1: modo del guion de scripts/ que el contenedor monta en solo lectura.
+    fijar_modos([guion])
+    r = ejecutar(["docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
+                  "--security-opt", "no-new-privileges:true", "--mount",
+                  f"type=bind,src={guion},dst=/prueba/generar_tls_desarrollo.py,readonly",
+                  "--entrypoint", "python", f"{PROYECTO}-api", "-I", "-c", GENERADOR_CA,
+                  "/prueba/generar_tls_desarrollo.py"])
+    ca = r.out.strip()
+    # Un solo bloque PEM y de certificado: nada de una clave sale del contenedor.
+    if not (r.rc == 0 and ca.startswith("-----BEGIN CERTIFICATE-----") and ca.endswith("-----END CERTIFICATE-----")
+            and ca.count("-----BEGIN") == 1):
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        raise Parada("no se genera la CA de la bateria para el cartero")
+    directorio = TEMPORAL / "ca_cartero"
+    directorio.mkdir()
+    (directorio / "correo_ca.pem").write_bytes((ca + "\n").encode("ascii"))
+    override = TEMPORAL / "ca_cartero.yml"
+    override.write_text("services:\n  cartero:\n    volumes:\n      - type: bind\n"
+                        f"        source: \"{(directorio / 'correo_ca.pem').as_posix()}\"\n"
+                        f"        target: {MONTAJE_CA_CARTERO}\n        read_only: true\n",
+                        encoding="utf-8", newline="\n")
+    BASE.extend(["-f", str(override)])
+    BASE_PRODUCCION.extend(["-f", str(override)])
+
+
+def montaje_ca_cartero():
+    """[(origen, escritura)] de lo montado en MONTAJE_CA_CARTERO del cartero,
+    según docker inspect."""
+    r = ejecutar(["docker", "inspect", "--format", "{{json .Mounts}}", contenedor("cartero")])
+    if r.rc != 0:
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:200]!r}")
+        raise Parada("docker inspect del cartero fallo")
+    return [(m.get("Source", ""), m.get("RW")) for m in json.loads(r.out) if m.get("Destination") == MONTAJE_CA_CARTERO]
+
+
 def seccion_a():
     global IMAGEN_API
     p("=== a) arranque y empresas")
-    r = dc("up", "-d", "--build", "--wait")
-    p(f"up -d --build --wait -> codigo {r.rc}")
+    preparar_ca_cartero()
+    # C1: modos de db/, de los secretos falsos, de los secretos que monta
+    # compose (secrets/ solo se comprueba) y de la CA de la batería que el
+    # override monta en el cartero.
+    fijar_modos([RAIZ / "db", RAIZ / "secrets", TEMPORAL / "secretos_compose", TEMPORAL / "ca_cartero"],
+                excluir=("secrets",))
+    # Solo los servicios que usa la batería, con el cartero (kl4) y sin
+    # Mailpit (perfil desarrollo).
+    r = dc("up", "-d", "--build", "--wait", "postgres", "redis", "api", "caddy", "cartero")
+    p(f"up -d --build --wait postgres redis api caddy cartero -> codigo {r.rc}")
     if r.rc != 0:
-        p(r.todo.strip()[-2000:])
+        p(f"   {r.todo.strip()[-2000:]!r}")
         raise Parada("no arranca el proyecto")
     registro = "\n".join(lineas_log("api"))
     pasa(TEXTO_VERIFICADO in registro and TEXTO_BLOQUEADO not in registro, "a) la API arranca verificada")
     pasa(TEXTO_LIMITES_PRUEBA in registro, f"a) las secciones funcionales usan los limites de prueba ({TEXTO_LIMITES_PRUEBA!r})")
     IMAGEN_API = json.loads(ejecutar(["docker", "inspect", contenedor("api")]).out)[0]["Config"]["Image"]
+    # S1: un solo montaje en ese destino, con origen en el directorio temporal
+    # de esta ejecución (su nombre es aleatorio) y de solo lectura. La ruta va
+    # en la línea sangrada, no en la etiqueta.
+    montaje = montaje_ca_cartero()
+    p(f"   montaje del cartero en {MONTAJE_CA_CARTERO}: {montaje!r}")
+    origen = f"{TEMPORAL.name}/ca_cartero/correo_ca.pem"
+    pasa(len(montaje) == 1 and montaje[0][0].replace("\\", "/").endswith(origen) and montaje[0][1] is False,
+         "a) cartero: /usr/lib/ssl/cert.pem es la CA de la bateria, de solo lectura")
     for etiqueta, nombre in (("A", "Empresa Alfa S.L."), ("B", "Empresa Beta S.L.")):
         r = gestion("alta-empresa", "--nombre", nombre, "--zona", "Europe/Madrid")
         m = PATRON_ALTA.search(r.out)
         if r.rc != 0 or not m:
-            raise Parada(f"alta-empresa {etiqueta} fallo: {r.todo.strip()[-300:]!r}")
+            # Motivo y código de salida, nunca la salida de la orden: la PARADA la
+            # publica el filtro del CI (mismo patrón que tests/funcionales/lanzar.py:453-458).
+            # La salida va antes, en una línea sangrada que el filtro no publica.
+            p(f"   {r.todo.strip()[-300:]!r}")
+            raise Parada(f"alta-empresa {etiqueta} fallo (codigo {r.rc})")
         EMPRESAS[etiqueta] = (m.group(1), m.group(2))
     r = dc("exec", "-T", "api", "python", "-c", CRIPTO_DENTRO)
     try:
         res = json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        raise Parada(f"no se pudo ejecutar la prueba de cripto dentro de la API: {r.err.strip()[-400:]!r}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        raise Parada("no se pudo ejecutar la prueba de cripto dentro de la API") from None
     pasa(res["rfc6238"] == {str(t): c for t, c in RFC6238_VECTORES.items()},
          "a) cripto.codigo_totp coincide con los 6 vectores de RFC 6238 (apendice B)")
     pasa(all(totp(RFC6238_SECRETO, t // 30, 8) == c for t, c in RFC6238_VECTORES.items()),
@@ -1075,7 +1205,10 @@ def seccion_b():
     m1 = PATRON_INVITACION_GESTION.search(r1.out)
     pasa(r1.rc == 0 and m1 is not None, f"b) alta-admin emite la invitacion del primer admin (codigo {r1.rc})")
     if not m1:
-        raise Parada(f"alta-admin no devolvio la invitacion: {r1.todo.strip()[-300:]!r}")
+        # Motivo y código de salida, nunca la salida de la orden: la PARADA la
+        # publica el filtro del CI y esa salida lleva el token de la invitación
+        # (mismo patrón que tests/funcionales/lanzar.py:453-458).
+        raise Parada(f"alta-admin no devolvio la invitacion (codigo {r1.rc})")
     pasa(TEXTO_SEGUNDO_ADMIN in r1.out, "b) alta-admin recomienda un segundo admin al emitir la invitacion")
     # Repetirlo antes de activar sustituye la invitación: la anterior deja de valer.
     r2 = gestion("alta-admin", "--identificador", EMPRESAS["A"][1], "--email", admin.email)
@@ -1095,11 +1228,13 @@ def seccion_b():
     CUENTAS["admin_a"] = admin
     filas_antes = valor("select count(*) from canal.invitacion_personal;")
     r3 = gestion("alta-admin", "--identificador", EMPRESAS["A"][1], "--email", "intruso@alfa.test")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r3.todo.strip()[-300:]!r}")
     negativo("b) con un admin activado, alta-admin se niega, sale con 1 y no crea nada",
              r3.rc == 1 and TEXTO_YA_HAY_ADMIN in r3.err
              and valor("select count(*) from canal.invitacion_personal;") == filas_antes
              and valor("select count(*) from canal.usuario_personal where email = 'intruso@alfa.test';") == "0",
-             r1.rc == 0, f"salida: {r3.todo.strip()[-300:]!r}")
+             r1.rc == 0, "salida")
     filas = valor(f"select actor || '|' || accion || '|' || objeto_id from canal.registro_auditoria "
                   f"where empresa_id = '{EMPRESAS['A'][0]}' and actor = 'plataforma' order by secuencia;").split()
     pasa(filas == [f"plataforma|invitacion_admin_plataforma|{admin.usuario_id}"] * 2,
@@ -1159,7 +1294,12 @@ def seccion_c():
          "c) activar devuelve 200 con el secreto TOTP (160 bits en base32) y su URI")
     uri = (f"otpauth://totp/Canario:instructor@alfa.test?secret={instr.secreto}&issuer=Canario"
            f"&algorithm=SHA1&digits=6&period=30")
-    pasa(datos.get("uri_totp") == uri, f"c) la URI otpauth es la literal esperada ({datos.get('uri_totp')!r})")
+    # La URI lleva el secreto TOTP de la cuenta de prueba y el filtro del CI
+    # publica las líneas PASA: la línea solo dice su longitud. El oráculo no
+    # cambia, sigue comparando la URI entera.
+    recibida = datos.get("uri_totp")
+    forma = f"<secreto, {len(recibida)} caracteres>" if isinstance(recibida, str) else type(recibida).__name__
+    pasa(recibida == uri, f"c) la URI otpauth es la literal esperada ({forma})")
     pendiente = valor(f"select totp_activo || '|' || (hash_contrasena is null) from canal.usuario_personal "
                       f"where id = '{instr.usuario_id}';")
     # Un booleano concatenado con texto sale como true/false (no t/f).
@@ -1784,7 +1924,10 @@ def seccion_j():
     for nombre, (ok, detalle) in rechazos.items():
         negativo(f"j) reinvitar-admin con {nombre} sale con 1, lo explica y no cambia nada", ok, control, detalle)
     if not m:
-        raise Parada(f"reinvitar-admin no devolvio la invitacion: {r.todo.strip()[-300:]!r}")
+        # Motivo y código de salida, nunca la salida de la orden: la PARADA la
+        # publica el filtro del CI y esa salida lleva el token de la invitación
+        # (mismo patrón que tests/funcionales/lanzar.py:453-458).
+        raise Parada(f"reinvitar-admin no devolvio la invitacion (codigo {r.rc})")
     tras = http([yo(token_b), pt("DELETE", f"/v1/personal/usuarios/{admin_b.usuario_id}/invitacion", token=token_b),
                  login(admin_b, codigo=codigo_libre(admin_b.secreto)[0])])
     negativo("j) en el acto: la sesion anterior da 401 (tampoco puede anular la recuperacion) "
@@ -1887,7 +2030,9 @@ def preparar(peticion, nombre):
     PARADA (no es un resultado, y seguir daría una cascada de FALLA)."""
     r = una(peticion)
     if r.get("estado") not in (200, 201, 204):
-        raise Parada(f"preparacion fallida ({nombre}): {r.get('estado')} {r.get('cuerpo', b'')[:200]!r}")
+        # El cuerpo va en una línea sangrada: la PARADA la publica el filtro (K5a).
+        p(f"   {r.get('cuerpo', b'')[:200]!r}")
+        raise Parada(f"preparacion fallida ({nombre}): {r.get('estado')}")
     return r
 
 
@@ -2072,7 +2217,9 @@ def seccion_k():
     try:
         b = json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        raise Parada(f"no se pudo ejecutar la prueba de bloqueos dentro de la API: {r.err.strip()[-400:]!r}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        raise Parada("no se pudo ejecutar la prueba de bloqueos dentro de la API") from None
     control_den = b["escritura_propia"] == [1, False] and b["lectura_propia"] == [1, False]
     pasa(control_den, f"k3) control: con la asignacion, la escritura y la lectura bloquean la denuncia ({b})")
     negativo("k3) sin la asignacion, ni la escritura ni la lectura bloquean la denuncia (cero filas y libre)",
@@ -2423,7 +2570,9 @@ def seccion_k_no_veraz():
     esperado = [f"suprimidas: empresa_id={EMPRESAS['A'][0]} articulo=art32_3 denuncias=5", "total suprimidas: 5",
                 "solicitudes de registro podadas: 0"]
     control_sup = r.rc == 0 and r.out.strip().splitlines() == esperado
-    pasa(control_sup, f"k10f) gestion suprimir-caducadas suprime las 5 por art32_3 y sale con 0 ({r.out.strip()!r})")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.out.strip()!r}")
+    pasa(control_sup, "k10f) gestion suprimir-caducadas suprime las 5 por art32_3 y sale con 0")
     restos = valor(f"select (select count(*) from canal.denuncia where id in ({lista_sql})) || '|' || "
                    f"(select count(*) from canal.mensaje where denuncia_id in ({lista_sql})) || '|' || "
                    f"(select count(*) from canal.busqueda_seguimiento where denuncia_id in ({lista_sql})) || '|' || "
@@ -3059,7 +3208,9 @@ def seccion_l():
     try:
         res = json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        raise Parada(f"no se pudo ejecutar la prueba de gestion: {r.err.strip()[-400:]!r}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        raise Parada("no se pudo ejecutar la prueba de gestion") from None
     # Control: las transacciones de escritura de las mismas órdenes dan otro
     # modo, así que la consulta distingue uno de otro. Y las dos órdenes
     # llegaron hasta su final esperado sin escribir nada.
@@ -3073,13 +3224,105 @@ def seccion_l():
              res.get("resolver") == [MODO_SOLO_LECTURA], control, f"{res.get('resolver')}")
 
 
+def seccion_n():
+    """Mamparo global del login (app/personal.py, en_mamparo). Los 2 turnos
+    se ocupan con logins de una cuenta cuya fila retiene otra sesión: su
+    reserva espera el lock_timeout de 2 s (app/bd.py) con el turno tomado, y
+    dan el 503 de SATURACION. El orden de llegada lo fija el retraso del
+    cliente HTTP, porque la cola del turno es FIFO:
+    * a los 0 s, los ocupantes 1 y 2 toman los 2 turnos y los retienen pre +
+      2 s (pre: lo que tardan desde el turno hasta esperar el lock), así que
+      su 503 llega entre 2,0 y 2,5 s;
+    * a los 0,5 s, los ocupantes 3 y 4 esperan turno; su plazo vence a los
+      2,5 s y los turnos se sueltan a los 2 s + pre, así que los toman si pre
+      es menor que 0,5 s, y los retienen otros pre + 2 s (su 503 llega entre
+      3,4 y 4,6 s desde que envían);
+    * a los 1,0 s, los 4 de prueba esperan turno detrás de los ocupantes 3 y
+      4 y agotan sus 2 s sin turno (503 entre 2,0 y 2,5 s).
+    Por qué los 4 ocupantes no llegan a la vez: los 2 que esperaran desde los
+    0 s no heredarían los turnos de los 2 primeros, porque su plazo vence a
+    los 2 s, antes de que se suelten a los 2 s + pre, y los turnos pasarían a
+    los de prueba (que llegarían a personal y darían 401). Ninguno de
+    prueba usa la fila retenida, así que su 503 solo puede ser el de la
+    admisión."""
+    p("=== n) mamparo global del login: 503 sin contar el intento y uniforme")
+    victima, retenida = CUENTAS["victima"], CUENTAS["instructor"]
+    poner_sin_confianza(victima, 0)
+    antes = contadores(victima)[0]
+    marcas_antes = sum("EVENTO hashes_saturados etapa=admision" in l for l in lineas_log("api"))
+    ocupan = [login(retenida, contrasena="ocupa-turno-" + secrets.token_hex(4), dispositivo=None)] * 4
+    # Empresa y email existentes o no, todos sin dispositivo y con la
+    # contraseña mal: si alguno llegara a personal, contaría o daría 401.
+    inexistente = "0123456789abcdef0123456789abcdef"
+    otro_email = "nadie-mamparo@alfa.test"
+    pruebas = {"empresa y email existentes": login(victima, contrasena="mamparo-equivocada", dispositivo=None),
+               "empresa inexistente": login(victima, contrasena="mamparo-equivocada", dispositivo=None,
+                                            empresa=inexistente),
+               "email inexistente": login(victima, contrasena="mamparo-equivocada", dispositivo=None,
+                                          email=otro_email),
+               "empresa y email inexistentes": login(victima, contrasena="mamparo-equivocada", dispositivo=None,
+                                                     empresa=inexistente, email=otro_email)}
+    # Retrasos (ver el docstring): 0,5 s entre los ocupantes 1-2 y 3-4 es el
+    # margen para pre; con 0,3 s fallaba en cuanto pre llegaba a 0,35 s
+    # (ensayado con el en_mamparo real). El 1,0 s de las pruebas las pone
+    # detrás de los ocupantes 3 y 4 en la cola.
+    grupo = [*ocupan[:2], *({**peticion, "retraso": 0.5} for peticion in ocupan[2:]),
+             *({**peticion, "retraso": 1.0} for peticion in pruebas.values())]
+    respuestas, visto = mientras_se_bloquea(
+        f"select 1 from canal.usuario_personal where id = '{retenida.usuario_id}' for update;",
+        lambda: http([{"grupo": grupo}]), segundos=15)
+    respuestas = respuestas or [{}] * len(grupo)
+    de_ocupan, de_pruebas = respuestas[:4], dict(zip(pruebas, respuestas[4:]))
+    tras_503 = contadores(victima)[0]
+    # Diagnóstico: estado, Retry-After y tiempo de cada una. No cambia ningún
+    # oráculo.
+    for nombre, r in [*(("ocupa turno", r) for r in de_ocupan), *de_pruebas.items()]:
+        p(f"   {nombre}: {r.get('estado')} retry-after={(r.get('cabeceras') or {}).get('retry-after')!r} "
+          f"ms={round(r.get('ms') or 0)}" + (f" error={r['error']}" if "error" in r else ""))
+    marcas = sum("EVENTO hashes_saturados etapa=admision" in l for l in lineas_log("api")) - marcas_antes
+    p(f"   lineas nuevas EVENTO hashes_saturados etapa=admision: {marcas}")
+    # Control: con la fila retenida, los que ocupan los turnos dan el 503 de
+    # SATURACION (la cola existió), y un 401 sin dispositivo sí cuenta. Los
+    # tiempos demuestran el orden: los ocupantes 1 y 2 sueltan el turno tras
+    # su lock_timeout, y los 3 y 4 lo heredan (si no lo heredaran, darían el
+    # 503 de la admisión a los 2 s, y los de prueba entrarían).
+    ms_ocupan = [r.get("ms") or 0 for r in de_ocupan]
+    control_cola = (visto and all(r.get("estado") == 503 and r.get("cuerpo") == CUERPO_503_OCUPADO for r in de_ocupan)
+                    and all(2000 <= ms <= 2500 for ms in ms_ocupan[:2])
+                    and all(3400 <= ms <= 4600 for ms in ms_ocupan[2:]))
+    pasa(control_cola, "n) control: con la fila retenida mas que lock_timeout, los 4 logins que ocupan los turnos "
+                       "dan 503, los 2 primeros en [2000, 2500] ms y los 2 siguientes en [3400, 4600] ms "
+                       f"({[round(ms) for ms in ms_ocupan]})")
+    control_401 = es_401(una(login(victima, contrasena="mamparo-equivocada", dispositivo=None)))
+    tras_401 = contadores(victima)[0]
+    control_cuenta = control_401 and tras_401 == tras_503 + 1
+    pasa(control_cuenta, f"n) control: un 401 sin dispositivo cuenta el intento (+1: {tras_503} -> {tras_401})")
+    sin_fecha = [(r.get("estado"), r.get("cuerpo"), {k: v for k, v in (r.get("cabeceras") or {}).items()
+                                                      if k != "date"})
+                 for r in de_pruebas.values()]
+    # El 503 llega tras los 2 s de espera del turno, no antes ni después de la
+    # holgura de 0,5 s.
+    ms_pruebas = [r.get("ms") or 0 for r in de_pruebas.values()]
+    negativo("n) sin turno en 2 s, el login da 503 con Retry-After 5 en [2000, 2500] ms y no cuenta el intento (+0)",
+             all(e == 503 and c == CUERPO_503_OCUPADO and h.get("retry-after") == REINTENTAR_TRAS
+                 for e, c, h in sin_fecha) and tras_503 == antes and all(2000 <= ms <= 2500 for ms in ms_pruebas),
+             control_cola and control_cuenta, f"intentos {antes} -> {tras_503}, ms {[round(ms) for ms in ms_pruebas]}")
+    negativo("n) el 503 sin turno es igual byte a byte con la empresa y el email existentes o no",
+             all(x == sin_fecha[0] for x in sin_fecha) and sin_fecha[0][0] == 503, control_cola,
+             f"{[(n, x[0]) for n, x in zip(pruebas, sin_fecha)]}")
+
+
 def seccion_h():
     p("=== h) regla acceso del limitador (limites de produccion)")
     # Antes de recrear la API: después su log anterior ya no existe.
     guardar_log_api_anterior()
     r = dc_produccion("up", "-d", "--wait", "api")
     if r.rc != 0:
-        raise Parada(f"no arranca la API con los limites de produccion: {r.todo.strip()[-500:]}")
+        # Motivo y código de salida, nunca la salida de la orden: la PARADA la
+        # publica el filtro del CI (mismo patrón que tests/funcionales/lanzar.py:453-458).
+        # La salida va antes, en una línea sangrada que el filtro no publica.
+        p(f"   {r.todo.strip()[-500:]!r}")
+        raise Parada(f"no arranca la API con los limites de produccion (codigo {r.rc})")
     pasa(TEXTO_LIMITES_PRODUCCION in "\n".join(lineas_log("api")),
          f"h) la API arranca con los limites de produccion ({TEXTO_LIMITES_PRODUCCION!r})")
     maximo, ventana = LIMITE_ACCESO
@@ -3330,7 +3573,7 @@ def main():
     try:
         for seccion in (seccion_a, seccion_b, seccion_c, seccion_d, seccion_e, seccion_f, seccion_g, seccion_j,
                         seccion_k, seccion_k_no_veraz, seccion_k_redaccion, seccion_k_auditor, seccion_k_lecturas,
-                        seccion_m, seccion_l, seccion_i,
+                        seccion_m, seccion_l, seccion_n, seccion_i,
                         seccion_h):
             seccion()
     except Parada as e:
@@ -3338,7 +3581,10 @@ def main():
         p(f"PARADA: {parada}")
     except Exception:  # noqa: BLE001 - error inesperado del propio test: se informa y se limpia
         parada = "error inesperado en el test"
-        p("ERROR INESPERADO:\n" + traceback.format_exc())
+        # La cabecera sola, para que el filtro la publique; la traza, con !r
+        # y sangrada en otra línea que no se publica (K5c).
+        p("ERROR INESPERADO:")
+        p(f"   {traceback.format_exc()!r}")
     finally:
         dc("start", "redis")
         if estado["falla"] or parada is not None:

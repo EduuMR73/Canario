@@ -52,12 +52,15 @@ del sistema. El código de salida es 0 solo si el resultado global es OK.
 Solo usa la biblioteca estándar.
 """
 import http.client
+import importlib.util
 import json
+import os
 import pathlib
 import re
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -65,6 +68,27 @@ import time
 import traceback
 
 RAIZ = pathlib.Path.cwd()
+
+# C1: fija y comprueba con stat los modos de lo que se monta en los
+# contenedores (tests/security/modos_montaje.py). Se carga desde la ruta de
+# este mismo fichero, y no con un import normal, para que funcione también con
+# python -I (que no añade el directorio del script a sys.path) y no dependa del
+# directorio actual. Se enlaza por atributo, no por import. Si la ruta es un
+# enlace simbólico o no es un fichero normal, se para: se ejecutaría código de
+# otro sitio.
+_RUTA_MODOS = pathlib.Path(__file__).resolve().parent / "modos_montaje.py"
+try:
+    _MODO_RUTA_MODOS = os.lstat(_RUTA_MODOS).st_mode
+except OSError:
+    _MODO_RUTA_MODOS = 0
+if not stat.S_ISREG(_MODO_RUTA_MODOS):
+    # Aún no existe p(): SystemExit escribe el mensaje en stderr, que
+    # ejecutar_ci.py junta con stdout, y sale con 1 (K5c).
+    raise SystemExit("PARADA: modos_montaje.py no existe o no es un fichero normal")
+_espec = importlib.util.spec_from_file_location("modos_montaje", _RUTA_MODOS)
+_modulo = importlib.util.module_from_spec(_espec)
+_espec.loader.exec_module(_modulo)
+fijar_modos = _modulo.fijar_modos
 PROYECTO = "canario_esqueleto"
 SALIDA = pathlib.Path(tempfile.gettempdir()) / "verificacion_esqueleto.txt"
 BASE = ["docker", "compose", "-p", PROYECTO, "-f", "docker-compose.yml"]
@@ -414,6 +438,9 @@ class Parada(Exception):
 
 
 def p(texto=""):
+    # Un salto de línea o un retorno de carro dentro de texto no puede crear
+    # otra línea en el log: el filtro del CI publica línea a línea (K5c).
+    texto = texto.replace("\r", "\\r").replace("\n", "\\n")
     print(texto, flush=True)
     lineas_salida.append(texto)
 
@@ -443,7 +470,12 @@ def sinc(texto):
 def negativo(nombre, cond, control_ok, detalle=""):
     """Prueba negativa con control: si el control falla, SIN CONCLUSION."""
     if not control_ok:
-        sinc(f"{nombre}: el control positivo fallo {detalle}".rstrip())
+        # El detalle va en una línea sangrada aparte, como en pasa(): el
+        # filtro del CI publica la línea SIN CONCLUSION y el detalle puede
+        # arrastrar la salida de una orden (tests/security/ejecutar_ci.py).
+        sinc(f"{nombre}: el control positivo fallo")
+        if detalle:
+            p(f"   {detalle}")
         return
     pasa(cond, nombre)
     if not cond and detalle:
@@ -453,7 +485,9 @@ def negativo(nombre, cond, control_ok, detalle=""):
 def inspeccionar(objeto, formato="{{json .}}"):
     r = ejecutar(["docker", "inspect", "--format", formato, objeto])
     if r.rc != 0:
-        raise Parada(f"docker inspect {objeto} fallo: {r.err.strip()[:200]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:200]!r}")
+        raise Parada(f"docker inspect {objeto} fallo")
     return json.loads(r.out)
 
 
@@ -508,6 +542,8 @@ def peticion(metodo, ruta, host=None, puerto=PUERTO, cabeceras=None):
 
 def cliente_red(red, ip, modo, destino):
     """Ejecuta el cliente de pruebas en un contenedor de IP fija y devuelve su JSON."""
+    # C1: modos del directorio temporal entero, que se monta en /prueba.
+    fijar_modos([TEMPORAL])
     r = docker_run("--name", f"{PROYECTO}_cliente", "--network", red, "--ip", ip,
                    "--mount", f"type=bind,src={TEMPORAL},dst=/prueba,readonly",
                    "--entrypoint", "python", IMAGEN_API, "-I", "/prueba/cliente.py", modo, destino)
@@ -523,10 +559,13 @@ def cliente_red(red, ip, modo, destino):
 def seccion_a():
     global IMAGEN_API, IMAGEN_PROXY, CA_LOCAL
     p("=== a) arranque")
+    # C1: modos de db/ (postgres, arrastrado por api) y de los secretos que
+    # monta compose (secrets/ solo se comprueba).
+    fijar_modos([RAIZ / "db", RAIZ / "secrets"], excluir=("secrets",))
     r = dc("up", "-d", "--build", "--wait", "api", "caddy")
     p(f"up -d --build --wait api caddy -> codigo {r.rc}")
     if r.rc != 0:
-        p(r.todo.strip()[-1500:])
+        p(f"   {r.todo.strip()[-1500:]!r}")
         raise Parada("no arranca el esqueleto")
     IMAGEN_API = inspeccionar(contenedor("api"), "{{json .Config.Image}}")
     IMAGEN_PROXY = inspeccionar(contenedor("caddy"), "{{json .Config.Image}}")
@@ -534,7 +573,9 @@ def seccion_a():
     CA_LOCAL = TEMPORAL / "root.crt"
     r = dc("cp", f"caddy:{RAIZ_CA}", str(CA_LOCAL))
     if r.rc != 0 or not CA_LOCAL.is_file():
-        raise Parada(f"no se pudo copiar el certificado raiz del CA de Caddy: {r.err.strip()[:200]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:200]!r}")
+        raise Parada("no se pudo copiar el certificado raiz del CA de Caddy")
 
 
 def seccion_b():
@@ -643,19 +684,28 @@ def seccion_e():
     p("=== e) la API no tiene salida a internet")
     control = docker_run("--network", "bridge", "--entrypoint", "python", IMAGEN_API, "-c", PRUEBA_RUTA)
     r = exec_("api", "python", "-c", PRUEBA_RUTA)
-    negativo(f"e) la API no tiene ruta por defecto ({r.out.strip()})",
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.out.strip()!r}")
+    p(f"   {control.out.strip()!r}")
+    negativo("e) la API no tiene ruta por defecto",
              r.out.strip() == "SIN_RUTA", control.out.strip() == "CON_RUTA",
-             f"control en la red bridge: {control.out.strip()!r}")
+             "control en la red bridge")
     control = docker_run("--network", "bridge", "--entrypoint", "python", IMAGEN_API, "-c", PRUEBA_SALIDA)
     r = exec_("api", "python", "-c", PRUEBA_SALIDA)
-    negativo(f"e) desde la API no se llega a 1.1.1.1:443 ({r.out.strip()})",
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.out.strip()!r}")
+    p(f"   {control.out.strip()!r}")
+    negativo("e) desde la API no se llega a 1.1.1.1:443",
              r.out.startswith("SIN_SALIDA"), control.out.strip() == "CONECTA",
-             f"control en la red bridge: {control.out.strip()!r}")
+             "control en la red bridge")
     control = docker_run("--network", "bridge", "--entrypoint", "python", IMAGEN_API, "-c", PRUEBA_DNS)
     r = exec_("api", "python", "-c", PRUEBA_DNS)
-    negativo(f"e) desde la API no se resuelve github.com ({r.out.strip()})",
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.out.strip()!r}")
+    p(f"   {control.out.strip()!r}")
+    negativo("e) desde la API no se resuelve github.com",
              r.out.startswith("SIN_DNS"), control.out.strip() == "RESUELVE",
-             f"control en la red bridge: {control.out.strip()!r}")
+             "control en la red bridge")
 
 
 # Conexión a /salud en el puerto 8000 de una dirección. RECHAZA solo con
@@ -678,7 +728,9 @@ def seccion_p():
     try:
         servicios = json.loads(r.out)["services"]
     except (ValueError, KeyError):
-        raise Parada(f"p) docker compose config no devuelve JSON: {r.err.strip()[-300:]}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-300:]!r}")
+        raise Parada("p) docker compose config no devuelve JSON") from None
     cartero, api, caddy = servicios.get("cartero"), servicios.get("api"), servicios.get("caddy")
     if not (cartero and api and caddy):
         raise Parada("p) docker compose config no trae los servicios cartero, api y caddy")
@@ -888,13 +940,20 @@ def seccion_g():
     p("=== g) imagen y estado de Caddy")
     r = exec_("caddy", "getcap", "/usr/bin/caddy")
     control = docker_run("--entrypoint", "getcap", IMAGEN_CADDY_OFICIAL, "/usr/bin/caddy")
-    negativo(f"g) /usr/bin/caddy sin file capability ({r.out.strip()!r})",
-             r.rc == 0 and r.out.strip() == "", CAP_OFICIAL in control.out, f"control: {control.out.strip()!r}")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.out.strip()!r}")
+    p(f"   {control.out.strip()!r}")
+    negativo("g) /usr/bin/caddy sin file capability",
+             r.rc == 0 and r.out.strip() == "", CAP_OFICIAL in control.out, "control")
     r = exec_("caddy", "stat", "-c", "%u %g %a", "/data/caddy")
-    pasa(r.out.strip() == "10002 10002 700", f"g) /data/caddy: dueno, grupo y modo = {r.out.strip()!r}")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.out.strip()!r}")
+    pasa(r.out.strip() == "10002 10002 700", "g) /data/caddy: dueno, grupo y modo =")
     control = exec_("caddy", "sh", "-c", "touch /data/caddy/prueba_escritura && rm /data/caddy/prueba_escritura")
     r = exec_("caddy", "touch", "/config/caddy/prueba_escritura")
-    negativo("g) /config no es escribible", r.rc != 0, control.rc == 0, f"control /data: {control.err.strip()!r}")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {control.err.strip()!r}")
+    negativo("g) /config no es escribible", r.rc != 0, control.rc == 0, "control /data")
 
     # Montajes: solo el volumen caddy_datos en /data, sin volúmenes anónimos ni tmpfs.
     def montajes(cid):
@@ -923,6 +982,8 @@ def seccion_g():
     (TEMPORAL / "control_autosave").mkdir()
     (TEMPORAL / "control_autosave" / "Caddyfile").write_text(CADDYFILE_CONTROL_AUTOSAVE, encoding="utf-8", newline="\n")
     nombre = f"{PROYECTO}_control_autosave"
+    # C1: modo del Caddyfile de control que se monta en /etc/caddy/Caddyfile.
+    fijar_modos([TEMPORAL / "control_autosave" / "Caddyfile"])
     ejecutar(["docker", "run", "-d", "--name", nombre, "--read-only", "--cap-drop", "ALL",
               "--security-opt", "no-new-privileges:true", "--mount", "type=volume,dst=/data",
               "--mount", f"type=bind,src={TEMPORAL / 'control_autosave' / 'Caddyfile'},dst=/etc/caddy/Caddyfile,readonly",
@@ -944,13 +1005,18 @@ def seccion_h():
     salud = inspeccionar(contenedor("api"), "{{json .State.Health.Status}}")
     pasa(salud == "healthy", f"h) la API esta healthy ({salud})")
     (TEMPORAL / "salud_rota.py").write_text(SALUD_ROTA, encoding="utf-8", newline="\n")
+    # C1: modos del directorio temporal entero, que se monta en /prueba.
+    fijar_modos([TEMPORAL])
     r = docker_run("--network", "none", "--read-only", "--cap-drop", "ALL",
                    "--mount", f"type=bind,src={TEMPORAL},dst=/prueba,readonly",
                    "--entrypoint", "python", IMAGEN_API, "-I", "/prueba/salud_rota.py")
     try:
         res = json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        sinc(f"h) no se pudo ejecutar el healthcheck aislado: {r.err.strip()[-300:]!r}")
+        # El motivo y el código en la línea de resultado; la salida de la orden,
+        # en una línea sangrada aparte, que el filtro del CI no publica.
+        sinc(f"h) no se pudo ejecutar el healthcheck aislado (codigo {r.rc})")
+        p(f"   {r.err.strip()[-300:]!r}")
         return
     control = res.get("correcto") == 0
     for caso in ("otro_cuerpo", "cuerpo_largo", "codigo_500", "cerrado"):
@@ -965,6 +1031,8 @@ def seccion_i():
     (TEMPORAL / "control_log").mkdir()
     (TEMPORAL / "control_log" / "Caddyfile").write_text(CADDYFILE_CONTROL_LOG, encoding="utf-8", newline="\n")
     nombre = f"{PROYECTO}_control_log"
+    # C1: modo del Caddyfile de control que se monta en /etc/caddy/Caddyfile.
+    fijar_modos([TEMPORAL / "control_log" / "Caddyfile"])
     ejecutar(["docker", "run", "-d", "--name", nombre, "--network", f"{PROYECTO}_edge",
               "--mount", "type=volume,dst=/data",
               "--mount", f"type=bind,src={TEMPORAL / 'control_log' / 'Caddyfile'},dst=/etc/caddy/Caddyfile,readonly",
@@ -1026,10 +1094,16 @@ def seccion_j():
         "        target: /eco\n"
         "        read_only: true\n",
         encoding="utf-8", newline="\n")
+    # C1: modos de la app de eco que monta el override, más db/ y los secretos
+    # de api y sus dependencias (secrets/ solo se comprueba).
+    fijar_modos([TEMPORAL / "eco", RAIZ / "db", RAIZ / "secrets"], excluir=("secrets",))
     r = dc("up", "-d", "--wait", "api", override=override)
     p(f"up con la app de eco -> codigo {r.rc}")
     if r.rc != 0:
-        sinc(f"j) no arranca la app de eco: {r.todo.strip()[-400:]!r}")
+        # El motivo y el código en la línea de resultado; la salida de la orden,
+        # en una línea sangrada aparte, que el filtro del CI no publica.
+        sinc(f"j) no arranca la app de eco (codigo {r.rc})")
+        p(f"   {r.todo.strip()[-400:]!r}")
     else:
         comando = inspeccionar(contenedor("api"), "{{json .Config.Cmd}}")
         pasa(comando == COMANDO_API, f"j) el eco corre con el command del compose ({comando})")
@@ -1100,6 +1174,8 @@ def seccion_l():
     (TEMPORAL / "control_escucha").mkdir()
     (TEMPORAL / "control_escucha" / "Caddyfile").write_text(CADDYFILE_CONTROL_ESCUCHA, encoding="utf-8", newline="\n")
     nombre = f"{PROYECTO}_control_escucha"
+    # C1: modo del Caddyfile de control que se monta en /etc/caddy/Caddyfile.
+    fijar_modos([TEMPORAL / "control_escucha" / "Caddyfile"])
     ejecutar(["docker", "run", "-d", "--name", nombre,
               "--mount", f"type=bind,src={TEMPORAL / 'control_escucha' / 'Caddyfile'},dst=/etc/caddy/Caddyfile,readonly",
               IMAGEN_PROXY])
@@ -1127,7 +1203,10 @@ def seccion_l():
     try:
         servidores = json.loads(r.out)["apps"]["http"]["servers"]
     except (ValueError, KeyError):
-        sinc(f"l) no se pudo leer la configuracion efectiva de Caddy: {r.err.strip()[-200:]!r}")
+        # El motivo y el código en la línea de resultado; la salida de la orden,
+        # en una línea sangrada aparte, que el filtro del CI no publica.
+        sinc(f"l) no se pudo leer la configuracion efectiva de Caddy (codigo {r.rc})")
+        p(f"   {r.err.strip()[-200:]!r}")
         return
     reales = {n: {k: s.get(k) for k in PLAZOS_CADDY} for n, s in servidores.items()}
     pasa(bool(reales) and all(v == PLAZOS_CADDY for v in reales.values()),
@@ -1163,7 +1242,9 @@ def seccion_m():
     # normal sí la hay (si no, no se puede concluir nada sobre "sin internet").
     r = ejecutar(["docker", "network", "create", "--internal", RED_SIN_INTERNET])
     if r.rc != 0:
-        raise Parada(f"no se pudo crear la red interna de m): {r.err.strip()[:200]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:200]!r}")
+        raise Parada("no se pudo crear la red interna de m)")
     control = docker_run("--network", "bridge", "--entrypoint", "python", IMAGEN_API, "-c", PRUEBA_SALIDA)
     sin_salida = docker_run("--network", RED_SIN_INTERNET, "--entrypoint", "python", IMAGEN_API, "-c", PRUEBA_SALIDA)
     p(f"   salida a 1.1.1.1:443: red interna -> {sin_salida.out.strip()!r}; red bridge -> {control.out.strip()!r}")
@@ -1176,6 +1257,8 @@ def seccion_m():
     (TEMPORAL / "api_falsa").mkdir()
     (TEMPORAL / "api_falsa" / "salud").write_bytes(CUERPO_SALUD)
     (TEMPORAL / "cliente_tls.py").write_text(CLIENTE_TLS_VALIDADO, encoding="utf-8", newline="\n")
+    # C1: modos del directorio que sirve la API falsa (/web).
+    fijar_modos([TEMPORAL / "api_falsa"])
     ejecutar(["docker", "run", "-d", "--name", API_FALSA, "--network", RED_SIN_INTERNET, "--network-alias", "api",
               "--mount", f"type=bind,src={TEMPORAL / 'api_falsa'},dst=/web,readonly",
               "--entrypoint", "python", IMAGEN_API, "-m", "http.server", "8000", "--directory", "/web"])
@@ -1190,6 +1273,8 @@ def seccion_m():
     copiada = esperar_raiz(raiz)
     respuesta = {}
     if copiada:
+        # C1: modos del directorio temporal entero (con la raíz copiada), que se monta en /prueba.
+        fijar_modos([TEMPORAL])
         r = docker_run("--network", RED_SIN_INTERNET,
                        "--mount", f"type=bind,src={TEMPORAL},dst=/prueba,readonly",
                        "--entrypoint", "python", IMAGEN_API, "-I", "/prueba/cliente_tls.py")
@@ -1351,7 +1436,9 @@ def main():
         terminar_con_parada()
     r = dc("config", "--quiet")
     if r.rc != 0:
-        p(f"PARADA: docker compose config falla (genere los secretos con scripts/generar_secretos.py): {r.err.strip()[:300]}")
+        p("PARADA: docker compose config falla (genere los secretos con scripts/generar_secretos.py)")
+        # La salida de la orden va aparte, sangrada y con !r: el filtro del CI no la publica (K5).
+        p(f"   {r.err.strip()[:300]!r}")
         terminar_con_parada()
     if ejecutar(["docker", "image", "inspect", IMAGEN_CADDY_OFICIAL]).rc != 0 and \
             ejecutar(["docker", "pull", IMAGEN_CADDY_OFICIAL]).rc != 0:
@@ -1369,7 +1456,10 @@ def main():
         p(f"PARADA: {parada}")
     except Exception:  # noqa: BLE001 - error inesperado del propio test: se informa y se limpia
         parada = "error inesperado en el test"
-        p("ERROR INESPERADO:\n" + traceback.format_exc())
+        # La cabecera sola, para que el filtro la publique; la traza, con !r
+        # y sangrada en otra línea que no se publica (K5c).
+        p("ERROR INESPERADO:")
+        p(f"   {traceback.format_exc()!r}")
     finally:
         for nombre in ("cliente", "control_volumen", "control_autosave", "control_log"):
             ejecutar(["docker", "rm", "-f", "-v", f"{PROYECTO}_{nombre}"])

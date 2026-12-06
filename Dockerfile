@@ -35,6 +35,17 @@ RUN python -m pip uninstall --yes --no-cache-dir pip \
 COPY --from=construccion /opt/venv /opt/venv
 # El código pertenece a root: el usuario de la API puede leerlo, no modificarlo.
 COPY app/ /srv/app/
+RUN find /srv/app -type d -exec chmod 0755 {} + && find /srv/app -type f -exec chmod 0644 {} +
+# RUN chmod (C5), como root y antes de USER: ficheros 644 y directorios 755
+# sea cual sea el modo con que llegue el contexto (600 y 700 con la umask
+# 077 del CI, 755 desde Windows). Sin él, COPY conserva el modo del
+# anfitrión y el usuario 10001 no podría leer un fichero 600 de root. No se
+# usa COPY --chmod=a=r,u+w,a+X: en el run 2 del CI un fichero en 755 salió
+# 755, porque BuildKit da x con X si el fichero ya tenía alguna; aquí no hay
+# X, y find separa directorios de ficheros. Sin "# syntax=": traería el
+# frontend de Docker Hub. El COPY de requirements.txt (etapa de
+# construcción) no lo lleva: lo lee root. Lo comprueba el control de C5 en
+# el CI (tests/security/ejecutar_ci.py), sobre esta misma base.
 
 WORKDIR /srv
 

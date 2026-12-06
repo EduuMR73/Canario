@@ -368,8 +368,8 @@ services:
         max-file: "3"
 
   broker:
-    # Canje con los proveedores de identidad externos (app/broker.py): el
-    # único servicio con salida a internet, para que la API, que guarda las
+    # Canje con los proveedores de identidad externos (app/broker.py): con
+    # salida a internet (como el cartero), para que la API, que guarda las
     # claves de Canario, siga sin ella (docs/threat-model.md, 6.19). Misma
     # imagen que la API con otro punto de entrada, como gestion: una sola
     # imagen que fijar y escanear.

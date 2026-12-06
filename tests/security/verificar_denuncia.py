@@ -124,11 +124,14 @@ import base64
 import concurrent.futures
 import hashlib
 import hmac
+import importlib.util
 import json
+import os
 import pathlib
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -137,6 +140,27 @@ import traceback
 import uuid
 
 RAIZ = pathlib.Path.cwd()
+
+# C1: fija y comprueba con stat los modos de lo que se monta en los
+# contenedores (tests/security/modos_montaje.py). Se carga desde la ruta de
+# este mismo fichero, y no con un import normal, para que funcione también con
+# python -I (que no añade el directorio del script a sys.path) y no dependa del
+# directorio actual. Se enlaza por atributo, no por import. Si la ruta es un
+# enlace simbólico o no es un fichero normal, se para: se ejecutaría código de
+# otro sitio.
+_RUTA_MODOS = pathlib.Path(__file__).resolve().parent / "modos_montaje.py"
+try:
+    _MODO_RUTA_MODOS = os.lstat(_RUTA_MODOS).st_mode
+except OSError:
+    _MODO_RUTA_MODOS = 0
+if not stat.S_ISREG(_MODO_RUTA_MODOS):
+    # Aún no existe p(): SystemExit escribe el mensaje en stderr, que
+    # ejecutar_ci.py junta con stdout, y sale con 1 (K5c).
+    raise SystemExit("PARADA: modos_montaje.py no existe o no es un fichero normal")
+_espec = importlib.util.spec_from_file_location("modos_montaje", _RUTA_MODOS)
+_modulo = importlib.util.module_from_spec(_espec)
+_espec.loader.exec_module(_modulo)
+fijar_modos = _modulo.fijar_modos
 PROYECTO = "canario_denuncia"
 SALIDA = pathlib.Path(tempfile.gettempdir()) / "verificacion_denuncia.txt"
 # main() añade el fichero compose con las claves falsas antes de usarla.
@@ -730,6 +754,9 @@ class Parada(Exception):
 
 
 def p(texto=""):
+    # Un salto de línea o un retorno de carro dentro de texto no puede crear
+    # otra línea en el log: el filtro del CI publica línea a línea (K5c).
+    texto = texto.replace("\r", "\\r").replace("\n", "\\n")
     print(texto, flush=True)
     lineas_salida.append(texto)
 
@@ -769,7 +796,12 @@ def sinc(texto):
 
 def negativo(nombre, cond, control_ok, detalle=""):
     if not control_ok:
-        sinc(f"{nombre}: el control positivo fallo {detalle}".rstrip())
+        # El detalle va en una línea sangrada aparte, como en pasa(): el
+        # filtro del CI publica la línea SIN CONCLUSION y el detalle puede
+        # arrastrar la salida de una orden (tests/security/ejecutar_ci.py).
+        sinc(f"{nombre}: el control positivo fallo")
+        if detalle:
+            p(f"   {detalle}")
         return
     pasa(cond, nombre)
     if not cond and detalle:
@@ -870,6 +902,9 @@ def gestion_suelta(maestra, *args):
     leerla aquí): hace falta para llegar a la base de datos.
     """
     contrasena = (RAIZ / "secrets" / "contrasena_aplicacion.txt").resolve()
+    # C1: modo de la clave maestra elegida, montada con --mount, y comprobación
+    # de la contraseña de secrets/ (secrets/ solo se comprueba).
+    fijar_modos([RAIZ / "secrets", maestra], excluir=("secrets",))
     r = ejecutar(["docker", "run", "--rm", "--network", f"{PROYECTO}_data",
                   "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
                   "--mount", f"type=bind,src={contrasena},dst=/run/secrets/contrasena_aplicacion,readonly",
@@ -885,7 +920,9 @@ def desenvolver(*empresas):
     try:
         datos = json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        raise Parada(f"no se pudo desenvolver desde la API: {r.err.strip()[-400:]!r}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        raise Parada("no se pudo desenvolver desde la API") from None
     CLAVES_EMPRESA.update(datos["claves"])
     return datos["longitudes"]
 
@@ -894,7 +931,9 @@ def claves_en_bd(empresa):
     r = sup(f"select version || '|' || octet_length(clave_envuelta) || '|' || get_byte(clave_envuelta, 0) "
             f"from canal.clave_empresa where empresa_id = '{empresa}' order by version;")
     if r.rc != 0:
-        raise Parada(f"no se pudieron leer las claves como superusuario: {r.err.strip()[:300]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:300]!r}")
+        raise Parada("no se pudieron leer las claves como superusuario")
     return r.out.split()
 
 
@@ -905,10 +944,13 @@ def seccion_a():
     global IMAGEN_API
     p("=== a) arranque con las claves de esta ejecucion")
     # Con Caddy: la sección k) prueba el límite de cuerpo también a través de él.
+    # C1: modos de db/, de las claves falsas y de los secretos que monta compose
+    # en postgres, redis y api (secrets/ solo se comprueba).
+    fijar_modos([RAIZ / "db", RAIZ / "secrets", DIRECTORIO_CLAVES], excluir=("secrets",))
     r = dc("up", "-d", "--build", "--wait", "postgres", "api", "caddy")
     p(f"up -d --build --wait postgres api caddy -> codigo {r.rc}")
     if r.rc != 0:
-        p(r.todo.strip()[-1500:])
+        p(f"   {r.todo.strip()[-1500:]!r}")
         raise Parada("no arranca la API o Caddy")
     IMAGEN_API = ejecutar(["docker", "inspect", "--format", "{{.Config.Image}}", contenedor("api")]).out.strip()
     registro = dc("logs", "--no-color", "--no-log-prefix", "api").todo
@@ -944,7 +986,9 @@ def seccion_b():
     try:
         res = json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        sinc(f"b) no se pudo ejecutar la prueba de criptografia: {r.err.strip()[-600:]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-600:]!r}")
+        sinc("b) no se pudo ejecutar la prueba de criptografia")
         return
     p(f"   resultado: {json.dumps(res, sort_keys=True)}")
 
@@ -1070,6 +1114,10 @@ def seccion_c():
 
     # Control: con claves falsas bien formadas, la comprobación de claves pasa
     # y la API llega a la conexión (que falla por la contraseña falsa).
+    # C1: modos de falsos/, de donde salen todos los secretos que monta cada
+    # arranque (una llamada justo antes de cada montaje, con un árbol literal:
+    # plan v8, decisión 5).
+    fijar_modos([d])
     control_log = arrancar_api_temporal("claves_ok", montar())
     control = (f"{TEXTO_BLOQUEADO}conexion" in control_log and f"{TEXTO_BLOQUEADO}claves" not in control_log)
     pasa(control, "c) control: con claves bien formadas la API pasa la comprobacion de claves "
@@ -1090,6 +1138,8 @@ def seccion_c():
         ("flujo_igual", montar(flujo="flujo_igual"), "clave_hmac_identidades y clave_flujo_externo son iguales"),
     ]
     for etiqueta, montajes, motivo in casos:
+        # C1: modos de falsos/ antes de cada arranque.
+        fijar_modos([d])
         registro = arrancar_api_temporal(etiqueta, montajes)
         esperado = f"{TEXTO_BLOQUEADO}claves: {motivo}"
         negativo(f"c) {etiqueta.replace('_', ' ')}: la API no arranca y registra {esperado!r}",
@@ -1109,7 +1159,9 @@ def seccion_d():
     # imprime gestion.
     r = dc_con_gestion("build", "gestion")
     if r.rc != 0:
-        raise Parada(f"no se pudo construir la imagen de gestion: {r.err.strip()[-300:]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-300:]!r}")
+        raise Parada("no se pudo construir la imagen de gestion")
     altas = {}
     # A en la península y B en Canarias: las secciones HTTP comprueban la
     # fecha de cada una en su zona.
@@ -1126,8 +1178,10 @@ def seccion_d():
         EMPRESAS[etiqueta] = (uuid.UUID(alta.group(1)), alta.group(2), zona)
     A, B = altas["A"], altas["B"]
     r = sup(f"select zona_horaria from canal.empresa where id in ('{A}', '{B}') order by id = '{B}';")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.out.split()!r}")
     pasa(r.out.split() == ["Europe/Madrid", "Atlantic/Canary"],
-         f"d) cada empresa guarda la zona pedida en el alta ({r.out.split()})")
+         "d) cada empresa guarda la zona pedida en el alta")
 
     # Zona horaria fuera de la lista: gestion la rechaza antes de conectar y
     # no crea nada. Control: las altas de arriba sí crearon sus empresas.
@@ -1146,7 +1200,9 @@ def seccion_d():
              f"d) {etiqueta}: en la BD solo hay la clave envuelta v1 de {TAMANO_CLAVE_ENVUELTA} bytes "
              f"con formato 1 ({filas})")
     r = sup(f"select count(*) from canal.directorio_empresas where empresa_id in ('{A}', '{B}');")
-    pasa(r.out.strip() == "2", f"d) las dos empresas estan en el directorio ({r.out.strip()})")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.out.strip()!r}")
+    pasa(r.out.strip() == "2", "d) las dos empresas estan en el directorio")
 
     res = desenvolver(A, B)
     control = res == {A: [[1, 32]], B: [[1, 32]]}
@@ -1157,7 +1213,9 @@ def seccion_d():
     r = sup(f"insert into canal.clave_empresa (empresa_id, version, clave_envuelta) "
             f"select '{B}', 2, clave_envuelta from canal.clave_empresa where empresa_id = '{A}' and version = 1;")
     if r.rc != 0:
-        raise Parada(f"no se pudo copiar la clave: {r.err.strip()[:300]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:300]!r}")
+        raise Parada("no se pudo copiar la clave")
     res = desenvolver(A, B)
     negativo(f"d) la clave de A copiada como version 2 de B no se desenvuelve ({res.get(B)})",
              res.get(B) == [[1, 32], [2, "ErrorIntegridad"]], res.get(A) == [[1, 32]])
@@ -1166,10 +1224,12 @@ def seccion_d():
     control = control_a.rc == 0 and f"empresa_id={A} version=2" in control_a.out
     pasa(control, f"d) control: nueva-clave rota la clave de A a la version 2 (codigo {control_a.rc})")
     r = gestion("nueva-clave", "--empresa-id", B)
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[-300:]!r}")
     negativo("d) nueva-clave se niega si una clave existente de la empresa no se desenvuelve",
              r.rc != 0 and TEXTO_NO_DESENVUELVE in r.err and claves_en_bd(B) == [f"1|{TAMANO_CLAVE_ENVUELTA}|1",
                                                                               f"2|{TAMANO_CLAVE_ENVUELTA}|1"],
-             control, f"codigo {r.rc}, error {r.err.strip()[-300:]!r}")
+             control, f"codigo {r.rc}, error")
     sup(f"delete from canal.clave_empresa where empresa_id = '{B}' and version = 2;")
     r = gestion("nueva-clave", "--empresa-id", B)
     pasa(r.rc == 0 and f"empresa_id={B} version=2" in r.out, "d) sin la clave alterada, B rota a la version 2")
@@ -1179,9 +1239,11 @@ def seccion_d():
 
     inexistente = str(uuid.uuid4())
     r = gestion("nueva-clave", "--empresa-id", inexistente)
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[-300:]!r}")
     negativo("d) nueva-clave con una empresa inexistente se rechaza sin crear nada",
              r.rc != 0 and TEXTO_EMPRESA_NO_EXISTE in r.err and claves_en_bd(inexistente) == [],
-             control, f"codigo {r.rc}, error {r.err.strip()[-300:]!r}")
+             control, f"codigo {r.rc}, error")
 
     # Otra clave maestra, distinta de la de esta ejecución. Control: la misma
     # ejecución suelta con la clave maestra de esta ejecución sí crea la
@@ -1191,18 +1253,23 @@ def seccion_d():
     r = gestion_suelta(otra, "nueva-clave", "--empresa-id", A)
     sin_cambios = len(claves_en_bd(A)) == 2
     control_buena = gestion_suelta(DIRECTORIO_CLAVES / "clave_maestra", "nueva-clave", "--empresa-id", A)
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[-200:]!r}")
+    p(f"   {control_buena.err.strip()[-200:]!r}")
     negativo("d) con otra clave maestra, nueva-clave se niega y no crea ninguna clave",
              r.rc != 0 and TEXTO_NO_DESENVUELVE in r.err and sin_cambios,
              control_buena.rc == 0 and f"empresa_id={A} version=3" in control_buena.out,
-             f"otra: codigo {r.rc} {r.err.strip()[-200:]!r}; buena: codigo {control_buena.rc} "
-             f"{control_buena.err.strip()[-200:]!r}")
+             f"otra: codigo {r.rc}; buena: codigo {control_buena.rc} "
+             "")
 
     # Base de datos desviada: gestion aplica las comprobaciones del arranque y
     # no guarda claves. El alta queda a medias, de forma visible y con el
     # comando para completarla.
     r = sup("GRANT DELETE ON canal.denuncia TO aplicacion;")
     if r.rc != 0:
-        raise Parada(f"no se pudo provocar la desviacion: {r.err.strip()[:300]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:300]!r}")
+        raise Parada("no se pudo provocar la desviacion")
     try:
         desviada = gestion("nueva-clave", "--empresa-id", A)
         sin_cambios = len(claves_en_bd(A)) == 3
@@ -1211,16 +1278,21 @@ def seccion_d():
         revertida = sup("REVOKE DELETE ON canal.denuncia FROM aplicacion;").rc == 0
     if not revertida:
         raise Parada("no se pudo revertir la desviacion")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {desviada.err.strip()[-300:]!r}")
     negativo("d) con la BD desviada (DELETE en denuncia), nueva-clave se niega y nombra privilegios_tabla",
              desviada.rc != 0 and "privilegios_tabla" in desviada.err and sin_cambios,
-             control, f"codigo {desviada.rc}, error {desviada.err.strip()[-300:]!r}")
+             control, f"codigo {desviada.rc}, error")
     creada = PATRON_ALTA.search(alta.out)
     C = creada.group(1) if creada else ""
     comando = f"nueva-clave --empresa-id {C}"
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {alta.out.strip()[-200:]!r}")
+    p(f"   {alta.err.strip()[-300:]!r}")
     negativo("d) un alta con la BD desviada crea la empresa, avisa de que NO tiene clave y da el comando",
              alta.rc != 0 and creada is not None and TEXTO_SIN_CLAVE in alta.err and comando in alta.err
              and claves_en_bd(C) == [],
-             control, f"codigo {alta.rc}, salida {alta.out.strip()[-200:]!r}, error {alta.err.strip()[-300:]!r}")
+             control, f"codigo {alta.rc}, salida, error")
     if C:
         r = gestion("nueva-clave", "--empresa-id", C)
         pasa(r.rc == 0 and f"empresa_id={C} version=1" in r.out and len(claves_en_bd(C)) == 1,
@@ -1255,7 +1327,9 @@ def http(peticiones, red="app", ip=None):
     try:
         respuestas = json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        raise Parada(f"el cliente HTTP no devolvio resultado: {r.err.strip()[-400:]!r}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        raise Parada("el cliente HTTP no devolvio resultado") from None
     for respuesta in respuestas:
         if "cuerpo" in respuesta:
             respuesta["cuerpo"] = base64.b64decode(respuesta["cuerpo"])
@@ -1400,7 +1474,9 @@ def retener_y_enviar(sentencia, final, codigo, texto, pausa_tras_ver=0):
         respuesta = http([nuevo_mensaje(codigo, texto)])[0] if esperar(en_pausa, 30) else None
         retencion = futuro.result()
     if respuesta is None or retencion.rc != 0:
-        raise Parada(f"no se pudo retener la denuncia: {retencion.err.strip()[:300]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {retencion.err.strip()[:300]!r}")
+        raise Parada("no se pudo retener la denuncia")
     return respuesta, "visto|true" in retencion.out.split()
 
 
@@ -1416,14 +1492,18 @@ def seccion_f():
     r = gestion("alta-empresa", "--nombre", "Empresa inactiva", "--zona", "Europe/Madrid")
     alta = PATRON_ALTA.search(r.out)
     if r.rc != 0 or alta is None:
-        raise Parada(f"no se pudo dar de alta la empresa inactiva: {r.err.strip()[-300:]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-300:]!r}")
+        raise Parada("no se pudo dar de alta la empresa inactiva")
     EMPRESAS["inactiva"] = (uuid.UUID(alta.group(1)), alta.group(2), "Europe/Madrid")
     r = sup("with e as (insert into canal.empresa (nombre, zona_horaria) values ('Empresa sin clave', 'Europe/Madrid') "
             "returning id) insert into canal.directorio_empresas (empresa_id) select id from e "
             "returning identificador_publico;")
     ident_sin_clave = r.out.strip()
     if r.rc != 0 or not re.fullmatch(r"[0-9a-f]{32}", ident_sin_clave):
-        raise Parada(f"no se pudo crear la empresa sin clave: {r.err.strip()[:300]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:300]!r}")
+        raise Parada("no se pudo crear la empresa sin clave")
     EMPRESAS["sin_clave"] = (None, ident_sin_clave, "Europe/Madrid")
 
     for nombre in ("A", "A2", "B", "inactiva", "utf", "limite", "422"):
@@ -1463,8 +1543,10 @@ def seccion_f():
     for etiqueta in ("A", "B"):
         empresa, _, zona = EMPRESAS[etiqueta]
         r = sup(f"select distinct fecha::text from canal.denuncia where empresa_id = '{empresa}';")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.out.split()!r}")
         pasa(r.out.split() == [dias[zona]], f"f) en la BD, las denuncias de {etiqueta} tienen la fecha de {zona} "
-                                            f"({r.out.split()})")
+                                            "")
     sup(f"update canal.empresa set activa = false where id = '{EMPRESAS['inactiva'][0]}';")
 
     # Mismo 404, byte a byte, para todo lo que no es una empresa activa.
@@ -1659,8 +1741,10 @@ def seccion_m():
     pasa(all(sorted(x) == CLAVES_MENSAJE for x in (json_de(seg_m) or {}).get("mensajes", [{}])),
          "m) cada mensaje del seguimiento lleva solo secuencia, fecha, autor y texto")
     r = sup(f"select version_clave from canal.mensaje where denuncia_id = '{ids['M']}' order by secuencia;")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.out.split()!r}")
     pasa(r.out.split() == [str(VERSION_CLAVE_A)] * 3,
-         f"m) los mensajes se cifran con la version mas alta de la clave de A ({r.out.split()})")
+         "m) los mensajes se cifran con la version mas alta de la clave de A")
 
     # Mismo 404 que el seguimiento para todo lo que no es un código, sin
     # guardar nada. Control: los envíos de arriba.
@@ -1730,7 +1814,9 @@ def seccion_m():
             "(empresa_id, denuncia_id, autor, contenido_cifrado, version_clave) "
             f"values ('{empresa_a}', '{ids['tope']}', 'denunciante', '\\xdeadbeef', 1); end loop; end $$;")
     if r.rc != 0:
-        raise Parada(f"no se pudo rellenar la denuncia del tope: {r.err.strip()[:300]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:300]!r}")
+        raise Parada("no se pudo rellenar la denuncia del tope")
     ultimo, sobra = http([nuevo_mensaje(codigos["tope"], "el ultimo"), nuevo_mensaje(codigos["tope"], "sobra")])
     control_tope = ultimo.get("estado") == 201 and (json_de(ultimo) or {}).get("secuencia") == MAXIMO_MENSAJES
     pasa(control_tope, f"m) control: el mensaje numero {MAXIMO_MENSAJES} de una denuncia se acepta")
@@ -1814,7 +1900,9 @@ def seccion_m():
     # seguimiento lee los antiguos con la suya.
     r = gestion("nueva-clave", "--empresa-id", str(empresa_a))
     if r.rc != 0 or f"version={VERSION_CLAVE_A_ROTADA}" not in r.out:
-        raise Parada(f"no se pudo rotar la clave de A: {r.err.strip()[-300:]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-300:]!r}")
+        raise Parada("no se pudo rotar la clave de A")
     enviado, seg_rotado = http([nuevo_mensaje(codigo_m, m["m4"]), seguimiento(codigo_m)])
     versiones = sup(f"select version_clave from canal.mensaje where denuncia_id = '{ids['M']}' "
                     "order by secuencia;").out.split()
@@ -1833,11 +1921,15 @@ def seccion_m():
             f"values ('{empresa_a}', 'instructora@ejemplo.test', 'x', 'instructor') returning id;")
     autor_id = r.out.strip()
     if r.rc != 0 or not autor_id:
-        raise Parada(f"no se pudo crear el usuario del personal: {r.err.strip()[:300]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:300]!r}")
+        raise Parada("no se pudo crear el usuario del personal")
     r = dc("exec", "-T", "api", "python", "-c", MENSAJE_PERSONAL, str(empresa_a), ids["personal"], autor_id,
            m["personal"])
     if r.rc != 0 or "insertado" not in r.out:
-        raise Parada(f"no se pudo insertar el mensaje del personal: {r.err.strip()[-300:]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-300:]!r}")
+        raise Parada("no se pudo insertar el mensaje del personal")
     respuesta, seg_personal = http([nuevo_mensaje(codigos["personal"], "respuesta del denunciante"),
                                     seguimiento(codigos["personal"])])
     esperado_personal = [
@@ -2223,27 +2315,35 @@ def seccion_n():
                 f"suprimidas: empresa_id={empresa_a} articulo=art32 denuncias=1",
                 "total suprimidas: 2", "solicitudes de registro podadas: 0"]
     aviso = "AVISO: quedan 1 denuncias caducadas que estaban en uso; vuelva a ejecutar suprimir-caducadas"
-    p(f"   gestion (1): codigo {primera.rc}; salida {primera.out.strip().splitlines()}")
+    p(f"   gestion (1): codigo {primera.rc}; salida {primera.out.strip().splitlines()!r}")
     # 75 literal (EX_TEMPFAIL), no app.gestion.SALIDA_EN_USO: el oráculo no
     # se deriva del código que se prueba.
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {primera.err.strip()[-300:]!r}")
     negativo("n3) gestion suprime art32 y art26, solo con recuentos, salta la denuncia en uso, lo avisa y sale con 75",
              primera.rc == 75 and primera.out.strip().splitlines() == esperado and aviso in primera.err,
-             seguia, f"stderr: {primera.err.strip()[-300:]!r}")
+             seguia, "stderr")
     quedan = sup(f"select count(*) from canal.denuncia where id in ('{ids['art32']}', '{ids['art26']}', "
                  f"'{ids['en_uso']}');").out.strip()
     negativo(f"n3) de las tres caducadas solo queda la que estaba en uso ({quedan})", quedan == "1", seguia)
     segunda = gestion("suprimir-caducadas")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {segunda.out.strip().splitlines()!r}")
     pasa(segunda.rc == 0 and segunda.out.strip().splitlines() == [
         f"suprimidas: empresa_id={empresa_a} articulo=art32 denuncias=1", "total suprimidas: 1",
         "solicitudes de registro podadas: 0"],
-         f"n3) liberada, la ejecucion siguiente la suprime y sale con 0 ({segunda.rc}, {segunda.out.strip().splitlines()})")
+         f"n3) liberada, la ejecucion siguiente la suprime y sale con 0 ({segunda.rc})")
     tercera = gestion("suprimir-caducadas")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {tercera.out.strip().splitlines()!r}")
     pasa(tercera.rc == 0 and tercera.out.strip().splitlines() == ["total suprimidas: 0", "solicitudes de registro podadas: 0"],
-         f"n3) sin nada que suprimir: total 0 y codigo 0 ({tercera.rc}, {tercera.out.strip().splitlines()})")
+         f"n3) sin nada que suprimir: total 0 y codigo 0 ({tercera.rc})")
     lote_malo = gestion("suprimir-caducadas", "--lote", "0")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {lote_malo.err.strip()[-200:]!r}")
     negativo("n3) un lote fuera de 1..500 se rechaza antes de conectar",
              lote_malo.rc == 2 and "debe estar entre 1 y 500" in lote_malo.err, tercera.rc == 0,
-             f"codigo {lote_malo.rc}: {lote_malo.err.strip()[-200:]!r}")
+             f"codigo {lote_malo.rc}")
     # Ni códigos, ni textos, ni HMAC en lo que imprime gestion. Control: la
     # búsqueda sí encuentra lo que gestion imprime de verdad.
     salidas = "\n".join(r.out + r.err for r in (primera, segunda, tercera))
@@ -2260,7 +2360,9 @@ def seccion_n():
     try:
         ramas = json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        sinc(f"n4) el script de las ramas no devolvio resultado: {r.err.strip()[-300:]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-300:]!r}")
+        sinc("n4) el script de las ramas no devolvio resultado")
         return
     p(f"   ramas: {ramas}")
     control = ramas.get("consultar_existente") == "EstadoDenuncia" and ramas.get("mensaje_existente") == "MensajeEnviado"
@@ -2284,7 +2386,9 @@ def seccion_e():
     # que también se busca lo que la propia API ha tenido en memoria.
     r = sup("select id from canal.empresa order by id;")
     if r.rc != 0:
-        raise Parada(f"no se pudieron leer las empresas: {r.err.strip()[:300]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:300]!r}")
+        raise Parada("no se pudieron leer las empresas")
     desenvolver(*r.out.split())
     buscadas = dict(CLAVES_FALSAS)
     for i, clave in enumerate(sorted(CLAVES_EMPRESA)):
@@ -2318,10 +2422,12 @@ def seccion_e():
 
     control = inyeccion.rc == 0 and esperar(encontrada, 10)
     n_empresa = len(buscadas) - len(CLAVES_FALSAS)
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {inyeccion.err.strip()[-200:]!r}")
     negativo(f"e) ninguna de las {len(buscadas)} claves (maestra, HMAC y {n_empresa} de empresa) aparece "
              f"en los logs de la API, PostgreSQL y Caddy ni en las salidas de gestion {antes if antes else ''}".strip(),
              not antes and n_empresa == CLAVES_EMPRESA_ESPERADAS, control,
-             f"inyeccion: codigo {inyeccion.rc} {inyeccion.err.strip()[-200:]!r}; tras inyectar: {despues}")
+             f"inyeccion: codigo {inyeccion.rc}; tras inyectar: {despues}")
 
 
 # ---------------------------------------------------------------------------
@@ -2353,7 +2459,9 @@ def contenido_redis():
     """
     r = redis_cli("inspector", "--scan")
     if r.rc != 0:
-        raise Parada(f"no se pudo recorrer Redis con el usuario inspector: {r.todo.strip()[-300:]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.todo.strip()[-300:]!r}")
+        raise Parada("no se pudo recorrer Redis con el usuario inspector")
     claves = sorted(set(r.out.split()))
     legibles = [c for c in claves if re.fullmatch(r"[A-Za-z0-9:._-]+", c)]
     res = {c: (None, None) for c in claves}
@@ -2409,6 +2517,9 @@ def desviar_acl(etiqueta, acl, mensaje):
     cid = contenedor("api")
     control_antes = salud(cid) == "healthy"
     previas = "\n".join(lineas_log("api")).count(mensaje)
+    # C1: modo de la ACL desviada recién escrita, que la variante monta como
+    # secreto redis_acl; contrasena_redis (claves falsas) no cambió.
+    fijar_modos([fichero])
     r = dc_produccion("up", "-d", "--force-recreate", "--no-deps", "redis", extra=["-f", str(variante)])
     # Con otra contraseña su healthcheck falla: basta con que acepte conexiones.
     arrancado = r.rc == 0 and esperar(lambda: any(t in redis_cli(None, "PING").out for t in ("PONG", "NOAUTH")), 30)
@@ -2451,31 +2562,39 @@ def seccion_r():
     escritura = dc("exec", "-T", "redis", "sh", "-c", "touch /data/prueba")
     control = ejecutar(["docker", "run", "--rm", "--user", "redis", "--entrypoint", "sh", imagen, "-c",
                         "touch /data/prueba && echo escrito"])
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {control.todo.strip()[-200:]!r}")
     negativo("r2) /data no es escribible en el contenedor de redis", escritura.rc != 0,
-             control.rc == 0 and "escrito" in control.out, f"control: {control.todo.strip()[-200:]!r}")
+             control.rc == 0 and "escrito" in control.out, "control")
 
     # r3) La ACL: aplicacion cuenta en limite:* (con TTL, para no dejar una
     # clave sin caducidad) y nada más; sin autenticar no se responde.
     r = redis_cli("aplicacion", entrada=b"MULTI\nINCR limite:arranque:0000000000000000\n"
                                        b"EXPIRE limite:arranque:0000000000000000 60 NX\nEXEC\n")
     control = r.out.split() == ["OK", "QUEUED", "QUEUED", "1", "1"]
-    pasa(control, f"r3) control: aplicacion hace INCR y EXPIRE NX en limite:* dentro de MULTI ({r.out.split()})")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.out.split()!r}")
+    pasa(control, "r3) control: aplicacion hace INCR y EXPIRE NX en limite:* dentro de MULTI")
     for orden in (["GET", "limite:x"], ["SET", "limite:x", "1"], ["DEL", "limite:x"], ["SCAN", "0"], ["KEYS", "*"],
                   ["CONFIG", "GET", "dir"], ["CONFIG", "SET", "dir", "/tmp"], ["BGSAVE"], ["SAVE"], ["FLUSHALL"],
                   ["EVAL", "return 1", "0"], ["INCR", "otra:clave"], ["ACL", "LIST"]):
         r = redis_cli("aplicacion", *orden)
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.todo.strip()[:200]!r}")
         negativo(f"r3) aplicacion: {' '.join(orden)} -> NOPERM", "NOPERM" in r.out, control,
-                 f"salida: {r.todo.strip()[:200]!r}")
+                 "salida")
     pong = redis_cli("aplicacion", "PING").out.strip()
     r = redis_cli(None, "PING")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.todo.strip()[:200]!r}")
     negativo("r3) sin autenticar, Redis responde NOAUTH (usuario default desactivado)", "NOAUTH" in r.out,
-             pong == "PONG", f"salida: {r.todo.strip()[:200]!r}")
+             pong == "PONG", "salida")
 
     # r4) La API con los límites de producción (sin CANARIO_LIMITES).
     r = dc_produccion("up", "-d", "--wait", "api")
     p(f"up -d --wait api con los limites de produccion -> codigo {r.rc}")
     if r.rc != 0:
-        p(r.todo.strip()[-1500:])
+        p(f"   {r.todo.strip()[-1500:]!r}")
         raise Parada("no arranca la API con los limites de produccion")
     registro = dc("logs", "--no-color", "--no-log-prefix", "api").todo
     pasa(TEXTO_LIMITES_PRODUCCION in registro and TEXTO_LIMITADOR_VERIFICADO in registro
@@ -2494,6 +2613,8 @@ def seccion_r():
     (TEMPORAL / "eco_procesos").mkdir()
     (TEMPORAL / "eco_procesos" / "eco.py").write_text(ECO_PROCESOS, encoding="utf-8", newline="\n")
     nombre = f"{PROYECTO}_api_r_workers"
+    # C1: modos de eco_procesos/ (recién creado), montado en /eco.
+    fijar_modos([TEMPORAL / "eco_procesos"])
     ejecutar(["docker", "run", "-d", "--name", nombre, "--network", "none", "--read-only", "--cap-drop", "ALL",
               "--security-opt", "no-new-privileges:true",
               "--mount", f"type=bind,src={TEMPORAL / 'eco_procesos'},dst=/eco,readonly",
@@ -2589,7 +2710,9 @@ def seccion_r():
     try:
         res = json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        sinc(f"r7) no se pudo ejecutar la prueba del limitador dentro de la API: {r.err.strip()[-300:]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-300:]!r}")
+        sinc("r7) no se pudo ejecutar la prueba del limitador dentro de la API")
         res = None
     if res is not None:
         pasa(res["rutas"] == RUTAS_API, f"r7) reglas de las rutas registradas = {res['rutas']}")
@@ -2725,6 +2848,9 @@ def seccion_r():
                      (d / "identidades", "clave_hmac_identidades"), (d / "flujo", "clave_flujo_externo")]
     validos = ("denuncia=5/3600,seguimiento=6/60,mensajes=7/3600,acceso=9/300,otras=8/60,cuenta=4/60,"
                "registro=3/3600,destinatario=2/900,destinatario_dia=1/86400")
+    # C1: modos de previas_limitador/, de donde salen todos los secretos que
+    # monta cada arranque (plan v8, decisión 5).
+    fijar_modos([d])
     control_log = arrancar_api_temporal("r_control", base_montajes + [(d / "redis", "contrasena_redis")],
                                         {"CANARIO_LIMITES": validos})
     control = (f"{TEXTO_BLOQUEADO}conexion" in control_log
@@ -2754,6 +2880,8 @@ def seccion_r():
          "limites: CANARIO_LIMITES: elemento mal formado"),
     ]
     for etiqueta, montajes, entorno_api, motivo in casos:
+        # C1: modos de previas_limitador/ antes de cada arranque.
+        fijar_modos([d])
         registro = arrancar_api_temporal(etiqueta, montajes, entorno_api)
         esperado = f"{TEXTO_BLOQUEADO}{motivo}"
         negativo(f"r12) {etiqueta[2:].replace('_', ' ')}: la API no arranca y registra {esperado!r}",
@@ -2874,7 +3002,10 @@ def main():
         p(f"PARADA: {parada}")
     except Exception:  # noqa: BLE001 - error inesperado del propio test: se informa y se limpia
         parada = "error inesperado en el test"
-        p("ERROR INESPERADO:\n" + traceback.format_exc())
+        # La cabecera sola, para que el filtro la publique; la traza, con !r
+        # y sangrada en otra línea que no se publica (K5c).
+        p("ERROR INESPERADO:")
+        p(f"   {traceback.format_exc()!r}")
     finally:
         for etiqueta in ("claves_ok", "sin_maestra", "sin_hmac", "maestra_salto", "maestra_mayusculas",
                          "maestra_corta", "hmac_igual", "r_control", "r_sin_redis", "r_redis_salto",
