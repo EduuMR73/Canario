@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Batería de pruebas de seguridad del sitio del denunciante (8444) delante de
 las páginas HTML de la API (proxy/Caddyfile).
 

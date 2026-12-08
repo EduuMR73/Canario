@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Batería de seguridad del broker de canje (app/broker.py y
 app/proveedores_externos.py): el único contenedor con salida a internet y el
 único que habla con Google (docs/threat-model.md, 6.19).

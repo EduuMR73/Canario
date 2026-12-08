@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Batería de pruebas de seguridad de la sesión del personal en el navegador:
 las cookies de la SPA por el 8445 (app/rutas_personal.py y proxy/Caddyfile,
 docs/threat-model.md, 6.3).

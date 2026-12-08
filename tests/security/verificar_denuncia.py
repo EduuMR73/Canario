@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Batería de pruebas de seguridad de la denuncia anónima (bloque 2).
 
 Paso (a), cifrado, claves y gestión (app/cripto.py, app/claves.py,

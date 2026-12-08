@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Batería de pruebas de seguridad del despliegue de producción: Canario
 detrás del Traefik de Dokploy (compose.produccion.yaml,
 proxy/Caddyfile.produccion y despliegue/traefik/canario.yml; docs/operacion.md

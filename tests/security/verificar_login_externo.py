@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Batería de seguridad del login con Google y de los vínculos, de punta a
 punta (app/rutas_externo.py, app/externo.py, el login externo y los vínculos
 de app/personal.py, app/cliente_broker.py y app/avisos.py;

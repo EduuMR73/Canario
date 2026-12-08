@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Lanzador de las pruebas funcionales (tests/funcionales/, F1, F2 y F3 de
 docs/informe-pruebas.md). Se ejecuta en el host, desde la raíz del repo:
 

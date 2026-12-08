@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Batería de pruebas de seguridad del esqueleto vertical: proxy Caddy delante
 de la API (docker-compose.yml, Dockerfile, proxy/Dockerfile, proxy/Caddyfile y
 app/).

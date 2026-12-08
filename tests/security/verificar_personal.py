@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Batería de pruebas de seguridad de la identidad del personal (bloque 4a).
 
 Código probado: app/personal.py, app/rutas_personal.py, app/cripto.py (TOTP y

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Ejecutor del CI de Canario en GitHub Actions.
 
 Cada job de .github/workflows/ci.yml llama a UNA suborden de este script, y

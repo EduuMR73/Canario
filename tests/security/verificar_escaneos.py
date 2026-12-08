@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Batería de escaneos de seguridad: secretos en Git, dependencias de Python,
 análisis estático, vulnerabilidades y secretos de las imágenes, configuración
 de los Dockerfiles, dependencias de npm de la SPA y SBOM.

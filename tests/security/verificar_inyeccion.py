@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Batería de inyección SQL y de robustez de la frontera de entrada.
 
 Código probado: todo el SQL de app/ (consultas parametrizadas), las funciones

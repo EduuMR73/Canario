@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Batería de pruebas de seguridad del esquema "canal" (db/init/02_esquema.sql,
 db/init/03_funciones.sql, db/init/04_supresion.sql y db/init/05_redaccion.sql).
 

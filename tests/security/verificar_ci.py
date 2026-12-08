@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Verificación estática del CI de Canario, sin Docker ni red.
 
 Comprueba con una lista blanca .github/ (los dos workflows y dependabot.yml)
@@ -1987,11 +1986,12 @@ MUTANTES = [
     (198, en_fichero(EJECUTAR_CI, BASE_PROXY_CONTROL, BASE_PROXY_CONTROL.replace(BASE_CADDY, BASE_PYTHON)),
      "C5 control sobre una base distinta de la imagen: proxy"),
     # Oleada 1b (§5.3): el up de inyeccion sin servicios y con una opción
-    # desconocida. 870 es la línea del up tras el commit 3.
+    # desconocida. 869 es la línea del up tras el commit 4b: era la 870 tras el
+    # commit 3 y 4b quita el shebang de la línea 1 (EXE001).
     (199, en_fichero(INYECCION, UP_INYECCION, 'dc("up", "-d", "--build", "--wait")'),
-     "up sin lista de servicios: tests/security/verificar_inyeccion.py:870"),
+     "up sin lista de servicios: tests/security/verificar_inyeccion.py:869"),
     (200, en_fichero(INYECCION, UP_INYECCION, UP_INYECCION.replace('"--wait", ', '"--wait", "--scale", "api=2", ')),
-     "up con una opcion desconocida: tests/security/verificar_inyeccion.py:870: --scale"),
+     "up con una opcion desconocida: tests/security/verificar_inyeccion.py:869: --scale"),
 ]
 # El mutante cuyo motivo esperado sale como SIN CONCLUSION, no como motivo.
 MUTANTES_SIN_CONCLUSION = {93}

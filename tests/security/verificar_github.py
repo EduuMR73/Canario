@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """C4: los ajustes de GitHub del repositorio frente a literales.
 
 Solo lectura: cada petición es `gh api --method GET`, nunca otro método (lo

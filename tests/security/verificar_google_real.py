@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Batería semimanual del canje con Google REAL a través del broker real
 (app/broker.py y app/proveedores_externos.py, docs/threat-model.md, 6.19).
 

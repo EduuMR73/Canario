@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Batería de pruebas de seguridad de las copias de seguridad cifradas
 (despliegue/copias.py; docs/operacion.md, "Copias de seguridad", y
 docs/threat-model.md, 6.20 y 8).

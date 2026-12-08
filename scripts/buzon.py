@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Buzón de desarrollo de Canario: los últimos correos de Mailpit con sus
 enlaces.
 

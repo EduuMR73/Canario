@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Batería de pruebas de seguridad de la conexión a PostgreSQL y del arranque
 verificado de la API (app/bd.py, app/verificacion_arranque.py y
 app/principal.py).

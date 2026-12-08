@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Batería de las pruebas unitarias (tests/unit/): la lógica pura de app/ sin
 base de datos, sin Redis y sin red.
 

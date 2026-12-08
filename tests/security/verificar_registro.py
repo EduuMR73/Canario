@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Batería de pruebas de seguridad del registro del personal, "primero el
 email" (app/solicitudes.py, app/correo.py y las rutas de app/rutas_personal.py),
 con la pila real: API, PostgreSQL, Redis, el cartero (app/cartero.py, que
