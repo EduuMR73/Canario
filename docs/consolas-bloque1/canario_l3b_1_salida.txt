@@ -1,0 +1,188 @@
+=== commit: 40e1b8869adb5cd9971abd3e85224dea38daf9e3
+   git status --porcelain vacio al arrancar; sin ignorados en app/ ni ficheros ocultos a git status
+=== CPU: nucleos de la VM: [[0, 1], [2, 3], [4, 5], [6, 7], [8, 9], [10, 11], [12, 13], [14, 15]]; Canario en [2, 4] (nucleos [[2, 3], [4, 5]]); k6 en [6, 8, 10, 12]
+   PostgreSQL con log_checkpoints=on y log_autovacuum_min_duration=0 (solo en el override de estres): cambia el logging del sistema medido; sus lineas entran en la tabla por ventana
+=== l3b: tasas {'inundacion': 153.06, 'login_pico': 102.04, 'login_base': 10.2}; tiempo estimado (peor caso) 21.2 min la repeticion 1 y 30.3 min las siguientes, 1.4 h en total
+   commit del repo: 40e1b8869adb5cd9971abd3e85224dea38daf9e3
+   el override de Caddy coincide con compose.produccion.yaml (command y networks.edge.internal)
+=== arranque de la pila (api, caddy)
+up -d --build --wait api caddy -> codigo 0
+PASA  la API usa los limites esperados y el log lo dice con la linea entera ('INFO canario.arranque: LIMITES (por defecto): acceso=10/300 cuenta=60/60 denuncia=10/3600 destinatario=3/900 destinatario_dia=10/86400 mensajes=30/3600 otras=60/60 registro=10/3600 seguimiento=60/60')
+PASA  la API recien arrancada tiene RestartCount 0 (vale '0')
+PASA  todos los contenedores de Canario estan en el cpuset 2,4 ({'api': '2,4', 'caddy': '2,4', 'postgres': '2,4', 'redis': '2,4'})
+   repeticion 1: imagenes de referencia, api sha256:e16639cf4295ee24df811068e6c6f51bf82a2226fcac9e058d1316805316d11a y caddy sha256:21ca380af3276bb5ea0d3f2dada800787b244cd943a275e4a8ebad81b27780a0
+PASA  PostgreSQL arranca con log_checkpoints=on log_autovacuum_min_duration=0 (docker inspect, Args)
+=== control positivo inicial
+   PASA  limites del cgroup del control {'memory.max': '67108864', 'memory.swap.max': '67108864'}, esperados ('67108864', '67108864')
+   PASA  13 muestras crecientes en la primera encarnacion (minimo 5)
+   PASA  swap.current maximo 63184896 B (debe ser mayor que 0)
+   PASA  2 die con codigo 137 (esperados 2)
+   PASA  2 start (esperados 2: el inicial y el reinicio)
+   PASA  2 encarnaciones de cgroup (minimo 2)
+   PASA  la segunda encarnacion tiene inode nuevo y los contadores a 0
+   PASA  el contador oom del cgroup padre sube 2 veces durante el control (minimo 2). Informacion, no oraculo: oom_kill del hijo visto por encarnacion [False, False]; 2 eventos oom de Docker
+   empresas de la repeticion 1: A (atacada) y B (la del denunciante) dadas de alta
+   5 escenarios, memoria estimada de k6 3830 MiB de 4096 MiB
+   lector canario_estres_lector_2: cgroups {'api': ['/sys/fs/cgroup/docker/17e17c7e9bf262acbc2613f3c731038509df75a7077cf8b43861cd1f5a523060'], 'caddy': ['/sys/fs/cgroup/docker/c96784a6260308b0440d3a1717f54bf20e835d070397cd5cd78d0cc2497f6e1c'], 'postgres': ['/sys/fs/cgroup/docker/e4be59b332732913ded8415062dd6559013a8cc29bb6d7341164b12714259a3b'], 'redis': ['/sys/fs/cgroup/docker/7f6bf627f0c6fc7ba99d25c33d2667e8ca5478c59caf2e38494181ff03b12ced']}; limites de la API {'memory.max': '268435456', 'memory.swap.max': '268435456'}
+   memoria base de la API: 52.9 MiB (anon + swap - swapcached)
+=== controles de configuracion, repeticion 1
+   PASA           sin 421: el Host de produccion llega a la API (405)
+   PASA           403 desde 10.88.1.3: 403 con el cuerpo literal de handle_errors
+   espera de 31 s a la ventana siguiente (60 s)
+   PASA           trusted_proxies_strict: 60 aceptadas, 10 429 para 198.19.255.254 y la 71.a cuenta para la otra IP: strict lee de derecha a izquierda
+   PASA           D3, 11 peticiones por IP de control en la misma ventana: la 11.a es 429
+   la carga empieza en la frontera 13:40:00 UTC (reloj de la VM, dentro de 473 s)
+=== analisis de la repeticion 1 (l3b)
+   CPU por contenedor (media/maxima, % de una CPU): api 89/171, caddy 6/14, k6 11/57, postgres 9/20, redis 1/6
+   control positivo (J2): PASA []
+   alineacion con la frontera: la carga empieza 0.01 s despues de lo programado
+   oraculo por IP y ventana (3402 pares, 0 respuestas 429, 0 Retry-After no validos): PASA: ningun par IP-ventana pasa de 10 aceptadas (3402 pares con peticiones)
+   victimas (BASE -> ATAQUE; veredicto B1):
+      denuncia BASE: n=601 p50/p95/p99 13/1166/1805 ms errores=0 estados={201: 601}
+      denuncia ATAQUE: n=1500 p50/p95/p99 27/46/83 ms errores=0 estados={201: 1500} descartes con aviso 0 -> PASA []
+      denuncia RECUPERACION (sin los primeros 20 s): n=499 p50/p95/p99 12/23/29 ms errores=0 estados={201: 499}
+      seguimiento BASE: n=600 p50/p95/p99 7/159/811 ms errores=0 estados={404: 600}
+      seguimiento ATAQUE: n=1500 p50/p95/p99 18/33/62 ms errores=0 estados={404: 1500} descartes con aviso 0 -> PASA []
+      seguimiento RECUPERACION (sin los primeros 20 s): n=500 p50/p95/p99 6/8/9 ms errores=0 estados={404: 500}
+      web_seguimiento BASE: n=601 p50/p95/p99 5/7/10 ms errores=0 estados={200: 601}
+      web_seguimiento ATAQUE: n=1500 p50/p95/p99 14/27/52 ms errores=0 estados={200: 1500} descartes con aviso 0 -> PASA []
+      web_seguimiento RECUPERACION (sin los primeros 20 s): n=500 p50/p95/p99 5/6/7 ms errores=0 estados={200: 500}
+   ataque: ATAQUE: n=30613 p50/p95/p99 2025/2051/2068 ms errores=0 estados={401: 15899, 503: 14714} 503=14714 servida 102.0/s; el ataque existe (B2): True
+   espera prevista de las victimas: 560 / 102,04 = 5.5 s y 560 / 73 (servida en L1) = 7.7 s
+   senales del log en cal: ninguna
+   senales del log en base: login_fallido=48
+   senales del log en carga: hashes_saturados=6, login_fallido=15840
+   senales del log en recup: hashes_saturados=1, login_fallido=176
+   saturacion del hash en base: n en [0; 2662]
+   saturacion del hash en carga: n en [14631; 14714]
+   saturacion del hash en recup: n en [84; 3065]
+   informacion (H14, uno a uno): 14714 respuestas 503 (k6 14714) y 0 lineas uno a uno en el log de la API: 0 emparejadas con rutas sin hash, 0 con rutas de hash (k), 14714 503 sin linea, 0 lineas sin 503 (u)
+   informacion (H14, hash): seguros 14708, ambiguos 3, n 14714 (admisiones 6, resumenes 6, perdidos 0, caidos 0, anomalas 0, internos 0; n es cota inferior en 0 ventanas): 14708 <= 14714 <= 14711 NO CUADRA; ventanas que no cuadran: 13:44 seguros 2978 ambiguos 1 n 2981; 3 503 de hash en menos de 2,0 s; n fuera de la carga 0
+   repeticion 1, l3b-a: PASA
+   repeticion 1, l3b-b: SIN CONCLUSION (denuncia: la BASE no cumple el SLO (p95 1166 ms > 1000 ms))
+   repeticion 1, M1 (informacion): SIN CONCLUSION (CPU media de la API en el ATAQUE 163 %; l3b-b SIN CONCLUSION)
+=== J5, repeticion 2: sandwich alrededor de recrear la API (regla acceso)
+recrear_api: 7.9 s (plazo 120 s, espera de salud 90 s)
+up -d --force-recreate --no-deps --no-build --wait --wait-timeout 90 api -> codigo 0
+PASA  repeticion 2, J5: la API recreada tiene la imagen de la repeticion 1 (sha256:e16639cf4295ee24df811068e6c6f51bf82a2226fcac9e058d1316805316d11a)
+PASA  la API usa los limites esperados y el log lo dice con la linea entera ('INFO canario.arranque: LIMITES (por defecto): acceso=10/300 cuenta=60/60 denuncia=10/3600 destinatario=3/900 destinatario_dia=10/86400 mensajes=30/3600 otras=60/60 registro=10/3600 seguimiento=60/60')
+PASA  la API recien arrancada tiene RestartCount 0 (vale '0')
+   PASA           J5: 429 antes de recrear y 401 despues, en la misma ventana
+   el sandwich de J5 de la repeticion 2 ha tardado 12 s
+   5 escenarios, memoria estimada de k6 3830 MiB de 4096 MiB
+   lector canario_estres_lector_3: cgroups {'api': ['/sys/fs/cgroup/docker/c348bb9d661c387569a1af52504f58e93cad3af12c2d76052ce889eccebf1234'], 'caddy': ['/sys/fs/cgroup/docker/c96784a6260308b0440d3a1717f54bf20e835d070397cd5cd78d0cc2497f6e1c'], 'postgres': ['/sys/fs/cgroup/docker/e4be59b332732913ded8415062dd6559013a8cc29bb6d7341164b12714259a3b'], 'redis': ['/sys/fs/cgroup/docker/7f6bf627f0c6fc7ba99d25c33d2667e8ca5478c59caf2e38494181ff03b12ced']}; limites de la API {'memory.max': '268435456', 'memory.swap.max': '268435456'}
+   memoria base de la API: 72.1 MiB (anon + swap - swapcached)
+=== controles de configuracion, repeticion 2
+   PASA           sin 421: el Host de produccion llega a la API (405)
+   PASA           403 desde 10.88.1.3: 403 con el cuerpo literal de handle_errors
+   espera de 5 s a la ventana siguiente (60 s)
+   PASA           trusted_proxies_strict: 60 aceptadas, 10 429 para 198.19.255.254 y la 71.a cuenta para la otra IP: strict lee de derecha a izquierda
+   PASA           D3, 11 peticiones por IP de control en la misma ventana: la 11.a es 429
+   la carga empieza en la frontera 13:55:00 UTC (reloj de la VM, dentro de 414 s)
+=== analisis de la repeticion 2 (l3b)
+   CPU por contenedor (media/maxima, % de una CPU): api 90/171, caddy 6/14, k6 10/49, postgres 9/20, redis 1/5
+   control positivo (J2): PASA []
+   alineacion con la frontera: la carga empieza 0.00 s despues de lo programado
+   oraculo por IP y ventana (3402 pares, 0 respuestas 429, 0 Retry-After no validos): PASA: ningun par IP-ventana pasa de 10 aceptadas (3402 pares con peticiones)
+   victimas (BASE -> ATAQUE; veredicto B1):
+      denuncia BASE: n=601 p50/p95/p99 12/15/17 ms errores=0 estados={201: 601}
+      denuncia ATAQUE: n=1500 p50/p95/p99 25/40/65 ms errores=0 estados={201: 1500} descartes con aviso 0 -> PASA []
+      denuncia RECUPERACION (sin los primeros 20 s): n=500 p50/p95/p99 13/18/23 ms errores=0 estados={201: 500}
+      seguimiento BASE: n=601 p50/p95/p99 6/7/9 ms errores=0 estados={404: 601}
+      seguimiento ATAQUE: n=1500 p50/p95/p99 16/27/43 ms errores=0 estados={404: 1500} descartes con aviso 0 -> PASA []
+      seguimiento RECUPERACION (sin los primeros 20 s): n=500 p50/p95/p99 6/8/10 ms errores=0 estados={404: 500}
+      web_seguimiento BASE: n=601 p50/p95/p99 4/5/7 ms errores=0 estados={200: 601}
+      web_seguimiento ATAQUE: n=1500 p50/p95/p99 13/22/41 ms errores=0 estados={200: 1500} descartes con aviso 0 -> PASA []
+      web_seguimiento RECUPERACION (sin los primeros 20 s): n=500 p50/p95/p99 5/6/7 ms errores=0 estados={200: 500}
+   ataque: ATAQUE: n=30613 p50/p95/p99 2026/2045/2056 ms errores=1 estados={401: 17669, 502: 1, 503: 12943} 503=12943 servida 102.0/s; el ataque existe (B2): True
+   espera prevista de las victimas: 560 / 102,04 = 5.5 s y 560 / 73 (servida en L1) = 7.7 s
+   senales del log en cal: ninguna
+   senales del log en base: login_fallido=58
+   senales del log en carga: hashes_saturados=6, login_fallido=17605
+   senales del log en recup: hashes_saturados=1, login_fallido=190
+   saturacion del hash en base: n en [0; 2365]
+   saturacion del hash en carga: n en [12870; 12943]
+   saturacion del hash en recup: n en [74; 2744]
+   informacion (H14, uno a uno): 12943 respuestas 503 (k6 12943) y 0 lineas uno a uno en el log de la API: 0 emparejadas con rutas sin hash, 0 con rutas de hash (k), 12943 503 sin linea, 0 lineas sin 503 (u)
+   informacion (H14, hash): seguros 12942, ambiguos 1, n 12943 (admisiones 6, resumenes 6, perdidos 0, caidos 0, anomalas 0, internos 0; n es cota inferior en 0 ventanas): 12942 <= 12943 <= 12943 cuadra; ventanas que no cuadran: ninguna; 0 503 de hash en menos de 2,0 s; n fuera de la carga 0
+   repeticion 2, l3b-a: PASA
+   repeticion 2, l3b-b: PASA
+   repeticion 2, M1 (informacion): no aplica (sin FALLA) (CPU media de la API en el ATAQUE 164 %; l3b-b PASA)
+=== J5, repeticion 3: sandwich alrededor de recrear la API (regla acceso)
+recrear_api: 7.9 s (plazo 120 s, espera de salud 90 s)
+up -d --force-recreate --no-deps --no-build --wait --wait-timeout 90 api -> codigo 0
+PASA  repeticion 3, J5: la API recreada tiene la imagen de la repeticion 1 (sha256:e16639cf4295ee24df811068e6c6f51bf82a2226fcac9e058d1316805316d11a)
+PASA  la API usa los limites esperados y el log lo dice con la linea entera ('INFO canario.arranque: LIMITES (por defecto): acceso=10/300 cuenta=60/60 denuncia=10/3600 destinatario=3/900 destinatario_dia=10/86400 mensajes=30/3600 otras=60/60 registro=10/3600 seguimiento=60/60')
+PASA  la API recien arrancada tiene RestartCount 0 (vale '0')
+   PASA           J5: 429 antes de recrear y 401 despues, en la misma ventana
+   el sandwich de J5 de la repeticion 3 ha tardado 12 s
+   5 escenarios, memoria estimada de k6 3830 MiB de 4096 MiB
+   lector canario_estres_lector_4: cgroups {'api': ['/sys/fs/cgroup/docker/da6fc222dceacc7c28066bd9ef9af7511dcef58cc9e83acc87c76dca93aa8406'], 'caddy': ['/sys/fs/cgroup/docker/c96784a6260308b0440d3a1717f54bf20e835d070397cd5cd78d0cc2497f6e1c'], 'postgres': ['/sys/fs/cgroup/docker/e4be59b332732913ded8415062dd6559013a8cc29bb6d7341164b12714259a3b'], 'redis': ['/sys/fs/cgroup/docker/7f6bf627f0c6fc7ba99d25c33d2667e8ca5478c59caf2e38494181ff03b12ced']}; limites de la API {'memory.max': '268435456', 'memory.swap.max': '268435456'}
+   memoria base de la API: 72.1 MiB (anon + swap - swapcached)
+=== controles de configuracion, repeticion 3
+   PASA           sin 421: el Host de produccion llega a la API (405)
+   PASA           403 desde 10.88.1.3: 403 con el cuerpo literal de handle_errors
+   espera de 4 s a la ventana siguiente (60 s)
+   PASA           trusted_proxies_strict: 60 aceptadas, 10 429 para 198.19.255.254 y la 71.a cuenta para la otra IP: strict lee de derecha a izquierda
+   PASA           D3, 11 peticiones por IP de control en la misma ventana: la 11.a es 429
+   la carga empieza en la frontera 14:10:00 UTC (reloj de la VM, dentro de 414 s)
+=== analisis de la repeticion 3 (l3b)
+   CPU por contenedor (media/maxima, % de una CPU): api 87/168, caddy 8/27, k6 13/79, postgres 9/21, redis 2/9
+   control positivo (J2): PASA []
+   alineacion con la frontera: la carga empieza 0.03 s despues de lo programado
+   oraculo por IP y ventana (3402 pares, 0 respuestas 429, 0 Retry-After no validos): PASA: ningun par IP-ventana pasa de 10 aceptadas (3402 pares con peticiones)
+   victimas (BASE -> ATAQUE; veredicto B1):
+      denuncia BASE: n=601 p50/p95/p99 21/32/40 ms errores=0 estados={201: 601}
+      denuncia ATAQUE: n=1500 p50/p95/p99 38/99/187 ms errores=0 estados={201: 1500} descartes con aviso 0 -> PASA []
+      denuncia RECUPERACION (sin los primeros 20 s): n=500 p50/p95/p99 20/32/38 ms errores=0 estados={201: 500}
+      seguimiento BASE: n=601 p50/p95/p99 11/18/22 ms errores=0 estados={404: 601}
+      seguimiento ATAQUE: n=1500 p50/p95/p99 23/76/169 ms errores=1 estados={404: 1499, 502: 1} descartes con aviso 0 -> PASA []
+      seguimiento RECUPERACION (sin los primeros 20 s): n=500 p50/p95/p99 11/16/22 ms errores=0 estados={404: 500}
+      web_seguimiento BASE: n=601 p50/p95/p99 8/14/18 ms errores=0 estados={200: 601}
+      web_seguimiento ATAQUE: n=1500 p50/p95/p99 18/65/160 ms errores=0 estados={200: 1500} descartes con aviso 0 -> PASA []
+      web_seguimiento RECUPERACION (sin los primeros 20 s): n=500 p50/p95/p99 8/12/17 ms errores=0 estados={200: 500}
+   ataque: ATAQUE: n=30613 p50/p95/p99 2025/2104/2157 ms errores=11 estados={401: 11966, 502: 11, 503: 18636} 503=18636 servida 102.0/s; el ataque existe (B2): True
+   espera prevista de las victimas: 560 / 102,04 = 5.5 s y 560 / 73 (servida en L1) = 7.7 s
+   senales del log en cal: ninguna
+   senales del log en base: login_fallido=11
+   senales del log en carga: hashes_saturados=6, login_fallido=11937
+   senales del log en recup: hashes_saturados=1, login_fallido=80
+   saturacion del hash en base: n en [0; 3931]
+   saturacion del hash en carga: n en [18488; 18636]
+   saturacion del hash en recup: n en [149; 4907]
+   informacion (H14, uno a uno): 18636 respuestas 503 (k6 18636) y 0 lineas uno a uno en el log de la API: 0 emparejadas con rutas sin hash, 0 con rutas de hash (k), 18636 503 sin linea, 0 lineas sin 503 (u)
+   informacion (H14, hash): seguros 18632, ambiguos 4, n 18636 (admisiones 6, resumenes 6, perdidos 0, caidos 0, anomalas 0, internos 0; n es cota inferior en 0 ventanas): 18632 <= 18636 <= 18636 cuadra; ventanas que no cuadran: ninguna; 0 503 de hash en menos de 2,0 s; n fuera de la carga 0
+   repeticion 3, l3b-a: PASA
+   repeticion 3, l3b-b: PASA
+   repeticion 3, M1 (informacion): no aplica (sin FALLA) (CPU media de la API en el ATAQUE 156 %; l3b-b PASA)
+=== control positivo final
+   PASA  limites del cgroup del control {'memory.max': '67108864', 'memory.swap.max': '67108864'}, esperados ('67108864', '67108864')
+   PASA  13 muestras crecientes en la primera encarnacion (minimo 5)
+   PASA  swap.current maximo 64208896 B (debe ser mayor que 0)
+   PASA  2 die con codigo 137 (esperados 2)
+   PASA  2 start (esperados 2: el inicial y el reinicio)
+   PASA  2 encarnaciones de cgroup (minimo 2)
+   PASA  la segunda encarnacion tiene inode nuevo y los contadores a 0
+   PASA  el contador oom del cgroup padre sube 2 veces durante el control (minimo 2). Informacion, no oraculo: oom_kill del hijo visto por encarnacion [False, True]; 2 eventos oom de Docker
+   anti-fuga: PASA: ningun valor sembrado en los ficheros guardados
+=== veredicto de l3b (3 repeticiones validas, A1)
+   repeticion 1, l3b-a: PASA
+   repeticion 1, l3b-b: SIN CONCLUSION (denuncia: la BASE no cumple el SLO (p95 1166 ms > 1000 ms))
+   repeticion 2, l3b-a: PASA
+   repeticion 2, l3b-b: PASA
+   repeticion 3, l3b-a: PASA
+   repeticion 3, l3b-b: PASA
+   victima denuncia (mediana de los p95): PASA []
+   victima seguimiento (mediana de los p95): PASA []
+   victima web_seguimiento (mediana de los p95): PASA []
+   M1: SIN CONCLUSION (informacion; mediana de la CPU media de la API en el ATAQUE 163 %, umbral 180 %; l3b-b SIN CONCLUSION; no cambia ningun veredicto ni la regla de parada)
+PASA  l3b-a: PASA
+SIN CONCLUSION l3b-b: SIN CONCLUSION (denuncia: la BASE no cumple el SLO (p95 1166 ms > 1000 ms))
+   resultados: C:\Users\ASUS\AppData\Local\Temp\canario_estres_salida_ezmm1kyh\resultados.json
+=== limpieza
+down -v --rmi local -> codigo 0
+PASA  ningun contenedor, red, volumen ni imagen con prefijo canario_estres
+PASA  la prueba no ha modificado el repo (git status igual al del arranque)
+PASA  el commit no cambia durante la prueba (40e1b8869adb5cd9971abd3e85224dea38daf9e3)
+Salida (CSV y panel de k6, logs, docker stats, resultados): C:\Users\ASUS\AppData\Local\Temp\canario_estres_salida_ezmm1kyh
+RESULTADO GLOBAL: NO OK (hay FALLA o SIN CONCLUSION)
