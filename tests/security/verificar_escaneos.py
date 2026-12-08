@@ -1990,7 +1990,7 @@ COMPOSE_CONTROL_MAILPIT = """services:
 """
 # Lo único que mailpit puede llevar en environment: la configuración de TLS de
 # SERVIDOR (el cartero le entrega el correo por TLS). Literal, no derivado de
-# docker-compose.yml. En Mailpit 1.32.0, ConfigureTLS (internal/smtpd/smtpd.go)
+# docker-compose.yml. En Mailpit 1.34.0, ConfigureTLS (internal/smtpd/smtpd.go)
 # solo fija Certificates en el tls.Config del servidor: no pide ni verifica
 # certificados de cliente, así que no verifica cadenas ajenas.
 ENTORNO_MAILPIT = {
