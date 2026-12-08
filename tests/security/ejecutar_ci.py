@@ -128,6 +128,79 @@ PATRON_F401 = re.compile(r"tests/unit/test_cripto\.py:[0-9]+:[0-9]+: F401 ")
 PATRON_HALLAZGO_RUFF = re.compile(r"([^\s:][^:]*):([0-9]+):([0-9]+): (\S+)")
 PATRON_CODIGO_RUFF = re.compile(r"[A-Z]{1,4}[0-9]{3,4}")
 FORMA_DESCONOCIDA_RUFF = "hallazgo con forma desconocida"
+# Deuda de ruff (oleada 1c, enmienda B de P3): tests/estres y tests/produccion
+# son instrumentos ya medidos del bloque 1 y no se tocan hasta su tanda única
+# (FECHA_SALIDA_DEUDA). Por eso ruff se lanza dos veces: la primera sobre app,
+# tests y scripts SIN esas dos rutas (exige "All checks passed!") y la segunda
+# solo sobre ellas, con la misma imagen, los mismos montajes y el mismo
+# ruff.toml, contra la lista literal de abajo. Las rutas van literales en las
+# dos llamadas de suborden_ruff, donde verificar_ci las lee por AST, y solo en
+# este fichero: verificar_ci da motivo si el workflow nombra tests/estres o
+# tests/produccion.
+# Caducidad (como MAX_DIAS_VEX de verificar_escaneos.py): el 14/12/2026 es el
+# último día válido; desde el 15/12 (UTC) la deuda da FALLA aunque cuadre.
+FECHA_SALIDA_DEUDA = "2026-12-14"
+# (fichero, código) -> cuenta, sin números de línea: escrita a mano desde la
+# salida de ruff 0.16.9 del 08/12/2026 (R-a) más los 6 EXE001, y comprobada
+# par a par por QA. 163 hallazgos en 45 pares. Solo vale en el runner: en
+# Windows no salen los 6 EXE001 (ruff.toml, EXE002 y el montaje desde Windows),
+# así que en el PC la comparación da FALLA en esos 6 pares.
+DEUDA_RUFF = {
+    ("tests/estres/test_lanzar.py", "B023"): 2,
+    ("tests/estres/test_lanzar.py", "C408"): 12,
+    ("tests/estres/test_lanzar.py", "F401"): 1,
+    ("tests/estres/test_lanzar.py", "F811"): 1,
+    ("tests/estres/test_lanzar.py", "ISC004"): 14,
+    ("tests/estres/test_lanzar.py", "PIE807"): 8,
+    ("tests/estres/test_lanzar.py", "PIE808"): 1,
+    ("tests/estres/test_lanzar.py", "RUF012"): 14,
+    ("tests/estres/test_lanzar.py", "RUF015"): 1,
+    ("tests/estres/test_lanzar.py", "RUF046"): 2,
+    ("tests/estres/test_lanzar.py", "RUF059"): 1,
+    ("tests/estres/test_lanzar.py", "RUF100"): 19,
+    ("tests/estres/test_lanzar.py", "S110"): 1,
+    ("tests/estres/test_lanzar.py", "SIM115"): 1,
+    ("tests/estres/test_lanzar.py", "SIM117"): 16,
+    ("tests/estres/diagnosticar_memoria.py", "EXE001"): 1,
+    ("tests/estres/diagnosticar_memoria.py", "F401"): 1,
+    ("tests/estres/diagnosticar_memoria.py", "FURB167"): 8,
+    ("tests/estres/diagnosticar_memoria.py", "ISC004"): 4,
+    ("tests/estres/diagnosticar_memoria.py", "RUF007"): 1,
+    ("tests/estres/lanzar.py", "EXE001"): 1,
+    ("tests/estres/lanzar.py", "FURB167"): 6,
+    ("tests/estres/lanzar.py", "ISC004"): 4,
+    ("tests/estres/lanzar.py", "RUF046"): 1,
+    ("tests/estres/lanzar.py", "RUF059"): 2,
+    ("tests/estres/diag_hilos.py", "EXE001"): 1,
+    ("tests/estres/diag_hilos.py", "I001"): 3,
+    ("tests/estres/diag_hilos.py", "ISC004"): 3,
+    ("tests/estres/diag_hilos.py", "SIM103"): 1,
+    ("tests/estres/diag_memoria_contenedor.py", "EXE001"): 1,
+    ("tests/estres/test_diag_hilos.py", "RUF100"): 2,
+    ("tests/estres/sonda_descartes.py", "RUF007"): 1,
+    ("tests/produccion/test_lanzar.py", "C408"): 12,
+    ("tests/produccion/test_lanzar.py", "ISC004"): 3,
+    ("tests/produccion/test_lanzar.py", "RUF012"): 2,
+    ("tests/produccion/test_lanzar.py", "RUF059"): 2,
+    ("tests/produccion/test_lanzar.py", "RUF100"): 1,
+    ("tests/produccion/test_lanzar.py", "SIM117"): 1,
+    ("tests/produccion/lanzar.py", "EXE001"): 1,
+    ("tests/produccion/lanzar.py", "FURB188"): 1,
+    ("tests/produccion/lanzar.py", "PERF101"): 1,
+    ("tests/produccion/lanzar.py", "RUF100"): 1,
+    ("tests/produccion/lanzar.py", "SIM102"): 1,
+    ("tests/produccion/b1_causa_p6.py", "EXE001"): 1,
+    ("tests/produccion/test_b1_causa_p6.py", "RUF100"): 1,
+}
+# Las líneas de resumen que ruff añade al final de la salida concise. Cualquier
+# otra línea que no sea un hallazgo da FALLA: una salida que no se entiende no
+# puede confirmar la deuda.
+PATRONES_RESUMEN_RUFF = (
+    re.compile(r"Found [0-9]+ errors?\."),
+    re.compile(r"\[\*\] [0-9]+ fixable with the `--fix` option"
+               r"( \([0-9]+ hidden fix(es)? can be enabled with the `--unsafe-fixes` option\))?\."),
+    re.compile(r"No fixes available \([0-9]+ hidden fix(es)? can be enabled with the `--unsafe-fixes` option\)\."),
+)
 
 # Modo hostil y precontrol (v6 §3): literales, no derivados de lo medido.
 ESPERADO_PRECONTROL = {"umask": "0077", "checkout": "700", "app/cripto.py": "600", "fichero_nuevo": "600"}
@@ -401,6 +474,51 @@ def lineas_ruff(texto, codigo):
     return lineas
 
 
+def lineas_deuda(texto, codigo, hoy):
+    """La segunda invocación de ruff contra DEUDA_RUFF, par a par (fichero,
+    código). Lo publicado no lleva rutas (como lineas_ruff): la comparación por
+    par es interna. Una diferencia en cualquier par, al alza o a la baja, da
+    FALLA aunque el total del código cuadre (+1 en un fichero y -1 en otro), y
+    entonces no sale ninguna línea de total: la deuda solo se salda en su tanda.
+    hoy (datetime.date, UTC) se inyecta para que la autoprueba controle la
+    caducidad: pasada FECHA_SALIDA_DEUDA, FALLA aunque la deuda cuadre."""
+    cuentas = {}
+    desconocidas = 0
+    for linea in texto.splitlines():
+        if not linea.strip() or any(patron.fullmatch(linea) for patron in PATRONES_RESUMEN_RUFF):
+            continue
+        m = PATRON_HALLAZGO_RUFF.match(linea)
+        if not m or not PATRON_CODIGO_RUFF.fullmatch(m.group(4)):
+            desconocidas += 1
+            continue
+        par = (m.group(1), m.group(4))
+        cuentas[par] = cuentas.get(par, 0) + 1
+    fallos = []
+    # Una deuda declarada no puede quedarse para siempre: el último día válido
+    # es FECHA_SALIDA_DEUDA.
+    if hoy > datetime.date.fromisoformat(FECHA_SALIDA_DEUDA):
+        fallos.append(f"FALLA ruff deuda: caducada el {FECHA_SALIDA_DEUDA}")
+    # ruff sale con 1 cuando hay hallazgos; con 0 no los hay y con 2 no llegó
+    # a analizar.
+    if codigo != 1:
+        fallos.append(f"FALLA ruff deuda: codigo de salida {codigo}, se espera 1")
+    if desconocidas:
+        fallos.append(f"FALLA ruff deuda: {FORMA_DESCONOCIDA_RUFF} x{desconocidas}")
+    for fichero, codigo_ruff in sorted(set(DEUDA_RUFF) | set(cuentas), key=lambda par: (par[1], par[0])):
+        esperado = DEUDA_RUFF.get((fichero, codigo_ruff), 0)
+        hay = cuentas.get((fichero, codigo_ruff), 0)
+        if esperado != hay:
+            fallos.append(f"FALLA ruff deuda: {codigo_ruff}: esperado {esperado}, hay {hay}")
+    if fallos:
+        return fallos
+    por_codigo = {}
+    for (_, codigo_ruff), cuenta in cuentas.items():
+        por_codigo[codigo_ruff] = por_codigo.get(codigo_ruff, 0) + cuenta
+    lineas = [f"DEUDA ruff: {c} x{por_codigo[c]} (declarada hasta {FECHA_SALIDA_DEUDA})" for c in sorted(por_codigo)]
+    lineas.append(f"DEUDA ruff: {sum(cuentas.values())} hallazgos en {len(cuentas)} pares, iguales a la lista")
+    return lineas
+
+
 # ---------------------------------------------------------------------------
 # Runner, modo hostil y secretos
 # ---------------------------------------------------------------------------
@@ -650,18 +768,32 @@ def suborden_ruff():
         for linea in salida_c1.getvalue().splitlines():
             p(linea)
     texto_c1 = salida_c1.getvalue()
-    args = ["docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
-            "--security-opt", "no-new-privileges", "--user", "10001:10001"]
+    montajes = ["docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
+                "--security-opt", "no-new-privileges", "--user", "10001:10001"]
     for origen, destino in (("app", "/io/app"), ("tests", "/io/tests"), ("scripts", "/io/scripts"),
                             ("ruff.toml", "/io/ruff.toml")):
-        args += ["--mount", f"type=bind,src={RAIZ / origen},dst={destino},readonly"]
-    args += ["-w", "/io", IMAGEN_RUFF, "check", "--no-cache", "--output-format", "concise", "app", "tests", "scripts"]
-    codigo, salida = ejecutar(args, timeout=600)
+        montajes += ["--mount", f"type=bind,src={RAIZ / origen},dst={destino},readonly"]
+    # Las dos invocaciones, con sus rutas literales en la propia llamada (la
+    # regla de verificar_ci las lee por AST): la unión cubre app, tests y
+    # scripts sin huecos ni solapes. --force-exclude aplica las exclusiones
+    # también a una ruta pasada de forma explícita.
+    codigo, salida = ejecutar([*montajes, "-w", "/io", IMAGEN_RUFF, "check", "--no-cache", "--output-format", "concise",
+                               "--extend-exclude", "tests/estres", "--extend-exclude", "tests/produccion",
+                               "--force-exclude", "app", "tests", "scripts"], timeout=600)
     (temporal / "ruff.salida").write_text(salida, encoding="utf-8")
-    lineas = lineas_ruff(salida, codigo) + comprobar_c1("ruff", texto_c1)
+    codigo_deuda, salida_deuda = ejecutar([*montajes, "-w", "/io", IMAGEN_RUFF, "check", "--no-cache",
+                                           "--output-format", "concise", "tests/estres", "tests/produccion"],
+                                          timeout=600)
+    (temporal / "ruff_deuda.salida").write_text(salida_deuda, encoding="utf-8")
+    # Las líneas de la deuda pasan por los detectores del filtro antes de
+    # publicarse, como las de una batería.
+    deuda, filtrada = publicar_bateria("ruff deuda", lineas_deuda(salida_deuda, codigo_deuda,
+                                                                     datetime.datetime.now(datetime.UTC).date()),
+                                       frozenset())
+    lineas = lineas_ruff(salida, codigo) + deuda + comprobar_c1("ruff", texto_c1)
     for linea in lineas:
         p(linea)
-    return not any(linea.startswith("FALLA ") for linea in lineas)
+    return not filtrada and not any(linea.startswith("FALLA ") for linea in lineas)
 
 
 def suborden_vitest():
@@ -1143,6 +1275,59 @@ def autoprueba():
     negativo(lineas_ruff("tests/a.py:1:1: codigo-raro mensaje\n", 1)
              == ["FALLA ruff: All checks passed! no aparece", "FALLA ruff: hallazgo con forma desconocida x1"],
              control_ruff, "ruff: un codigo con otra forma sale como hallazgo con forma desconocida")
+
+    # -- Deuda de ruff, par a par (oleada 1c, §2.4 y C3) ---------------------
+    def deuda_sintetica(cambios):
+        """Una línea concise sintética por hallazgo de DEUDA_RUFF (163), con
+        los pares de cambios (fichero, código) -> cuenta sustituidos, y el
+        resumen de ruff al final."""
+        pares = {**DEUDA_RUFF, **cambios}
+        hallazgos = [f"{f}:{i + 1}:1: {c} sintetico" for (f, c), n in pares.items() for i in range(n)]
+        return "\n".join([*hallazgos, f"Found {len(hallazgos)} errors.",
+                          ("[*] 59 fixable with the `--fix` option (65 hidden fixes can be enabled with the "
+                           "`--unsafe-fixes` option).")]) + "\n"
+
+    # Oráculo literal, escrito a mano desde la tabla del plan (23 códigos):
+    # si DEUDA_RUFF cambia en un par, las cuentas por código o el total dejan
+    # de cuadrar con estas líneas.
+    hasta = "(declarada hasta 2026-12-14)"
+    # El 14/12/2026 es el último día válido (borde de la caducidad).
+    ultimo_dia = datetime.date(2026, 12, 14)
+    control_deuda = lineas_deuda(deuda_sintetica({}), 1, ultimo_dia) == [
+        f"DEUDA ruff: B023 x2 {hasta}", f"DEUDA ruff: C408 x24 {hasta}", f"DEUDA ruff: EXE001 x6 {hasta}",
+        f"DEUDA ruff: F401 x2 {hasta}", f"DEUDA ruff: F811 x1 {hasta}", f"DEUDA ruff: FURB167 x14 {hasta}",
+        f"DEUDA ruff: FURB188 x1 {hasta}", f"DEUDA ruff: I001 x3 {hasta}", f"DEUDA ruff: ISC004 x28 {hasta}",
+        f"DEUDA ruff: PERF101 x1 {hasta}", f"DEUDA ruff: PIE807 x8 {hasta}", f"DEUDA ruff: PIE808 x1 {hasta}",
+        f"DEUDA ruff: RUF007 x2 {hasta}", f"DEUDA ruff: RUF012 x16 {hasta}", f"DEUDA ruff: RUF015 x1 {hasta}",
+        f"DEUDA ruff: RUF046 x3 {hasta}", f"DEUDA ruff: RUF059 x5 {hasta}", f"DEUDA ruff: RUF100 x24 {hasta}",
+        f"DEUDA ruff: S110 x1 {hasta}", f"DEUDA ruff: SIM102 x1 {hasta}", f"DEUDA ruff: SIM103 x1 {hasta}",
+        f"DEUDA ruff: SIM115 x1 {hasta}", f"DEUDA ruff: SIM117 x17 {hasta}",
+        "DEUDA ruff: 163 hallazgos en 45 pares, iguales a la lista"]
+    caso(control_deuda, "ruff deuda: la deuda exacta el 2026-12-14 da sus 23 codigos y 163 hallazgos en 45 pares, "
+                        "iguales a la lista, sin caducar")
+    negativo(lineas_deuda(deuda_sintetica({}), 1, datetime.date(2026, 12, 15))
+             == ["FALLA ruff deuda: caducada el 2026-12-14"], control_deuda,
+             "ruff deuda: la deuda exacta el 2026-12-15 da FALLA ruff deuda: caducada el 2026-12-14")
+    negativo(lineas_deuda(deuda_sintetica({("tests/estres/lanzar.py", "ISC004"): 5}), 1, ultimo_dia)
+             == ["FALLA ruff deuda: ISC004: esperado 4, hay 5"], control_deuda,
+             "ruff deuda: un ISC004 de mas en tests/estres/lanzar.py da FALLA ruff deuda: ISC004: esperado 4, hay 5")
+    negativo(lineas_deuda(deuda_sintetica({("tests/produccion/lanzar.py", "RUF100"): 0}), 1, ultimo_dia)
+             == ["FALLA ruff deuda: RUF100: esperado 1, hay 0"], control_deuda,
+             "ruff deuda: un RUF100 de menos en tests/produccion/lanzar.py da FALLA ruff deuda: RUF100: esperado 1, "
+             "hay 0")
+    negativo(lineas_deuda(deuda_sintetica({("tests/estres/lanzar.py", "F401"): 1}), 1, ultimo_dia)
+             == ["FALLA ruff deuda: F401: esperado 0, hay 1"], control_deuda,
+             "ruff deuda: un par nuevo (tests/estres/lanzar.py, F401) da FALLA ruff deuda: F401: esperado 0, hay 1")
+    # C3: el total de ISC004 sigue en 28, pero dos pares cambian.
+    negativo(lineas_deuda(deuda_sintetica({("tests/estres/lanzar.py", "ISC004"): 5,
+                                           ("tests/estres/diag_hilos.py", "ISC004"): 2}), 1, ultimo_dia)
+             == ["FALLA ruff deuda: ISC004: esperado 3, hay 2", "FALLA ruff deuda: ISC004: esperado 4, hay 5"],
+             control_deuda, "ruff deuda: ISC004 +1 en un fichero y -1 en otro da FALLA aunque el total cuadre")
+    negativo(lineas_deuda(deuda_sintetica({}) + "tests/estres/lanzar.py:1:1: codigo-raro mensaje\n", 1, ultimo_dia)
+             == ["FALLA ruff deuda: hallazgo con forma desconocida x1"], control_deuda,
+             "ruff deuda: una linea con otra forma da FALLA ruff deuda: hallazgo con forma desconocida x1")
+    negativo(lineas_deuda(deuda_sintetica({}), 0, ultimo_dia) == ["FALLA ruff deuda: codigo de salida 0, se espera 1"],
+             control_deuda, "ruff deuda: la deuda exacta con codigo 0 da FALLA ruff deuda: codigo de salida 0")
 
     # -- C5: el stat literal de las imágenes (oleada 1, §3 y §5) --------------
     def informe_c5(imagen, codigo, salida):

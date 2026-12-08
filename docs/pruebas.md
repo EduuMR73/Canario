@@ -64,8 +64,15 @@ docker image rm canario_unitarios-api:rapido
 
 ### Análisis estático: ruff
 
-`ruff.toml` fija la versión de Python y el ancho de línea del proyecto, y explica la única regla desactivada. ruff no se instala en el equipo: se ejecuta con su imagen oficial fijada por versión y digest, sin red, de solo lectura y montando solo el código (nunca `secrets/`). Debe terminar con `All checks passed!`:
+`ruff.toml` fija la versión de Python y el ancho de línea del proyecto, y explica la única regla desactivada. ruff no se instala en el equipo: se ejecuta con su imagen oficial fijada por versión y digest, sin red, de solo lectura y montando solo el código (nunca `secrets/`). Debe terminar con `All checks passed!`. Esta es la orden del proyecto; el CI excluye además `tests/estres` y `tests/produccion` (ver abajo):
 
 ```powershell
 docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --user 10001:10001 --mount "type=bind,src=$PWD\app,dst=/io/app,readonly" --mount "type=bind,src=$PWD\tests,dst=/io/tests,readonly" --mount "type=bind,src=$PWD\scripts,dst=/io/scripts,readonly" --mount "type=bind,src=$PWD\ruff.toml,dst=/io/ruff.toml,readonly" -w /io ghcr.io/astral-sh/ruff:0.16.9@sha256:fd4a00e8f586c07495822a1c93702737b9a98d826b76d460caa514df7794f259 check --no-cache app tests scripts
+```
+
+Deuda declarada hasta el lunes 14/12/2026: `tests/estres/` y `tests/produccion/` son instrumentos ya medidos del bloque 1 y no se tocan hasta su tanda única. En el CI (`tests/security/ejecutar_ci.py ruff`) ruff se lanza dos veces con la misma imagen, los mismos montajes y el mismo `ruff.toml`: la primera sin esas dos carpetas, que tiene que dar `All checks passed!`, y la segunda solo sobre ellas, comparada par a par (fichero y código) con la lista literal `DEUDA_RUFF`, 163 hallazgos en 45 pares. Publica una línea `DEUDA ruff: <código> x<n> (declarada hasta 2026-12-14)` por código y `DEUDA ruff: 163 hallazgos en 45 pares, iguales a la lista`; cualquier diferencia en un par es `FALLA ruff deuda`. La comparación solo vale en Linux: en Windows no salen los 6 EXE001. Las dos órdenes, equivalentes a las del CI:
+
+```powershell
+docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --user 10001:10001 --mount "type=bind,src=$PWD\app,dst=/io/app,readonly" --mount "type=bind,src=$PWD\tests,dst=/io/tests,readonly" --mount "type=bind,src=$PWD\scripts,dst=/io/scripts,readonly" --mount "type=bind,src=$PWD\ruff.toml,dst=/io/ruff.toml,readonly" -w /io ghcr.io/astral-sh/ruff:0.16.9@sha256:fd4a00e8f586c07495822a1c93702737b9a98d826b76d460caa514df7794f259 check --no-cache --output-format concise --extend-exclude tests/estres --extend-exclude tests/produccion --force-exclude app tests scripts
+docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --user 10001:10001 --mount "type=bind,src=$PWD\app,dst=/io/app,readonly" --mount "type=bind,src=$PWD\tests,dst=/io/tests,readonly" --mount "type=bind,src=$PWD\scripts,dst=/io/scripts,readonly" --mount "type=bind,src=$PWD\ruff.toml,dst=/io/ruff.toml,readonly" -w /io ghcr.io/astral-sh/ruff:0.16.9@sha256:fd4a00e8f586c07495822a1c93702737b9a98d826b76d460caa514df7794f259 check --no-cache --output-format concise tests/estres tests/produccion
 ```

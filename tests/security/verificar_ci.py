@@ -4,7 +4,8 @@ Comprueba con una lista blanca .github/ (los dos workflows y dependabot.yml)
 y lo que el CI exige del código de tests/ (C1, el modo hostil, el detalle de
 negativo(), la cadena prohibida del mecanismo de desactivar C1 y K5, lo que
 puede llegar a una línea que publica el filtro, y C5: el RUN chmod literal
-tras los COPY del contexto de las imágenes). Después aplica 200 mutantes, cada uno
+tras los COPY del contexto de las imágenes, y las dos invocaciones de ruff
+sin huecos ni solapes). Después aplica 206 mutantes, cada uno
 sobre una copia en memoria, y exige que salga su motivo literal entre los
 motivos (o entre los SIN CONCLUSION, en el mutante de la firma) (plan del CI,
 v3 §5.1 a v9, y oleada 1). Los de ejecución (MUTANTES_EJECUCION) se miden con
@@ -81,6 +82,11 @@ for _b in BATERIAS:
 DISPARADORES = {CI: ("pull_request", "push", "workflow_dispatch", "schedule"), CONTROL: ("workflow_dispatch",)}
 RUTAS_PROHIBIDAS = ("tests/produccion", "tests/estres", "verificar_google_real", "trazas/", "informe_bruto",
                     "datos.json", "secretos.json")
+# Oleada 1c (enmienda B de P3): las rutas de las dos invocaciones de ruff en
+# suborden_ruff, literales escritos a mano. La deuda solo puede nombrarse en
+# ejecutar_ci.py, nunca en el workflow (RUTAS_PROHIBIDAS).
+RUTAS_RUFF = ("app", "tests", "scripts")
+RUTAS_DEUDA_RUFF = ("tests/estres", "tests/produccion")
 LINEA_TOKEN = "GH_TOKEN: ${{ github.token }}"
 
 # Los 18 ficheros con llamadas a fijar_modos: una justo antes de cada
@@ -1284,6 +1290,89 @@ def _reglas_up(ruta, arbol_ast):
     return motivos
 
 
+def _leer_ruff(lista, primera):
+    """Las rutas y las exclusiones de una invocación de ruff (la lista literal
+    que recibe ejecutar() en suborden_ruff), o None si no tiene exactamente la
+    forma de la primera o de la segunda: delante de IMAGEN_RUFF exactamente
+    [*montajes, "-w", "/io"] (los mismos montajes y el mismo ruff.toml: un
+    --mount, un -w, un -e o un --entrypoint de más cambiarían lo que ve ruff),
+    IMAGEN_RUFF una vez, "check", --no-cache, --output-format concise y, solo
+    la primera, --extend-exclude y --force-exclude. Cualquier otra opción
+    (--config, --isolated...) cambiaría la configuración de una de las dos y
+    deja de contar como invocación."""
+    elementos = lista.elts
+    imagen = [i for i, e in enumerate(elementos) if isinstance(e, ast.Name) and e.id == "IMAGEN_RUFF"]
+    if len(imagen) != 1:
+        return None
+    delante = elementos[:imagen[0]]
+    if not (len(delante) == 3 and isinstance(delante[0], ast.Starred) and isinstance(delante[0].value, ast.Name)
+            and delante[0].value.id == "montajes"
+            and all(isinstance(e, ast.Constant) for e in delante[1:])
+            and [e.value for e in delante[1:]] == ["-w", "/io"]):
+        return None
+    resto = elementos[imagen[0] + 1:]
+    if not all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in resto):
+        return None
+    valores = [e.value for e in resto]
+    if valores[:4] != ["check", "--no-cache", "--output-format", "concise"]:
+        return None
+    rutas, exclusiones, forzar, i = [], [], False, 4
+    while i < len(valores):
+        if valores[i] == "--extend-exclude" and primera and i + 1 < len(valores):
+            exclusiones.append(valores[i + 1])
+            i += 2
+            continue
+        if valores[i] == "--force-exclude" and primera:
+            forzar = True
+        elif valores[i].startswith("-"):
+            return None
+        else:
+            rutas.append(valores[i])
+        i += 1
+    if primera and not forzar:
+        return None
+    return rutas, exclusiones
+
+
+def _reglas_ruff(funcion, motivos):
+    """Oleada 1c (enmienda B de P3): ruff en dos invocaciones. La primera sobre
+    RUTAS_RUFF sin RUTAS_DEUDA_RUFF; la segunda solo sobre RUTAS_DEUDA_RUFF. La
+    unión cubre app, tests y scripts sin huecos ni solapes, y no hay otra ruta.
+    El solape lo da esta regla, no ruff: una ruta de la deuda pasada a la
+    primera de forma explícita es un solape aunque --force-exclude la excluya."""
+    llamadas = sorted((c for c in _llamadas(funcion, "ejecutar") if c.args and isinstance(c.args[0], ast.List)
+                       and any(isinstance(e, ast.Name) and e.id == "IMAGEN_RUFF" for e in c.args[0].elts)),
+                      key=lambda c: (c.lineno, c.col_offset)) if funcion else []
+    leidas = [_leer_ruff(c.args[0], i == 0) for i, c in enumerate(llamadas)]
+    if len(leidas) != 2 or None in leidas:
+        motivos.append("ruff sin las dos invocaciones")
+        return
+    (rutas, exclusiones), (rutas_deuda, _) = leidas
+
+    def en_deuda(ruta):
+        return any(ruta == d or ruta.startswith(d + "/") for d in RUTAS_DEUDA_RUFF)
+
+    for ruta in RUTAS_RUFF:
+        if ruta not in rutas:
+            motivos.append(f"ruff con un hueco: {ruta}")
+    for ruta in RUTAS_DEUDA_RUFF:
+        if ruta not in rutas_deuda:
+            motivos.append(f"ruff con un hueco: {ruta}")
+        if ruta not in exclusiones:
+            motivos.append(f"ruff con un solape: {ruta}")
+    for ruta in exclusiones:
+        if ruta not in RUTAS_DEUDA_RUFF:
+            motivos.append(f"ruff con un hueco: {ruta}")
+    for ruta in rutas:
+        if en_deuda(ruta):
+            motivos.append(f"ruff con un solape: {ruta}")
+        elif ruta not in RUTAS_RUFF:
+            motivos.append(f"ruff con otra ruta: {ruta}")
+    for ruta in rutas_deuda:
+        if ruta not in RUTAS_DEUDA_RUFF:
+            motivos.append(f"ruff con otra ruta: {ruta}")
+
+
 def _reglas_codigo(arbol, motivos, sin_conclusion):
     # 65: el mecanismo para desactivar C1 no existe en ningún fichero.
     for ruta, contenido in sorted(arbol.items()):
@@ -1376,6 +1465,7 @@ def _reglas_codigo(arbol, motivos, sin_conclusion):
     for suborden in ("suborden_pila", "suborden_ruff", "suborden_vitest", "suborden_c5"):
         if suborden not in funciones or not _llamadas(funciones[suborden], "modo_hostil"):
             motivos.append("modo hostil ausente")
+    _reglas_ruff(funciones.get("suborden_ruff"), motivos)
     # C5: suborden_c5 usa el resultado del control temporal antes de informar
     # de las imágenes. Por forma, no basta con que la llamada exista: un if
     # cuya condición es exactamente "not control_c5(...)" (UnaryOp(Not,
@@ -1992,11 +2082,38 @@ MUTANTES = [
      "up sin lista de servicios: tests/security/verificar_inyeccion.py:869"),
     (200, en_fichero(INYECCION, UP_INYECCION, UP_INYECCION.replace('"--wait", ', '"--wait", "--scale", "api=2", ')),
      "up con una opcion desconocida: tests/security/verificar_inyeccion.py:869: --scale"),
+    # Oleada 1c (§2.3, enmienda B de P3): ruff en dos invocaciones sin huecos
+    # ni solapes. 201, sin scripts en la primera; 202, sin la exclusión de
+    # produccion; 203, un fichero de estres pasado a la primera de forma
+    # explícita (--force-exclude lo excluiría, pero la regla lo da por
+    # solape); 204, la segunda ya no llama a ruff; 205 (no estaba en el plan:
+    # cubre "ni hay otra ruta" del §2.3), una ruta de más en la primera.
+    (201, en_fichero(EJECUTAR_CI, '"--force-exclude", "app", "tests", "scripts"]',
+                     '"--force-exclude", "app", "tests"]'),
+     "ruff con un hueco: scripts"),
+    (202, en_fichero(EJECUTAR_CI, '"--extend-exclude", "tests/produccion",', ""),
+     "ruff con un solape: tests/produccion"),
+    (203, en_fichero(EJECUTAR_CI, '"--force-exclude", "app",', '"--force-exclude", "tests/estres/lanzar.py", "app",'),
+     "ruff con un solape: tests/estres/lanzar.py"),
+    (204, en_fichero(EJECUTAR_CI,
+                     'codigo_deuda, salida_deuda = ejecutar([*montajes, "-w", "/io", IMAGEN_RUFF, "check",',
+                     'codigo_deuda, salida_deuda = dict([*montajes, "-w", "/io", "check",'),
+     "ruff sin las dos invocaciones"),
+    (205, en_fichero(EJECUTAR_CI, '"app", "tests", "scripts"], timeout=600)',
+                     '"app", "tests", "scripts", "docs"], timeout=600)'),
+     "ruff con otra ruta: docs"),
+    # 206 (condición de seguridad y QA sobre 4d): la segunda invocación monta
+    # otro ruff.toml encima del del proyecto; ya no es la misma configuración.
+    (206, en_fichero(EJECUTAR_CI,
+                     'codigo_deuda, salida_deuda = ejecutar([*montajes, "-w", "/io", IMAGEN_RUFF,',
+                     'codigo_deuda, salida_deuda = ejecutar([*montajes, "--mount", '
+                     '"type=bind,src=/tmp/otro.toml,dst=/io/ruff.toml,readonly", "-w", "/io", IMAGEN_RUFF,'),
+     "ruff sin las dos invocaciones"),
 ]
 # El mutante cuyo motivo esperado sale como SIN CONCLUSION, no como motivo.
 MUTANTES_SIN_CONCLUSION = {93}
 # Los de K5, que dependen del control positivo de K5 (estático y de ejecución).
-MUTANTES_K5 = {*range(71, 76), *range(82, 201)}
+MUTANTES_K5 = {*range(71, 76), *range(82, 207)}
 # Los que se miden también con la autoprueba de la copia mutada de
 # ejecutar_ci.py; dependen del control de ejecución.
 MUTANTES_EJECUCION = {190, 191}
@@ -2158,8 +2275,8 @@ def bateria(arbol):
         for motivo in sin_conclusion:
             p(f"SIN CONCLUSION control: {motivo}")
     numeros = [n for n, _, _ in MUTANTES]
-    if numeros != list(range(1, 201)):
-        p(f"FALLA la lista de mutantes no es 1-200: {numeros}")
+    if numeros != list(range(1, 207)):
+        p(f"FALLA la lista de mutantes no es 1-206: {numeros}")
         mal = True
     control_k5 = control_k5_estatico(arbol) and control_k5_ejecucion(arbol)
     if not control_k5:
