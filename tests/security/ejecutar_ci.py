@@ -208,7 +208,7 @@ def ejecutar(args, cwd=None, timeout=600):
 
 
 def hora_utc():
-    return datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%S")
+    return datetime.datetime.now(datetime.UTC).strftime("%H:%M:%S")
 
 
 # ---------------------------------------------------------------------------
@@ -228,8 +228,7 @@ def filtrar(datos, marcas=None):
     publicables = []
     for indice, cruda in enumerate(datos.split(b"\n")):
         linea = cruda.decode("utf-8", "replace")
-        if linea.endswith("\r"):
-            linea = linea[:-1]
+        linea = linea.removesuffix("\r")
         if linea.startswith(CABECERA_SECCION):
             hora = marcas.get(indice)
             publicables.append(imprimible(linea) + (f" [UTC {hora}]" if hora else ""))
@@ -868,16 +867,16 @@ def autoprueba():
         caso(cond, texto)
 
     # -- Filtro: lista blanca, cabeceras y trazas --------------------------
-    limpia = ("=== a) seccion\n"
-              "PASA  a) uno\n"
-              "   detalle sangrado con la salida de una orden\n"
-              "FALLA b) dos\n"
-              "SIN CONCLUSION c) tres\n"
-              "PARADA: motivo\n"
-              "ERROR INESPERADO:\n"
-              "Traceback (most recent call last):\n"
-              '  File "x.py", line 1, in <module>\n'
-              "RESULTADO GLOBAL: OK\n").encode()
+    limpia = (b"=== a) seccion\n"
+              b"PASA  a) uno\n"
+              b"   detalle sangrado con la salida de una orden\n"
+              b"FALLA b) dos\n"
+              b"SIN CONCLUSION c) tres\n"
+              b"PARADA: motivo\n"
+              b"ERROR INESPERADO:\n"
+              b"Traceback (most recent call last):\n"
+              b'  File "x.py", line 1, in <module>\n'
+              b"RESULTADO GLOBAL: OK\n")
     esperado_limpia = ["=== a) seccion [UTC 10:00:00]", "PASA  a) uno", "FALLA b) dos", "SIN CONCLUSION c) tres",
                        "PARADA: motivo", "ERROR INESPERADO:", "RESULTADO GLOBAL: OK"]
     publicadas = filtrar(limpia, {0: "10:00:00"})

@@ -785,7 +785,7 @@ def espejo_git(origen, nombre):
 # configuración del sistema ni la global, que podrían cambiar los renombrados.
 # Sin verificar: la rama isArchive de gitleaks (ficheros comprimidos).
 MARCADOR_COMMIT = "@@canario_commit@@"
-PATRON_NUMSTAT = re.compile(r"(\d+|-)\t(\d+|-)\t(.*)", re.S)
+PATRON_NUMSTAT = re.compile(r"(\d+|-)\t(\d+|-)\t(.*)", re.DOTALL)
 
 
 def commits_con_diff(espejo):

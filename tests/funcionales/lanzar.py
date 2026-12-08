@@ -423,9 +423,9 @@ def hoja_servida(puerto):
     contexto = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     contexto.check_hostname = False
     contexto.verify_mode = ssl.CERT_NONE
-    with socket.create_connection(("127.0.0.1", puerto), timeout=10) as conexion:
-        with contexto.wrap_socket(conexion, server_hostname="localhost") as tls:
-            der = tls.getpeercert(binary_form=True)
+    with (socket.create_connection(("127.0.0.1", puerto), timeout=10) as conexion,
+          contexto.wrap_socket(conexion, server_hostname="localhost") as tls):
+        der = tls.getpeercert(binary_form=True)
     if not der:
         raise Parada(f"Caddy no envía certificado en 127.0.0.1:{puerto}")
     hoja = x509.load_der_x509_certificate(der)

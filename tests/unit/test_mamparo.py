@@ -48,8 +48,17 @@ import anyio
 import anyio.to_thread
 from fastapi import FastAPI
 
-from app import (bd, claves, frontera_http, limitador, personal, rutas_personal, rutas_web, solicitudes,
-                 verificacion_arranque)
+from app import (
+    bd,
+    claves,
+    frontera_http,
+    limitador,
+    personal,
+    rutas_personal,
+    rutas_web,
+    solicitudes,
+    verificacion_arranque,
+)
 
 # Plazo de cada escenario: más, y la prueba da SIN CONCLUSION.
 PLAZO_PRUEBA_S = 10
