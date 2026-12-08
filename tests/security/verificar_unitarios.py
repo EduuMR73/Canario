@@ -511,7 +511,27 @@ MUTANTES = [
      "        return verificacion.result(timeout=ESPERA_HASH)\n",
      "test_ejecutor_hashes.ResultadoSinPlazo.test_sin_plazo_y_la_tercera_satura_sin_encolarse",
      "result con plazo: el llamante suelta el hueco con su hash en marcha y un tercero se encola"),
+    # X (oleada 1c, §3.5): sin el return del except, un error con un
+    # __class__ que lanza saldría como "conexion". El texto lleva la línea del
+    # except porque 'return "otra"' aparece dos veces en _causa.
+    ("limitador.py",
+     '    except Exception:  # noqa: BLE001 - nunca lanza: ver la cabecera de la función\n        return "otra"\n',
+     '    except Exception:  # noqa: BLE001 - nunca lanza: ver la cabecera de la función\n        return "conexion"\n',
+     "test_limitador.CausaDelError.test_robustez_nunca_lanza",
+     "_causa devuelve conexion cuando el error lanza"),
 ]
+# Mutante X (oleada 1c, §3.5 y P-2): el control de test_limitador.py:450 (el
+# objeto raro SÍ lanza en un isinstance directo) vive en la misma prueba que el
+# subcaso que tumba el mutante, así que "la prueba falla" no basta: se lee la
+# salida. Tiene que haber exactamente un fallo, el del subcaso
+# [__class__ que lanza] con 'conexion' != 'otra'; si sale el mensaje del
+# control, el mutante no mide nada y es SIN CONCLUSION. Literales escritos a
+# mano: (rompe del mutante) -> (textos que tienen que salir, texto del control).
+SALIDA_MUTANTE = {
+    "_causa devuelve conexion cuando el error lanza": (
+        ("[__class__ que lanza]", "'conexion' != 'otra'"),
+        "SIN CONCLUSION: el objeto raro no lanza en isinstance"),
+}
 
 PRUEBA_QUE_FALLA = '''import unittest
 
@@ -683,7 +703,15 @@ def seccion_c(temporal, base_ok):
         ruta.write_bytes(texto.replace(viejo, nuevo).encode("utf-8"))
         r = unittest_en_imagen(pruebas, app)
         falladas = pruebas_falladas(r.err)
-        negativo(etiqueta, r.rc == 1 and prueba in falladas, controles,
+        salida_ok = True
+        if rompe in SALIDA_MUTANTE:
+            presentes, control = SALIDA_MUTANTE[rompe]
+            if controles and control in r.err:
+                sinc(f"{etiqueta}: el control de la prueba falla en la copia mutada")
+                continue
+            salida_ok = (len(re.findall(r"^(?:FAIL|ERROR): ", r.err, re.MULTILINE)) == 1
+                         and all(texto_exigido in r.err for texto_exigido in presentes))
+        negativo(etiqueta, r.rc == 1 and prueba in falladas and salida_ok, controles,
                  f"codigo {r.rc}, fallan {sorted(falladas)}")
 
 
