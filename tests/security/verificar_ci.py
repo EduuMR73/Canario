@@ -122,8 +122,8 @@ TABLA_C1 = {
         "[espejo]",
         "[copia]",
         "[candidatos]",
-        "[guion.parent, control, RAIZ / 'requirements.txt', RAIZ / 'tests' / 'security' / 'requisitos_escaneos.txt', "
-        "RAIZ / 'app']",
+        ("[guion.parent, control, RAIZ / 'requirements.txt', RAIZ / 'tests' / 'security' / 'requisitos_escaneos.txt', "
+         "RAIZ / 'app']"),
         "[TEMPORAL / 'imagenes' if rootfs is None else rootfs, *([vex] if vex is not None else [])]",
         "[rfs]",
         "[caddyfile.parent]",
@@ -161,9 +161,9 @@ TABLA_C1 = {
         "[PRUEBA]",
         "[SECRETOS / 'contrasena_redis', SECRETOS / 'redis_acl']",
         "[PRUEBA / 'certificados.py', PRUEBA / 'certificados']",
-        "[RAIZ / 'db', RAIZ / 'secrets', SECRETOS, PRUEBA / 'certificados' / 'ca_bateria.pem', "
-        "PRUEBA / 'certificados' / 'correo_ca.pem', PRUEBA / 'certificados' / 'mailpit_certificado.pem', "
-        "PRUEBA / 'certificados' / 'mailpit_clave.pem']",
+        ("[RAIZ / 'db', RAIZ / 'secrets', SECRETOS, PRUEBA / 'certificados' / 'ca_bateria.pem', "
+         "PRUEBA / 'certificados' / 'correo_ca.pem', PRUEBA / 'certificados' / 'mailpit_certificado.pem', "
+         "PRUEBA / 'certificados' / 'mailpit_clave.pem']"),
     ],
     "tests/security/verificar_personal.py": [
         "[guion]",
@@ -171,8 +171,8 @@ TABLA_C1 = {
     ],
     "tests/security/verificar_registro.py": [
         "[guion]",
-        "[RAIZ / 'db', RAIZ / 'secrets', TEMPORAL / 'secretos_compose', PRUEBA / 'correo_ca.pem', "
-        "PRUEBA / 'mailpit_certificado.pem', PRUEBA / 'mailpit_clave.pem']",
+        ("[RAIZ / 'db', RAIZ / 'secrets', TEMPORAL / 'secretos_compose', PRUEBA / 'correo_ca.pem', "
+         "PRUEBA / 'mailpit_certificado.pem', PRUEBA / 'mailpit_clave.pem']"),
         "[d]",
         "[PRUEBA / 'ca_ajena.pem']",
     ],
@@ -352,8 +352,8 @@ DOCKERFILE_DE_BASE_C5 = {"api": "Dockerfile", "proxy": "proxy/Dockerfile"}
 EXENTOS_C5 = {
     "Dockerfile": ("COPY requirements.txt /tmp/requirements.txt",),
     "proxy/Dockerfile": ("COPY --from=spa --chown=node:node package.json package-lock.json .npmrc ./",
-                         "COPY --from=spa --chown=node:node angular.json tsconfig.json tsconfig.app.json "
-                         "tsconfig.spec.json ./",
+                         ("COPY --from=spa --chown=node:node angular.json tsconfig.json tsconfig.app.json "
+                          "tsconfig.spec.json ./"),
                          "COPY --from=spa --chown=node:node src/ src/"),
 }
 # COPY --from=<etapa>: copian de otra etapa de la misma imagen, no del

@@ -2415,8 +2415,8 @@ def seccion_qd():
         abierta = False
         for _ in range(20):
             c = ejecutar(["docker", "exec", nombre, "psql", "-U", "postgres", "-d", "postgres", "-X", "-A", "-t",
-                          "-c", "select count(*) from pg_stat_activity where query = 'select pg_sleep(60)' "
-                                "and pid <> pg_backend_pid()"])
+                          "-c", ("select count(*) from pg_stat_activity where query = 'select pg_sleep(60)' "
+                                 "and pid <> pg_backend_pid()")])
             if c.out.strip() == "1":
                 abierta = True
                 break
@@ -3053,7 +3053,7 @@ COMMIT;
     ctl_plataforma = TEXTO_LOTE in r.err
     # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
     p(f"   {r.err.strip()[:200]!r}")
-    pasa(ctl_plataforma, f"sr7) control: plataforma llega a la funcion (su validacion del lote responde) "
+    pasa(ctl_plataforma, "sr7) control: plataforma llega a la funcion (su validacion del lote responde) "
                          "")
     negativo("sr7) aplicacion no puede ejecutar podar_solicitudes_registro",
              app("select canal.podar_solicitudes_registro(1);"),

@@ -907,8 +907,8 @@ def autoprueba():
     # Token sintético generado aquí, nunca leído del PC ni impreso.
     token = secrets.token_urlsafe(32)
     lineas_token, filtrada = publicar_bateria("prueba", ["PASA  x", f"PASA  y {token}"], sin_formas)
-    negativo(filtrada and lineas_token == ["SIN CONCLUSION filtro: posible secreto en la salida de prueba "
-                                           "(forma: base64url de 43 o mas, linea 1)"], control_limpia,
+    negativo(filtrada and lineas_token == [("SIN CONCLUSION filtro: posible secreto en la salida de prueba "
+                                            "(forma: base64url de 43 o mas, linea 1)")], control_limpia,
              "filtro: un token sintetico da la linea literal (forma: base64url de 43 o mas, linea 1)")
     negativo(filtrada and not any(token in linea for linea in lineas_token), control_limpia,
              "filtro: el token sintetico no sale en la linea del filtro")
@@ -944,8 +944,8 @@ def autoprueba():
                  "exacto: el hex de clave_hmac_codigos en una linea PASA se bloquea")
         negativo(detector_exacto(f"PASA  x {corto}", formas), control_exacto, "exacto: un secreto en claro se bloquea")
         negativo(publicar_bateria("prueba", ["PASA  a", f"PASA  x {corto}"], formas)
-                 == (["SIN CONCLUSION filtro: posible secreto en la salida de prueba (exacto: fuera del conjunto, "
-                      "linea 1)"], True), control_exacto,
+                 == ([("SIN CONCLUSION filtro: posible secreto en la salida de prueba (exacto: fuera del conjunto, "
+                       "linea 1)")], True), control_exacto,
                  "exacto: la linea del filtro dice exacto, sin motivo de forma y sin el valor")
         negativo(detector_exacto(f"PASA  x {corto.encode().hex()}", formas), control_exacto,
                  "exacto: un secreto en hex se bloquea")
