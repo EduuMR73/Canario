@@ -1719,7 +1719,7 @@ PROXY_DOCKERFILE = "proxy/Dockerfile"
 COPY_API = "COPY app/ /srv/app/\n"
 # Las dos bases finales, para el mutante 198.
 BASE_CADDY = "caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0"
-BASE_PYTHON = "python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1"
+BASE_PYTHON = "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
 BASE_PROXY_CONTROL = f'    "proxy": "{BASE_CADDY}",\n'
 RUN_API = "RUN find /srv/app -type d -exec chmod 0755 {} + && find /srv/app -type f -exec chmod 0644 {} +\n"
 # Motivos literales de K5a y K5b.

@@ -23,7 +23,7 @@ Qué prueba:
      nueva con menos de 14 días es PENDIENTE (sale en el resumen y no cambia el
      resultado global), con 14 o más es FALLA;
      caddy sin curl, libcurl ni brotli-libs;
-     caddy y postgres con el índice de la imagen base fijado cuyo manifiesto
+     api, caddy y postgres con el índice de la imagen base fijado cuyo manifiesto
      linux/amd64 es el literal esperado (la plataforma que se ejecuta, la que
      cuenta para la espera de 14 días);
      que Trivy informa para cada imagen la familia y la versión del sistema
@@ -191,7 +191,7 @@ pendientes = []
 IMG_TRIVY = "aquasec/trivy:0.74.0@sha256:62b1e65e8869bc4b4c6aa4fa2b21595256c7c2f6018a9d9ad61caf87187c1969"
 IMG_GITLEAKS = "ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f"
 # El mismo Python que la imagen de la API.
-IMG_PYTHON = "python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1"
+IMG_PYTHON = "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
 VERSION_TRIVY = "Version: 0.74.0"
 VERSION_GITLEAKS = "v8.30.1"
 VERSION_PIP_AUDIT = "pip-audit 2.10.1"
@@ -263,10 +263,13 @@ URL_HUB_POSTGRES = "https://hub.docker.com/v2/repositories/library/postgres/tags
 # sus pruebas se recuperan del historial de git (commit anterior al del 23 de
 # noviembre de 2026).
 
-# Alcanzabilidad de apt en la API (CVE-2026-109518): solo se alcanza
-# ejecutando apt, y para instalar hace falta root y escribir en el sistema de
-# ficheros. Los servicios que usan la imagen de la API y el usuario que
-# declara la imagen (Dockerfile, USER). Literales.
+# apt en la API, invariante permanente (f): apt solo hace algo si se ejecuta,
+# y para instalar hace falta root y escribir en el sistema de ficheros. Ya no
+# respalda ninguna declaración del VEX (la de CVE-2026-109518 se retiró el 8
+# de diciembre de 2026 con la imagen de Python del 24 de noviembre), pero se
+# sigue comprobando: una CVE futura de apt quedaría cubierta igual. Los
+# servicios que usan la imagen de la API y el usuario que declara la imagen
+# (Dockerfile, USER). Literales.
 SERVICIOS_IMAGEN_API = ("api", "broker", "cartero", "gestion")
 USUARIO_API = "10001:10001"
 DOCKERFILE_API = RAIZ / "Dockerfile"
@@ -304,6 +307,13 @@ MANIFIESTOS_AMD64 = {
     # 6.17; elegible sin excepción el 2 de diciembre a las 22:13 UTC). El índice
     # se re-publicó el 21 de noviembre solo para añadir riscv64.
     "postgres": (IMG_POSTGRES_BASE, "sha256:68e33adb18d9962952f00d5e3b8644305e10e375f98dd652bf6ee6a1836314ba"),
+    # Docker Hub (last_pushed de las etiquetas 3.12-slim y 3.12.16-slim) y el
+    # índice leído en registry-1.docker.io, comprobados el 8 de diciembre de
+    # 2026: el manifiesto amd64 de python:3.12-slim se subió el
+    # 2026-11-24T08:07:47Z y es elegible desde el 2026-12-08T08:07:47Z (14 días,
+    # sin excepción). El índice se re-publicó el 24 de noviembre a las 19:03 UTC
+    # y el 28 de noviembre (repo-info abe9d0133c7e y fd077aad1d24).
+    "api": (IMG_PYTHON, "sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217"),
 }
 # Lista blanca de los FROM de cada Dockerfile (g): la imagen con su digest, en
 # orden, una por etapa. Se comparan con las constantes de esta batería, no con
@@ -338,10 +348,9 @@ JUSTIFICACIONES_OPENVEX = {"component_not_present", "vulnerable_code_not_present
 # retira al adoptar una Caddy oficial con x/net 0.62.0, cumplidos los 14 días.
 # La de mailpit (CVE-2026-111943, Go 1.27.2) se retiró el 6 de noviembre de
 # 2026 al adoptar mailpit 1.32.0, que la arregla, cumplidos los 14 días.
-# CVE-2026-109518 (apt, api) entró el 6 de noviembre de 2026 y SIGUE
-# declarada: la imagen base de Python que la arregla se adopta en otro bloque
-# (el "se retiran el 19" anterior no ocurrió para la API) y la declaración
-# caduca el 6 de diciembre de 2026 (30 días). Las de postgres
+# CVE-2026-109518 (apt, api) entró el 6 de noviembre de 2026 y se retiró el 8
+# de diciembre de 2026 al adoptar la imagen de Python del 24 de noviembre
+# (apt 3.0.4), cumplidos los 14 días de su manifiesto amd64. Las de postgres
 # (libcurl, brotli-libs y zlib) se retiraron el 23 de noviembre de 2026 al
 # adoptar su imagen del 5 de noviembre, que las arregla.
 # CVE-2026-86144 (libxml2 2.13.9-r2, postgres) entró el 24 de noviembre de 2026
@@ -352,8 +361,7 @@ JUSTIFICACIONES_OPENVEX = {"component_not_present", "vulnerable_code_not_present
 # depende hoy de CVE-2026-78661 (la única de caddy). Cuando se retire, caddy
 # dejará de estar en CVES_VEX y necesitará un control propio para el binario
 # de Go, o su cobertura desaparece en silencio.
-CVES_VEX = {"api": {"CVE-2026-109518"},
-            "caddy": {"CVE-2026-78661"},
+CVES_VEX = {"caddy": {"CVE-2026-78661"},
             "postgres": {"CVE-2026-86144"}}
 # Lo que el mismo VEX declara no explotable en spa/package-lock.json (j).
 # CVE-2026-109869 (undici 8.11.2) se retiró el 29 de octubre de 2026 al
@@ -361,9 +369,7 @@ CVES_VEX = {"api": {"CVE-2026-109518"},
 CVES_VEX_LOCK = set()
 # Para el control de atadura a la versión: las mismas declaraciones con la
 # versión siguiente del componente no deben suprimir nada.
-VERSIONES_VEX = {"pkg:deb/debian/apt@3.0.3": "pkg:deb/debian/apt@3.0.4",
-                 "pkg:deb/debian/libapt-pkg7.0@3.0.3": "pkg:deb/debian/libapt-pkg7.0@3.0.4",
-                 "pkg:golang/golang.org/x/net@v0.60.0": "pkg:golang/golang.org/x/net@v0.62.0",
+VERSIONES_VEX = {"pkg:golang/golang.org/x/net@v0.60.0": "pkg:golang/golang.org/x/net@v0.62.0",
                  # r3 es la versión que arregla CVE-2026-86144: con ella el VEX no debe suprimir nada.
                  "pkg:apk/alpine/libxml2@2.13.9-r2": "pkg:apk/alpine/libxml2@2.13.9-r3"}
 
@@ -1303,15 +1309,15 @@ def seccion_e():
     negativo(f"e) caddy: la imagen no contiene {list(PAQUETES_SIN_CURL)} ({en_caddy})", en_caddy == [],
              en_base == sorted(PAQUETES_SIN_CURL), f"control: la base trae {en_base}")
 
-    # Caddy y postgres: el manifiesto linux/amd64 del índice fijado de su imagen
+    # api, caddy y postgres: el manifiesto linux/amd64 del índice fijado de su imagen
     # base. La espera de 14 días cuenta desde la subida de ese manifiesto, y el
     # índice se puede re-publicar sin cambiarlo (riscv64, atestaciones).
     # Control: el índice se puede leer y tiene alguna entrada linux/amd64; sin
     # él, la comparación con el literal no demostraría nada (SIN CONCLUSION).
-    # Las claves de la tabla son exactamente caddy y postgres (literal): una
+    # Las claves de la tabla son exactamente api, caddy y postgres (literal): una
     # imagen base nueva sin su manifiesto, o uno que sobra, se ve aquí.
-    pasa(set(MANIFIESTOS_AMD64) == {"caddy", "postgres"},
-         f"e) manifiestos amd64: la tabla es exactamente {{caddy, postgres}} ({sorted(MANIFIESTOS_AMD64)})")
+    pasa(set(MANIFIESTOS_AMD64) == {"api", "caddy", "postgres"},
+         f"e) manifiestos amd64: la tabla es exactamente {{api, caddy, postgres}} ({sorted(MANIFIESTOS_AMD64)})")
     for servicio, (imagen_base, manifiesto) in sorted(MANIFIESTOS_AMD64.items()):
         indice = indice_oci(imagen_base)
         amd64 = entradas_plataforma(indice, PLATAFORMA_AMD64)
@@ -1463,8 +1469,8 @@ def seccion_e():
             negativo(f"e) VEX {cve}: suprime el hallazgo en {nombre} (una declaracion sin efecto se revisa y se retira)",
                      (nombre, cve) in suprimidas_total, control_vex[nombre])
     # Y en ninguna imagen suprime nada más. Una declaración se ata a un paquete
-    # y su versión, no a una imagen: la de apt 3.0.3 pensada para la API
-    # taparía en silencio la misma CVE en cualquier otra imagen que volviera a
+    # y su versión, no a una imagen: la de apt 3.0.3 que se declaró para la API
+    # habría tapado en silencio la misma CVE en cualquier otra imagen que volviera a
     # traer esa versión. Lo suprimido tiene que ser exactamente CVES_VEX.
     # Control: con una supresión de más (inventada) la comparación falla.
     esperadas_sup = {(nombre, cve) for nombre, cves in CVES_VEX.items() for cve in cves}
@@ -2124,7 +2130,7 @@ def adaptar(caddyfile=None, ruta="/etc/caddy/Caddyfile"):
 
 
 def seccion_f():
-    p("=== f) alcanzabilidad de apt en la API (lo que sostiene el VEX) e invariantes de Caddy y mailpit")
+    p("=== f) apt en la API (invariante permanente) e invariantes de Caddy y mailpit")
     real = adaptar()
     control = adaptar(caddyfile_control(TEMPORAL / "caddy_adapt", [
         ("\tprotocols h1\n", "\tprotocols h1 h2\n"),
@@ -2218,7 +2224,8 @@ def seccion_f():
     if "CVE-2026-86144" in CVES_VEX.get("postgres", set()):
         comprobar_xinclude_postgres()
 
-    # CVE-2026-109518 en la API: apt nunca se ejecuta. Ninguna orden RUN del
+    # Invariante permanente de la API: apt nunca se ejecuta (sin declaración en el
+    # VEX desde el 8 de diciembre de 2026; ver la cabecera). Ninguna orden RUN del
     # Dockerfile lo llama (control: un Dockerfile con apt-get), la imagen
     # declara un usuario sin privilegios (control: la imagen base no declara
     # ninguno) y los servicios que la usan no lo cambian y van en solo lectura
@@ -2227,13 +2234,13 @@ def seccion_f():
     run_apt = ordenes_apt(DOCKERFILE_API.read_text(encoding="utf-8"))
     control_run = bool(ordenes_apt(DOCKERFILE_API_CONTROL))
     pasa(control_run, "f) api: control: un Dockerfile con apt-get se detecta")
-    negativo(f"f) api: ninguna orden RUN del Dockerfile llama a apt, apt-get ni dpkg (CVE-2026-109518) {run_apt}",
+    negativo(f"f) api: ninguna orden RUN del Dockerfile llama a apt, apt-get ni dpkg {run_apt}",
              not run_apt, control_run)
     ejecutar(["docker", "pull", "-q", IMG_PYTHON], timeout=600)
     usuario_api = usuario_imagen(NOMBRES["api"])
     control_usuario = usuario_imagen(IMG_PYTHON) == ""
     pasa(control_usuario, "f) api: control: la imagen base no declara usuario (root)")
-    negativo(f"f) api: la imagen declara USER {USUARIO_API} (CVE-2026-109518) ({usuario_api!r})",
+    negativo(f"f) api: la imagen declara USER {USUARIO_API} ({usuario_api!r})",
              usuario_api == USUARIO_API, control_usuario)
     compose_control_api = escribir(TEMPORAL / "api_control" / "compose.yml", COMPOSE_CONTROL_API)
     control_compose_api = servicios_api_sin_root(["-f", str(compose_control_api)])["api"] is False
@@ -2241,7 +2248,7 @@ def seccion_f():
     for extra, entorno in (([], "desarrollo"), (["-f", "compose.produccion.yaml"], "produccion")):
         real = servicios_api_sin_root(extra)
         for servicio in SERVICIOS_IMAGEN_API:
-            negativo(f"f) {entorno}: {servicio} sin otro usuario y con read_only (CVE-2026-109518)",
+            negativo(f"f) {entorno}: {servicio} sin otro usuario y con read_only",
                      real[servicio], control_compose_api)
 
     # ALPN real contra dos Caddy en marcha en una red interna: el de la imagen

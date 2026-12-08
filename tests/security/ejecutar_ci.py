@@ -252,7 +252,7 @@ IMAGENES_C5 = {"api": "canario_ci_c5_api", "proxy": "canario_ci_c5_proxy"}
 # nunca PASA. verificar_ci.py exige que cada base sea el FROM de la última
 # etapa de su Dockerfile.
 BASES_CONTROL_C5 = {
-    "api": "python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1",
+    "api": "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016",
     "proxy": "caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0",
 }
 IMAGEN_CONTROL_C5 = "canario_ci_c5_control"
