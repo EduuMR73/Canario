@@ -109,9 +109,12 @@ y 6.9). Qué prueba:
   CONCLUSION. Con esas filas, la auditoría desde lo más reciente pagina sin
   huecos y coincide fila a fila con la de desde el principio.
 * Mamparo global del login (n): con los 2 turnos ocupados por logins que
-  esperan un bloqueo de fila, un login sin turno da 503 con Retry-After sin
-  contar el intento (control: un 401 sí lo cuenta), y el 503 es el mismo
-  byte a byte con la empresa y el email existentes o no.
+  esperan un bloqueo de fila, cada uno la de su propia cuenta, un login sin
+  turno da 503 con Retry-After sin contar el intento (control: un 401 sí lo
+  cuenta), y el 503 es el mismo byte a byte con la empresa y el email
+  existentes o no. En pg_locks, a 1,0 s del primer envío, 2 sesiones de la
+  API esperan la transacción y ninguna una tupla (control: un detector con
+  2 logins sobre UNA fila ve 1 en la tupla).
 * Regla acceso del limitador con los límites de producción, y 503 sin Redis
   sin contar ningún intento. Regla cuenta (segunda capa, por identidad): la
   misma cuenta desde dos IPs agota su límite, otra cuenta desde la misma IP
@@ -390,7 +393,19 @@ import base64, concurrent.futures, http.client, json, socket, ssl, sys, time
 
 def una(pt):
     conexion = None
+    despertar = {}
     try:
+        # "inicio" (n): una hora absoluta, en segundos epoch, a la que arranca
+        # todo el grupo. La fija la batería con el reloj de PostgreSQL, que se
+        # supone el mismo que ve este contenedor (sin verificar; ver
+        # MARGEN_INICIO_N en la batería), para que el muestreo de pg_locks
+        # caiga a una distancia conocida del primer envío. despertar_ms dice
+        # cuánto tarde arrancó con el reloj de este contenedor: si llegó
+        # después de "inicio", el sleep vuelve en el acto y se ve aquí. No
+        # detecta un desfase entre los dos relojes.
+        if pt.get("inicio") is not None:
+            time.sleep(max(0.0, pt["inicio"] - time.time()))
+            despertar = {"despertar_ms": (time.time() - pt["inicio"]) * 1000}
         # Dentro de un grupo, "retraso" fija el orden de llegada (n: las que
         # esperan turno en el mamparo del login llegan después).
         if pt.get("retraso"):
@@ -412,12 +427,12 @@ def una(pt):
         datos = respuesta.read()
         ms = (time.perf_counter() - inicio) * 1000
         return {"estado": respuesta.status, "cuerpo": base64.b64encode(datos).decode("ascii"),
-                "cabeceras": {k.lower(): v for k, v in respuesta.getheaders()}, "ms": ms}
+                "cabeceras": {k.lower(): v for k, v in respuesta.getheaders()}, "ms": ms, **despertar}
     except Exception as error:
         # Solo el tipo: el mensaje de algunas excepciones de http.client
         # puede llevar parte de la respuesta. El método y la ruta van aquí
         # porque con "paralelo" o "grupo" una petición da varias respuestas.
-        return {"error": type(error).__name__, "metodo": pt["metodo"], "ruta": pt["ruta"]}
+        return {"error": type(error).__name__, "metodo": pt["metodo"], "ruta": pt["ruta"], **despertar}
     finally:
         if conexion is not None:
             conexion.close()
@@ -3223,12 +3238,90 @@ def seccion_l():
              res.get("resolver") == [MODO_SOLO_LECTURA], control, f"{res.get('resolver')}")
 
 
+# Cola de bloqueos de n) (plan-falla-n-v3.md, §2, Q-C8). El cliente HTTP y el
+# muestreo de pg_locks arrancan a una hora común del reloj de PostgreSQL: el
+# primer envío es esa hora y la muestra se toma 1,0 s después. El margen
+# cubre el arranque del contenedor del cliente y el docker compose exec del
+# muestreo; si alguno llega tarde, se ve en su despertar y el recuento queda
+# SIN CONCLUSION, nunca PASA.
+# Supuesto sin verificar: el contenedor del cliente y PostgreSQL ven el mismo
+# reloj. El despertar NO detecta un desfase entre los dos, porque cada lado
+# se mide con su propio reloj. Un desfase de más de 1 s lo detecta el
+# detector (vería 0 sesiones en la tupla) y n) queda SIN CONCLUSION; uno de
+# menos de 1 s no cambia el resultado, porque las esperas que se cuentan
+# duran de 0 a 2 s desde el envío y la muestra sigue cayendo dentro.
+MARGEN_INICIO_N = 4.0
+# Despertar tolerado del muestreo y de cada petición, en ms: el mismo de D1
+# (diag-n, ORACULOS.md, A-D1-1).
+DESPERTAR_N = (-1, 50)
+# Sesiones de la API: el rol y el application_name con los que conecta
+# (app/bd.py), escritos aquí como literales y no importados.
+FILTRO_SESIONES_API = "a.usename = 'aplicacion' and a.application_name = 'canario-api'"
+
+
+def cola_de_la_api(objetivo):
+    """Espera en PostgreSQL hasta objetivo (segundos epoch de su reloj) y
+    cuenta las sesiones de la API que esperan un bloqueo de fila: en tuple no
+    concedido, las que hacen cola detrás de otra sesión sobre la misma fila;
+    en transactionid no concedido, las que esperan a la transacción que
+    retiene la fila. Devuelve (tuple, transactionid, despertar en ms)."""
+    fila = valor(f"select pg_sleep_until(to_timestamp({objetivo:.3f}));\n"
+                 "select count(distinct l.pid) filter (where l.locktype = 'tuple' and not l.granted) "
+                 "|| '|' || count(distinct l.pid) filter (where l.locktype = 'transactionid' and not l.granted) "
+                 f"|| '|' || round((extract(epoch from clock_timestamp()) - {objetivo:.3f}) * 1000) "
+                 f"from pg_locks l join pg_stat_activity a on a.pid = l.pid where {FILTRO_SESIONES_API};")
+    en_tuple, en_transaccion, despertar = fila.split("|")
+    return int(en_tuple), int(en_transaccion), int(despertar)
+
+
+def con_cola_medida(sql_bloqueo, grupo, segundos):
+    """Lanza grupo (las peticiones de un grupo del cliente HTTP) mientras otra
+    sesión retiene sql_bloqueo, todas a partir de una hora común, y cuenta la
+    cola de la API en pg_locks 1,0 s después de esa hora. Devuelve
+    (respuestas, (tuple, transactionid) o None, a tiempo, bloqueo visto).
+    "A tiempo" exige que el muestreo y cada petición despierten dentro de
+    DESPERTAR_N: si no, la muestra no está a 1,0 s del primer envío."""
+    def accion():
+        inicio = float(valor("select extract(epoch from clock_timestamp());")) + MARGEN_INICIO_N
+        con_inicio = [{**peticion, "inicio": inicio} for peticion in grupo]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as hilos:
+            muestra = hilos.submit(cola_de_la_api, inicio + 1.0)
+            respuestas = hilos.submit(http, [{"grupo": con_inicio}])
+            return respuestas.result(), muestra.result()
+
+    medida, visto = mientras_se_bloquea(sql_bloqueo, accion, segundos=segundos)
+    if not medida:
+        return [{}] * len(grupo), None, False, visto
+    respuestas, (en_tuple, en_transaccion, despertar) = medida
+    despertares = [r.get("despertar_ms") for r in respuestas]
+    # Diagnóstico: no cambia ningún oráculo.
+    p(f"   despertar del muestreo: {despertar} ms; de las peticiones: "
+      f"{[None if d is None else round(d) for d in despertares]} ms")
+    a_tiempo = (DESPERTAR_N[0] <= despertar <= DESPERTAR_N[1] and len(respuestas) == len(grupo)
+                and all(d is not None and DESPERTAR_N[0] <= d <= DESPERTAR_N[1] for d in despertares))
+    return respuestas, (en_tuple, en_transaccion), a_tiempo, visto
+
+
 def seccion_n():
     """Mamparo global del login (app/personal.py, en_mamparo). Los 2 turnos
-    se ocupan con logins de una cuenta cuya fila retiene otra sesión: su
-    reserva espera el lock_timeout de 2 s (app/bd.py) con el turno tomado, y
-    dan el 503 de SATURACION. El orden de llegada lo fija el retraso del
-    cliente HTTP, porque la cola del turno es FIFO:
+    se ocupan con logins de 4 cuentas propias de la sección, cada ocupante
+    con la suya, y una sola sesión retiene las 4 filas (un único for update):
+    la reserva de cada ocupante espera el lock_timeout de 2 s (app/bd.py) con
+    el turno tomado, y dan el 503 de SATURACION.
+
+    Por qué una fila por ocupante: si comparten una, el segundo hace cola
+    detrás del primero en el bloqueo de la tupla y, cuando el primero agota
+    su lock_timeout, hereda la tupla y empieza otro lock_timeout de 2 s sobre
+    la transacción que la retiene. Su 503 llega a los 2 o a los 4 s según
+    quién gane la carrera (D1 del 10/12/2026, plan-falla-n-v3.md), y n)
+    mediría esa carrera y no el mamparo. Las 4 cuentas cumplen el WHERE de la
+    reserva sin confianza (activa, con TOTP, intentos por debajo del tope y
+    sin espera vigente, cada una con su email): si una no lo cumpliera, su
+    update no esperaría el bloqueo y n) mediría otra cosa.
+
+    Todo el grupo arranca a una hora común (con_cola_medida) y el orden de
+    llegada lo fija el retraso del cliente HTTP, porque la cola del turno es
+    FIFO:
     * a los 0 s, los ocupantes 1 y 2 toman los 2 turnos y los retienen pre +
       2 s (pre: lo que tardan desde el turno hasta esperar el lock), así que
       su 503 llega entre 2,0 y 2,5 s;
@@ -3242,14 +3335,71 @@ def seccion_n():
     0 s no heredarían los turnos de los 2 primeros, porque su plazo vence a
     los 2 s, antes de que se suelten a los 2 s + pre, y los turnos pasarían a
     los de prueba (que llegarían a personal y darían 401). Ninguno de
-    prueba usa la fila retenida, así que su 503 solo puede ser el de la
-    admisión."""
+    prueba usa una fila retenida, así que su 503 solo puede ser el de la
+    admisión.
+
+    Control de la cola (plan-falla-n-v3.md, §2, Q-C8): a 1,0 s del primer
+    envío, en pg_locks, exactamente 2 sesiones de la API esperan el
+    transactionid de la sesión que retiene las filas y ninguna espera una
+    tupla. Su control positivo va antes: un detector con 2 logins contra UNA
+    fila retenida, que tiene que ver 1 sesión de la API en tuple no
+    concedido; si no la ve, n) es SIN CONCLUSION."""
     p("=== n) mamparo global del login: 503 sin contar el intento y uniforme")
-    victima, retenida = CUENTAS["victima"], CUENTAS["instructor"]
+    victima = CUENTAS["victima"]
+    # Cuatro cuentas propias, con emails que no usa ninguna otra sección. El
+    # dispositivo de admin2 vuelve a 0 intentos porque m) prueba códigos
+    # malos con su sesión y fija sus intentos a mano: un dispositivo en espera
+    # pararía la sección por la preparación y no por lo que prueba. Cada invitación gasta un paso TOTP
+    # de admin2: hasta unos 2 minutos de espera, el precio de cuentas propias.
+    admin = CUENTAS["admin2"]
+    poner_dispositivo(admin, 0)
+    token_admin = sesion_de(admin)
+    propias = []
+    for numero in range(1, 5):
+        cuenta, _ = invitar(token_admin, f"mamparo_{numero}", f"mamparo.{numero}@alfa.test")
+        preparar_cuenta(cuenta)
+        propias.append(cuenta)
+
+    # Detector, con su control positivo: los 2 logins van contra la fila de
+    # la primera cuenta, retenida sola. El primero espera el transactionid y
+    # el segundo hace cola detrás de él en la tupla. 15 s de retención cubren
+    # el margen de inicio y los 2 + 2 s del segundo login.
+    unica = propias[0]
+    dos = [login(unica, contrasena="detector-" + secrets.token_hex(4), dispositivo=None)] * 2
+    de_detector, cola_detector, a_tiempo_detector, visto_detector = con_cola_medida(
+        f"select 1 from canal.usuario_personal where id = '{unica.usuario_id}' for update;", dos, segundos=15)
+    for r in de_detector:
+        p(f"   detector: {r.get('estado')} ms={round(r.get('ms') or 0)}"
+          + (f" error={r['error']}" if "error" in r else ""))
+    en_tuple_detector = cola_detector[0] if cola_detector else None
+    detector_ok = visto_detector and a_tiempo_detector and en_tuple_detector == 1
+    texto_detector = ("n) control: el detector ve la cola de 2 logins sobre UNA fila retenida a 1,0 s del primer envio "
+                      f"(tuple no concedido: {en_tuple_detector}, se espera 1; transactionid no concedido: "
+                      f"{cola_detector[1] if cola_detector else None}; bloqueo visto: {visto_detector}; "
+                      f"a tiempo: {a_tiempo_detector})")
+    if detector_ok:
+        pasa(True, texto_detector)
+    else:
+        sinc(texto_detector + ": n) queda SIN CONCLUSION")
+
+    # Las 4 cuentas cumplen el WHERE de la reserva sin confianza
+    # (app/personal.py, SQL_RESERVAR_CUENTA), comprobado en la base y no
+    # supuesto: 0 intentos, sin espera y cada id con su email.
+    for cuenta in propias:
+        poner_sin_confianza(cuenta, 0)
+    pares = ", ".join(f"('{c.usuario_id}'::uuid, '{c.email}')" for c in propias)
+    cumplen = valor(f"select count(*) from canal.usuario_personal u join (values {pares}) as v(id, email) "
+                    f"on u.id = v.id and u.email = v.email where u.empresa_id = '{EMPRESAS['A'][0]}' "
+                    f"and u.activo and u.totp_activo and u.intentos_fallidos < {TOPE_SIN_CONFIANZA} "
+                    "and (u.bloqueado_hasta is null or u.bloqueado_hasta <= now());")
+    requisitos = cumplen == "4"
+    pasa(requisitos, "n) control: las 4 cuentas propias cumplen el WHERE de la reserva sin confianza (activas, "
+                     f"con TOTP, 0 intentos, sin espera y con su email): {cumplen} de 4")
+
     poner_sin_confianza(victima, 0)
     antes = contadores(victima)[0]
     marcas_antes = sum("EVENTO hashes_saturados etapa=admision" in l for l in lineas_log("api"))
-    ocupan = [login(retenida, contrasena="ocupa-turno-" + secrets.token_hex(4), dispositivo=None)] * 4
+    ocupan = [login(cuenta, contrasena="ocupa-turno-" + secrets.token_hex(4), dispositivo=None) for cuenta in propias]
     # Empresa y email existentes o no, todos sin dispositivo y con la
     # contraseña mal: si alguno llegara a personal, contaría o daría 401.
     inexistente = "0123456789abcdef0123456789abcdef"
@@ -3267,10 +3417,12 @@ def seccion_n():
     # detrás de los ocupantes 3 y 4 en la cola.
     grupo = [*ocupan[:2], *({**peticion, "retraso": 0.5} for peticion in ocupan[2:]),
              *({**peticion, "retraso": 1.0} for peticion in pruebas.values())]
-    respuestas, visto = mientras_se_bloquea(
-        f"select 1 from canal.usuario_personal where id = '{retenida.usuario_id}' for update;",
-        lambda: http([{"grupo": grupo}]), segundos=15)
-    respuestas = respuestas or [{}] * len(grupo)
+    # 20 s de retención: el margen de inicio y los unos 5,5 s hasta el 503 de
+    # los ocupantes 3 y 4, con holgura. Si la retención acabara antes, esos
+    # ocupantes llegarían a personal y el control de la cola fallaría.
+    ids = ", ".join(f"'{c.usuario_id}'" for c in propias)
+    respuestas, cola, a_tiempo, visto = con_cola_medida(
+        f"select 1 from canal.usuario_personal where id in ({ids}) for update;", grupo, segundos=20)
     de_ocupan, de_pruebas = respuestas[:4], dict(zip(pruebas, respuestas[4:]))
     tras_503 = contadores(victima)[0]
     # Diagnóstico: estado, Retry-After y tiempo de cada una. No cambia ningún
@@ -3280,8 +3432,8 @@ def seccion_n():
           f"ms={round(r.get('ms') or 0)}" + (f" error={r['error']}" if "error" in r else ""))
     marcas = sum("EVENTO hashes_saturados etapa=admision" in l for l in lineas_log("api")) - marcas_antes
     p(f"   lineas nuevas EVENTO hashes_saturados etapa=admision: {marcas}")
-    # Control: con la fila retenida, los que ocupan los turnos dan el 503 de
-    # SATURACION (la cola existió), y un 401 sin dispositivo sí cuenta. Los
+    # Control: con las filas retenidas, los que ocupan los turnos dan el 503
+    # de SATURACION (la cola existió), y un 401 sin dispositivo sí cuenta. Los
     # tiempos demuestran el orden: los ocupantes 1 y 2 sueltan el turno tras
     # su lock_timeout, y los 3 y 4 lo heredan (si no lo heredaran, darían el
     # 503 de la admisión a los 2 s, y los de prueba entrarían).
@@ -3289,9 +3441,16 @@ def seccion_n():
     control_cola = (visto and all(r.get("estado") == 503 and r.get("cuerpo") == CUERPO_503_OCUPADO for r in de_ocupan)
                     and all(2000 <= ms <= 2500 for ms in ms_ocupan[:2])
                     and all(3400 <= ms <= 4600 for ms in ms_ocupan[2:]))
-    pasa(control_cola, "n) control: con la fila retenida mas que lock_timeout, los 4 logins que ocupan los turnos "
+    pasa(control_cola, "n) control: con las filas retenidas mas que lock_timeout, los 4 logins que ocupan los turnos "
                        "dan 503, los 2 primeros en [2000, 2500] ms y los 2 siguientes en [3400, 4600] ms "
                        f"({[round(ms) for ms in ms_ocupan]})")
+    # Los dos recuentos van en el texto de la línea, que es lo que publica el
+    # filtro del CI (las sangradas no salen).
+    en_tuple, en_transaccion = cola if cola else (None, None)
+    negativo("n) a 1,0 s del primer envio cada ocupante espera solo su fila: 2 sesiones de la API en transactionid "
+             f"no concedido y 0 en tuple no concedido (transactionid no concedido: {en_transaccion}, "
+             f"tuple no concedido: {en_tuple}, a tiempo: {a_tiempo})",
+             en_transaccion == 2 and en_tuple == 0, visto and detector_ok and requisitos and a_tiempo)
     control_401 = es_401(una(login(victima, contrasena="mamparo-equivocada", dispositivo=None)))
     tras_401 = contadores(victima)[0]
     control_cuenta = control_401 and tras_401 == tras_503 + 1
@@ -3305,9 +3464,11 @@ def seccion_n():
     negativo("n) sin turno en 2 s, el login da 503 con Retry-After 5 en [2000, 2500] ms y no cuenta el intento (+0)",
              all(e == 503 and c == CUERPO_503_OCUPADO and h.get("retry-after") == REINTENTAR_TRAS
                  for e, c, h in sin_fecha) and tras_503 == antes and all(2000 <= ms <= 2500 for ms in ms_pruebas),
-             control_cola and control_cuenta, f"intentos {antes} -> {tras_503}, ms {[round(ms) for ms in ms_pruebas]}")
+             control_cola and control_cuenta and detector_ok and requisitos,
+             f"intentos {antes} -> {tras_503}, ms {[round(ms) for ms in ms_pruebas]}")
     negativo("n) el 503 sin turno es igual byte a byte con la empresa y el email existentes o no",
-             all(x == sin_fecha[0] for x in sin_fecha) and sin_fecha[0][0] == 503, control_cola,
+             all(x == sin_fecha[0] for x in sin_fecha) and sin_fecha[0][0] == 503,
+             control_cola and detector_ok and requisitos,
              f"{[(n, x[0]) for n, x in zip(pruebas, sin_fecha)]}")
 
 
