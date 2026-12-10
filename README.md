@@ -180,6 +180,7 @@ Errores reconocidos que no se han corregido antes de la entrega:
 
 - **Avisos que un lector de pantalla puede no anunciar.** Algunos mensajes de la SPA (por ejemplo "Copiado" en Cuentas o la confirmación del registro) se crean a la vez que su región viva. No se ha comprobado con un lector de pantalla real.
 - **La redacción no tiene pantalla.** Tachar una parte de una denuncia (art. 32.2) solo se puede hacer por la API.
+- **L2 falla con el mamparo del login (A2).** En la prueba de estrés L2 del 04/12/2026, las medianas de los p95 de las víctimas (293, 263 y 249 ms) quedan por debajo de sus SLO, pero la prueba da FALLA por el criterio de degradación B1 y porque denuncia y `web_seguimiento` tienen la mediana de errores en 1,00 %, que no es "menos del 1 %". La amenaza "Agotar los hilos de la API con logins" sigue ABIERTA, con severidad ALTA. Detalle en el [informe de pruebas, sección 8](docs/informe-pruebas.md#8-resultados-del-bloque-1-del-04-al-07122026).
 
 ## Límites aceptados
 
