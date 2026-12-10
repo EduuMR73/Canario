@@ -5,11 +5,14 @@ y lo que el CI exige del código de tests/ (C1, el modo hostil, el detalle de
 negativo(), la cadena prohibida del mecanismo de desactivar C1 y K5, lo que
 puede llegar a una línea que publica el filtro, y C5: el RUN chmod literal
 tras los COPY del contexto de las imágenes, y las dos invocaciones de ruff
-sin huecos ni solapes). Después aplica 206 mutantes, cada uno
-sobre una copia en memoria, y exige que salga su motivo literal entre los
-motivos (o entre los SIN CONCLUSION, en el mutante de la firma) (plan del CI,
-v3 §5.1 a v9, y oleada 1). Los de ejecución (MUTANTES_EJECUCION) se miden con
-la autoprueba de la copia mutada de ejecutar_ci.py, lanzada en un subproceso.
+sin huecos ni solapes, y las líneas MEDIDA de las baterías: nombre y claves
+de las listas de ejecutar_ci.py y copias iguales de sus funciones). Después
+aplica 216 mutantes, cada uno sobre una copia en memoria, y exige que salga
+su motivo literal entre los motivos (o entre los SIN CONCLUSION, en el
+mutante de la firma) (plan del CI, v3 §5.1 a v9, y oleada 1). Los de ejecución (MUTANTES_EJECUCION) se miden con
+la autoprueba de la copia mutada de ejecutar_ci.py, lanzada en un subproceso;
+entre ellos, 207 a 209 y 214 a 216 rompen la forma cerrada de las líneas
+MEDIDA o sus funciones (plan v3.1, §3.1, C2a).
 Además, 6 casos de YAML fuera del subconjunto que se admite tienen que dar SIN
 CONCLUSION.
 
@@ -214,8 +217,9 @@ CLAVE_CUERPO = "cuerpo"
 # Prefijos de las líneas que publica el filtro: PREFIJOS_PUBLICABLES,
 # CABECERA_SECCION y el comienzo de CABECERA_ERROR de ejecutar_ci.py. Se copian
 # a mano y se comparan con los de ejecutar_ci.py (si no coinciden, SIN
-# CONCLUSION: la tabla de K5 hablaría de otro filtro).
-PREFIJOS_PUBLICABLES = ("PASA  ", "FALLA ", "SIN CONCLUSION", "PARADA: ", "RESULTADO GLOBAL: ")
+# CONCLUSION: la tabla de K5 hablaría de otro filtro). "MEDIDA " (plan v3.1,
+# §3.1, C2a) está aquí para que K5 vigile también lo que llega a esas líneas.
+PREFIJOS_PUBLICABLES = ("PASA  ", "FALLA ", "SIN CONCLUSION", "PARADA: ", "RESULTADO GLOBAL: ", "MEDIDA ")
 CABECERA_SECCION = "=== "
 CABECERA_ERROR = "ERROR INESPERADO:"
 PREFIJOS_RESULTADO = (*PREFIJOS_PUBLICABLES, CABECERA_SECCION, "ERROR INESPERADO")
@@ -1565,6 +1569,101 @@ def _reglas_c5(arbol, motivos, sin_conclusion):
                 motivos.append(f"C5 COPY de la tabla ausente o duplicado: {ruta}: {resto}")
 
 
+# C2a (plan v3.1, §3.1; condición A de QA): las funciones MEDIDA de las
+# baterías son copias de las de ejecutar_ci.py, y cada llamada a
+# publicar_medida usa un nombre y unas claves literales de sus listas.
+FUNCIONES_MEDIDA = ("publicar_medida", "resumen_muestras", "intervalo_mediana", "resumen_pareado")
+# Los resúmenes cuyas claves se comprueban en su copia de referencia.
+RESUMENES_MEDIDA = ("resumen_muestras", "resumen_pareado")
+
+
+def _claves_resumen(funcion):
+    """Las claves que escribe un resumen de referencia: las de sus Dict y las
+    de sus asignaciones resumen["x"] = ...; None si alguna no es literal."""
+    claves = []
+    for n in ast.walk(funcion):
+        if isinstance(n, ast.Dict):
+            claves += [k.value if isinstance(k, ast.Constant) and isinstance(k.value, str) else None for k in n.keys]
+        if isinstance(n, ast.Subscript) and isinstance(n.ctx, ast.Store):
+            s = n.slice
+            claves.append(s.value if isinstance(s, ast.Constant) and isinstance(s.value, str) else None)
+    return claves
+
+
+def _reglas_medida(arbol, motivos, sin_conclusion):
+    """Condición A de QA sobre C2a. Lo que sale en una línea MEDIDA tiene que
+    estar en NOMBRES_MEDIDA y CLAVES_MEDIDA de ejecutar_ci.py: si no, en el
+    runner el filtro taparía la batería entera, y esto lo dice antes y sin
+    Docker. Por eso cada llamada a publicar_medida lleva el nombre literal y,
+    como valores, un Dict de claves literales o un resumen de referencia
+    (cuyas claves se comprueban aquí); ninguna línea MEDIDA se imprime fuera
+    de publicar_medida; y las copias de FUNCIONES_MEDIDA de las baterías son
+    iguales por AST a las de ejecutar_ci.py, que prueba su autoprueba."""
+    try:
+        referencia = ast.parse(arbol[EJECUTAR_CI].decode("utf-8"))
+    except (KeyError, SyntaxError, UnicodeDecodeError):
+        sin_conclusion.append("MEDIDA: ejecutar_ci.py no se puede leer")
+        return
+    listas = {}
+    for nodo in referencia.body:
+        if (isinstance(nodo, ast.Assign) and len(nodo.targets) == 1 and isinstance(nodo.targets[0], ast.Name)
+                and nodo.targets[0].id in ("NOMBRES_MEDIDA", "CLAVES_MEDIDA")):
+            try:
+                listas[nodo.targets[0].id] = set(ast.literal_eval(nodo.value))
+            except ValueError:
+                pass
+    funciones = {f.name: f for f in referencia.body if isinstance(f, ast.FunctionDef) and f.name in FUNCIONES_MEDIDA}
+    if set(listas) != {"NOMBRES_MEDIDA", "CLAVES_MEDIDA"} or set(funciones) != set(FUNCIONES_MEDIDA):
+        sin_conclusion.append("MEDIDA: faltan las listas literales o las funciones de referencia en ejecutar_ci.py")
+        return
+    nombres, claves = listas["NOMBRES_MEDIDA"], listas["CLAVES_MEDIDA"]
+    for nombre in RESUMENES_MEDIDA:
+        for clave in _claves_resumen(funciones[nombre]):
+            if clave not in claves:
+                motivos.append(f"MEDIDA con una clave fuera de CLAVES_MEDIDA: {EJECUTAR_CI}: {clave}")
+    for ruta in sorted(arbol):
+        if not (ruta.startswith("tests/security/") and ruta.count("/") == 2 and ruta.endswith(".py")):
+            continue
+        if ruta == EJECUTAR_CI:
+            continue
+        try:
+            arbol_ast = ast.parse(arbol[ruta].decode("utf-8"))
+        except (SyntaxError, UnicodeDecodeError):
+            continue  # Lo informa _reglas_codigo como SIN CONCLUSION.
+        copias = [f for f in arbol_ast.body if isinstance(f, ast.FunctionDef) and f.name in FUNCIONES_MEDIDA]
+        dentro = set()
+        for f in copias:
+            if ast.dump(f) != ast.dump(funciones[f.name]):
+                motivos.append(f"MEDIDA con una copia distinta de ejecutar_ci.py: {f.name}: {ruta}")
+            if f.name == "publicar_medida":
+                dentro |= {id(n) for n in ast.walk(f)}
+        for nodo in ast.walk(arbol_ast):
+            if not (isinstance(nodo, ast.Call) and isinstance(nodo.func, ast.Name)):
+                continue
+            if (nodo.func.id in ("p", "print", "solo_terminal") and id(nodo) not in dentro and nodo.args
+                    and any(x.startswith("MEDIDA") for x in _primeros_literales(nodo.args[0]))):
+                motivos.append(f"MEDIDA fuera de publicar_medida: {ruta}")
+            if nodo.func.id != "publicar_medida":
+                continue
+            if len(nodo.args) != 2 or nodo.keywords:
+                motivos.append(f"MEDIDA con una llamada fuera de forma: {ruta}:{nodo.lineno}")
+                continue
+            nombre, valores = nodo.args
+            if not (isinstance(nombre, ast.Constant) and isinstance(nombre.value, str)):
+                motivos.append(f"MEDIDA con un nombre no literal: {ruta}:{nodo.lineno}")
+            elif nombre.value not in nombres:
+                motivos.append(f"MEDIDA con un nombre fuera de NOMBRES_MEDIDA: {ruta}: {nombre.value}")
+            if isinstance(valores, ast.Dict):
+                for k in valores.keys:
+                    if not (isinstance(k, ast.Constant) and isinstance(k.value, str)):
+                        motivos.append(f"MEDIDA con una clave no literal: {ruta}:{nodo.lineno}")
+                    elif k.value not in claves:
+                        motivos.append(f"MEDIDA con una clave fuera de CLAVES_MEDIDA: {ruta}: {k.value}")
+            elif not (isinstance(valores, ast.Call) and isinstance(valores.func, ast.Name)
+                      and valores.func.id in RESUMENES_MEDIDA):
+                motivos.append(f"MEDIDA con unas claves no literales: {ruta}:{nodo.lineno}")
+
+
 def revisar(arbol):
     """Devuelve (motivos, sin_conclusion)."""
     motivos, sin_conclusion = [], []
@@ -1590,6 +1689,7 @@ def revisar(arbol):
         except FueraDelSubconjunto as error:
             sin_conclusion.append(f"yaml fuera del subconjunto en {DEPENDABOT}: {error}")
     _reglas_codigo(arbol, motivos, sin_conclusion)
+    _reglas_medida(arbol, motivos, sin_conclusion)
     return motivos, sin_conclusion
 
 
@@ -1713,6 +1813,8 @@ ESQUEMA = "tests/security/verificar_esquema.py"
 INYECCION = "tests/security/verificar_inyeccion.py"
 UP_INYECCION = 'dc("up", "-d", "--build", "--wait", "postgres", "redis", "api", "caddy")'
 GOOGLE_REAL = "tests/security/verificar_google_real.py"
+REGISTRO = "tests/security/verificar_registro.py"
+PERSONAL = "tests/security/verificar_personal.py"
 MODOS = "tests/security/modos_montaje.py"
 DOCKERFILE = "Dockerfile"
 PROXY_DOCKERFILE = "proxy/Dockerfile"
@@ -2109,20 +2211,64 @@ MUTANTES = [
                      'codigo_deuda, salida_deuda = ejecutar([*montajes, "--mount", '
                      '"type=bind,src=/tmp/otro.toml,dst=/io/ruff.toml,readonly", "-w", "/io", IMAGEN_RUFF,'),
      "ruff sin las dos invocaciones"),
+    # Plan v3.1, §3.1 (C2a, S3): la forma cerrada de las líneas MEDIDA, medida
+    # con la autoprueba de la copia mutada. 207, MEDIDA con texto libre (sin la
+    # comprobación de forma); 208, sin fullmatch (basta un comienzo válido);
+    # 209, sin detectores (una MEDIDA con forma cerrada no pasa por ellos).
+    (207, en_fichero(EJECUTAR_CI, "        if linea.startswith(PREFIJO_MEDIDA) and not medida_cerrada(linea):\n",
+                     "        if False:\n"),
+     "FALLA medida: una MEDIDA con texto libre da la linea del filtro"),
+    (208, en_fichero(EJECUTAR_CI, "    return PATRON_MEDIDA.fullmatch(linea) is not None\n",
+                     "    return PATRON_MEDIDA.match(linea) is not None\n"),
+     "FALLA medida: una MEDIDA valida seguida de texto libre da la linea del filtro (fullmatch)"),
+    (209, en_fichero(EJECUTAR_CI, "        if detector_exacto(linea, formas):\n",
+                     "        if linea.startswith(PREFIJO_MEDIDA) and medida_cerrada(linea):\n"
+                     "            continue\n"
+                     "        if detector_exacto(linea, formas):\n"),
+     "FALLA medida: una MEDIDA con forma cerrada y un secreto con forma de numero la para el detector exacto"),
+    # Condiciones de seguridad y QA sobre C2a. 210 y 211 (A), un nombre y una
+    # clave fuera de las listas en una batería; 212, la copia de una batería
+    # distinta de la de referencia; 213, una MEDIDA impresa sin
+    # publicar_medida. De ejecución: 214, el intervalo al 90 % en vez de al
+    # 95 % (con n = 40 el rango pasa de 14 a 15); 215 (S2), publicar_medida
+    # sin saltar los no finitos; 216 (S1), el número sin cota.
+    (210, en_fichero(REGISTRO, 'publicar_medida("registro_d_sin_bd",', 'publicar_medida("registro_d_sinbd",'),
+     "MEDIDA con un nombre fuera de NOMBRES_MEDIDA: tests/security/verificar_registro.py: registro_d_sinbd"),
+    (211, en_fichero(PERSONAL, '"ocupante_1": ms_de', '"ocupante_uno": ms_de'),
+     "MEDIDA con una clave fuera de CLAVES_MEDIDA: tests/security/verificar_personal.py: ocupante_uno"),
+    (212, en_fichero(REGISTRO, "        if acumulada * 40 > 2 ** n:\n", "        if acumulada * 20 > 2 ** n:\n"),
+     "MEDIDA con una copia distinta de ejecutar_ci.py: intervalo_mediana: tests/security/verificar_registro.py"),
+    (213, nuevo_al_final(PERSONAL, '\n\ndef _mutante_medida(x):\n    p(f"MEDIDA personal_n_pruebas n={x}")\n'),
+     "MEDIDA fuera de publicar_medida: tests/security/verificar_personal.py"),
+    (214, en_fichero(EJECUTAR_CI, "        if acumulada * 40 > 2 ** n:\n", "        if acumulada * 20 > 2 ** n:\n"),
+     "FALLA medida: intervalo de la mediana con n = 40 es (14, 27)"),
+    (215, en_fichero(EJECUTAR_CI, "        elif isinstance(valor, float) and not math.isfinite(valor):\n"
+                                  '            p(f"   MEDIDA {nombre}: sin {clave} (valor no finito)")\n', ""),
+     "FALLA medida: publicar_medida salta inf, nan y None y los anota en lineas sangradas"),
+    (216, en_fichero(EJECUTAR_CI, 'NUMERO_MEDIDA = r"[+-]?[0-9]{1,7}(?:\\.[0-9]{1,3})?"',
+                     'NUMERO_MEDIDA = r"[+-]?[0-9]+(?:\\.[0-9]+)?"'),
+     "FALLA medida: una MEDIDA con 8 cifras enteras da la linea del filtro"),
 ]
 # El mutante cuyo motivo esperado sale como SIN CONCLUSION, no como motivo.
 MUTANTES_SIN_CONCLUSION = {93}
 # Los de K5, que dependen del control positivo de K5 (estático y de ejecución).
-MUTANTES_K5 = {*range(71, 76), *range(82, 207)}
+MUTANTES_K5 = {*range(71, 76), *range(82, 217)}
 # Los que se miden también con la autoprueba de la copia mutada de
 # ejecutar_ci.py; dependen del control de ejecución.
-MUTANTES_EJECUCION = {190, 191}
+MUTANTES_EJECUCION = {190, 191, 207, 208, 209, 214, 215, 216}
 # Control de ejecución: la autoprueba real tiene que dar OK y contener estas
 # líneas, las de los casos que los mutantes de ejecución tienen que romper.
 LINEAS_CONTROL_EJECUCION = (
     "PASA  filtro: un token sintetico da la linea literal (forma: base64url de 43 o mas, linea 1)",
     "PASA  filtro: el token sintetico no sale en la linea del filtro",
     "PASA  ruff: dos lineas EXE001 dan FALLA ruff: EXE001 x2, sin la ruta",
+    "PASA  medida: una MEDIDA valida se publica intacta y su linea sangrada no",
+    "PASA  medida: una MEDIDA con texto libre da la linea del filtro",
+    "PASA  medida: una MEDIDA valida seguida de texto libre da la linea del filtro (fullmatch)",
+    "PASA  medida: una MEDIDA con forma cerrada y un secreto con forma de numero la para el detector exacto",
+    "PASA  medida: una MEDIDA con 8 cifras enteras da la linea del filtro",
+    "PASA  medida: publicar_medida salta inf, nan y None y los anota en lineas sangradas",
+    "PASA  medida: intervalo de la mediana con n = 40 es (14, 27)",
 )
 # S2: lo que publica el filtro con el token sintético, con el original (el
 # control) y con el mutante 190 (la guarda). Literales escritos a mano.
@@ -2275,8 +2421,8 @@ def bateria(arbol):
         for motivo in sin_conclusion:
             p(f"SIN CONCLUSION control: {motivo}")
     numeros = [n for n, _, _ in MUTANTES]
-    if numeros != list(range(1, 207)):
-        p(f"FALLA la lista de mutantes no es 1-206: {numeros}")
+    if numeros != list(range(1, 217)):
+        p(f"FALLA la lista de mutantes no es 1-216: {numeros}")
         mal = True
     control_k5 = control_k5_estatico(arbol) and control_k5_ejecucion(arbol)
     if not control_k5:

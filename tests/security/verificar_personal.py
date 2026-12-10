@@ -151,6 +151,7 @@ import hashlib
 import hmac
 import importlib.util
 import json
+import math
 import os
 import pathlib
 import re
@@ -641,6 +642,104 @@ def p(texto=""):
     texto = texto.replace("\r", "\\r").replace("\n", "\\n")
     print(texto, flush=True)
     lineas_salida.append(texto)
+
+
+# Funciones MEDIDA (plan v3.1, §3.1, C2a): copia literal de las de
+# tests/security/ejecutar_ci.py, que las prueba su autoprueba. verificar_ci.py
+# exige que sean iguales por AST: esta batería corre con -I y no puede
+# importarlas.
+def publicar_medida(nombre, valores):
+    """Una línea MEDIDA (plan v3.1, §3.1, C2a) con los datos de tiempo que
+    solo iban en líneas sangradas. El filtro solo la publica con su forma
+    cerrada: nombre y cada clave de NOMBRES_MEDIDA y CLAVES_MEDIDA, y cada
+    valor un número (enteros tal cual, reales con 3 decimales). Un valor que
+    falta (None) o no es finito (inf, nan) se salta (S2 de seguridad): con él
+    la línea no casaría con la forma y el filtro taparía la batería entera.
+    La clave saltada se anota en una línea sangrada, que no se publica, para
+    que no pase en silencio. Sin ningún par no hay línea MEDIDA: la forma
+    exige al menos uno. No decide nada: ningún oráculo la lee."""
+    pares = []
+    for clave, valor in valores.items():
+        if valor is None:
+            p(f"   MEDIDA {nombre}: sin {clave} (sin valor)")
+        elif isinstance(valor, float) and not math.isfinite(valor):
+            p(f"   MEDIDA {nombre}: sin {clave} (valor no finito)")
+        elif isinstance(valor, int):
+            pares.append(f"{clave}={valor}")
+        else:
+            pares.append(f"{clave}={valor:.3f}")
+    if pares:
+        p(f"MEDIDA {nombre} " + " ".join(pares))
+
+
+def resumen_muestras(muestras):
+    """Mediana, rango intercuartílico y n de unas muestras en ms. Cuartiles
+    de statistics.quantiles con method="inclusive" y riq = Q3 - Q1. La
+    mediana necesita una muestra y el rango dos: sin ellas, el valor es None
+    y publicar_medida lo anota sin publicarlo."""
+    resumen = {"mediana": None, "riq": None, "n": len(muestras)}
+    if muestras:
+        resumen["mediana"] = statistics.median(muestras)
+    if len(muestras) >= 2:
+        cuartiles = statistics.quantiles(muestras, n=4, method="inclusive")
+        resumen["riq"] = cuartiles[2] - cuartiles[0]
+    return resumen
+
+
+def intervalo_mediana(muestras):
+    """Intervalo de confianza de la mediana, al 95 % o más, por estadísticos
+    de orden y sin supuesto de distribución (binomial): con las muestras
+    ordenadas x(1) <= ... <= x(n), es [x(k), x(n-k+1)] con el k mayor tal que
+    P(B <= k-1) <= 0,025, B ~ Binomial(n, 1/2). La cuenta es exacta, en
+    enteros: P(B <= i) <= 1/40 equivale a 40 * suma(comb(n, j), j <= i) <=
+    2**n. Con menos de 6 muestras no existe (P(B <= 0) = 1/2**n pasa de
+    0,025) y devuelve None. Supone muestras independientes."""
+    ordenadas = sorted(muestras)
+    n = len(ordenadas)
+    k = 0
+    acumulada = 0
+    for i in range(n + 1):
+        acumulada += math.comb(n, i)
+        if acumulada * 40 > 2 ** n:
+            break
+        k = i + 1
+    if k == 0:
+        return None
+    return ordenadas[k - 1], ordenadas[n - k]
+
+
+def resumen_pareado(diferencias):
+    """Resumen de unas diferencias pareadas (condición B de QA): el de
+    resumen_muestras y los dos extremos del intervalo de la mediana (None si
+    no hay muestras suficientes)."""
+    resumen = resumen_muestras(diferencias)
+    intervalo = intervalo_mediana(diferencias)
+    resumen["ic_inf"] = intervalo[0] if intervalo else None
+    resumen["ic_sup"] = intervalo[1] if intervalo else None
+    return resumen
+
+
+def diferencia(mediana, a, b):
+    """mediana[a] - mediana[b], o None si falta alguna (publicar_medida lo
+    anota en una línea sangrada)."""
+    if a in mediana and b in mediana:
+        return mediana[a] - mediana[b]
+    return None
+
+
+def pareadas(bloques, a, b):
+    """Las diferencias a - b de los bloques que tienen las dos medidas: cada
+    par sale del mismo bloque intercalado, así que comparten el estado del
+    entorno en ese momento."""
+    return [bloque[a] - bloque[b] for bloque in bloques if a in bloque and b in bloque]
+
+
+def ms_de(respuestas, indice):
+    """Los ms de la respuesta indice, o None si no hay respuesta o no tiene
+    medida (nunca un 0 que parecería un tiempo)."""
+    if indice < len(respuestas):
+        return respuestas[indice].get("ms")
+    return None
 
 
 def ejecutar(args, entrada=None, timeout=900):
@@ -1426,6 +1525,11 @@ def seccion_d():
     # real. Control de sensibilidad: un 422 (sin Argon2) se distingue.
     tiempos = cuenta_tiempos(token_admin)
     muestras = {"inexistente": [], "erronea": [], "en_espera": [], "sin_hash": []}
+    # Diagnóstico de C2a (condición B de QA), que no decide nada: los ms de
+    # cada bloque intercalado (los 3 de una misma vuelta e índice), para las
+    # diferencias pareadas. Se leen de las mismas respuestas; muestras no
+    # cambia.
+    bloques = []
     for _ in range(10):
         poner_sin_confianza(tiempos, 0)
         tanda = []
@@ -1437,6 +1541,9 @@ def seccion_d():
         for i, nombre in enumerate(["inexistente", "erronea", "sin_hash"] * 4):
             if "ms" in res[i]:
                 muestras[nombre].append(res[i]["ms"])
+        for b in range(4):
+            bloques.append({nombre: x["ms"] for nombre, x in zip(("inexistente", "erronea", "sin_hash"),
+                                                                res[b * 3:(b + 1) * 3]) if "ms" in x})
     poner_sin_confianza(tiempos, 10, "now() + interval '1 hour'")
     tanda = []
     for _ in range(40):
@@ -1444,9 +1551,36 @@ def seccion_d():
     res = http(tanda)
     en_espera_inexistente = [x["ms"] for x in res[0::2] if "ms" in x]
     muestras["en_espera"] = [x["ms"] for x in res[1::2] if "ms" in x]
+    # Los pares de la cuenta en espera: cada uno, del mismo par intercalado.
+    bloques_espera = [{nombre: x["ms"] for nombre, x in zip(("inexistente_2", "en_espera"), res[b * 2:(b + 1) * 2])
+                       if "ms" in x} for b in range(40)]
     mediana = {k: statistics.median(v) for k, v in muestras.items() if v}
     mediana["inexistente_2"] = statistics.median(en_espera_inexistente)
     p("   medianas en ms: " + ", ".join(f"{k}={v:.1f}" for k, v in mediana.items()))
+    # MEDIDA (plan v3.1, §3.1, C2a). Diagnóstico: ningún oráculo de abajo lo
+    # lee. Por camino, la mediana, el rango intercuartílico y n; después, las
+    # diferencias de medianas que comparan los oráculos, con su signo: la del
+    # control (inexistente - sin_hash, que tiene que llegar a 8 ms) y las dos
+    # que tienen que quedar por debajo de 3 ms en valor absoluto. Por último,
+    # las mismas tres comparaciones pareadas por bloque, con mediana, rango, n
+    # y el intervalo de la mediana al 95 % (condición B de QA). Datos para
+    # sellar los márgenes de §3.7. Nombres y claves literales: verificar_ci.py
+    # los comprueba por AST.
+    publicar_medida("personal_d_inexistente", resumen_muestras(muestras["inexistente"]))
+    publicar_medida("personal_d_erronea", resumen_muestras(muestras["erronea"]))
+    publicar_medida("personal_d_en_espera", resumen_muestras(muestras["en_espera"]))
+    publicar_medida("personal_d_sin_hash", resumen_muestras(muestras["sin_hash"]))
+    publicar_medida("personal_d_inexistente_2", resumen_muestras(en_espera_inexistente))
+    publicar_medida("personal_d_diferencias", {
+        "inexistente_sin_hash": diferencia(mediana, "inexistente", "sin_hash"),
+        "inexistente_erronea": diferencia(mediana, "inexistente", "erronea"),
+        "inexistente_2_en_espera": diferencia(mediana, "inexistente_2", "en_espera")})
+    publicar_medida("personal_d_par_inexistente_erronea",
+                    resumen_pareado(pareadas(bloques, "inexistente", "erronea")))
+    publicar_medida("personal_d_par_inexistente_sin_hash",
+                    resumen_pareado(pareadas(bloques, "inexistente", "sin_hash")))
+    publicar_medida("personal_d_par_inexistente_2_en_espera",
+                    resumen_pareado(pareadas(bloques_espera, "inexistente_2", "en_espera")))
     control = mediana["inexistente"] - mediana["sin_hash"] >= 8
     negativo("d) tiempos: email inexistente y contrasena erronea de una cuenta real difieren menos de 3 ms",
              abs(mediana["inexistente"] - mediana["erronea"]) < 3, control,
@@ -3430,6 +3564,21 @@ def seccion_n():
     for nombre, r in [*(("ocupa turno", r) for r in de_ocupan), *de_pruebas.items()]:
         p(f"   {nombre}: {r.get('estado')} retry-after={(r.get('cabeceras') or {}).get('retry-after')!r} "
           f"ms={round(r.get('ms') or 0)}" + (f" error={r['error']}" if "error" in r else ""))
+    # MEDIDA (plan v3.1, §3.1, C2a): los ms medidos de cada ocupante (sus
+    # oráculos de [2000, 2500] y [3400, 4600]) y de cada prueba ([2000,
+    # 2500]), para sellar los márgenes de §3.7. Solo los que tienen medida,
+    # con n: un 0 en lugar de una medida que falta sería un dato falso (la
+    # que falta la anota publicar_medida en una línea sangrada). Los oráculos
+    # no cambian.
+    publicar_medida("personal_n_ocupantes", {
+        "ocupante_1": ms_de(de_ocupan, 0), "ocupante_2": ms_de(de_ocupan, 1),
+        "ocupante_3": ms_de(de_ocupan, 2), "ocupante_4": ms_de(de_ocupan, 3),
+        "n": sum(ms_de(de_ocupan, i) is not None for i in range(4))})
+    lista_pruebas = list(de_pruebas.values())
+    publicar_medida("personal_n_pruebas", {
+        "prueba_1": ms_de(lista_pruebas, 0), "prueba_2": ms_de(lista_pruebas, 1),
+        "prueba_3": ms_de(lista_pruebas, 2), "prueba_4": ms_de(lista_pruebas, 3),
+        "n": sum(ms_de(lista_pruebas, i) is not None for i in range(4))})
     marcas = sum("EVENTO hashes_saturados etapa=admision" in l for l in lineas_log("api")) - marcas_antes
     p(f"   lineas nuevas EVENTO hashes_saturados etapa=admision: {marcas}")
     # Control: con las filas retenidas, los que ocupan los turnos dan el 503

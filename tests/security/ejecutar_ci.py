@@ -38,20 +38,29 @@ Orden de una suborden con pila (plan del CI, v6 §3 y v7 §3):
     7. la batería, con su salida a un fichero y el log filtrado.
 
 Filtro del log (lista blanca de prefijos exactos): PASA, FALLA,
-SIN CONCLUSION, PARADA, RESULTADO GLOBAL y las cabeceras de sección "=== "
-(con la hora UTC, para medir la duración de cada sección). De ERROR INESPERADO
-solo pasa la cabecera, nunca la traza. Las líneas sangradas (detalles, salidas
-de órdenes) no pasan nunca. Sobre lo que pasa actúan dos detectores: el exacto
-(los secretos efímeros del runner en claro, en hex y en base64) y el de forma
-(otpauth://, secret=, token_invitacion=, -----BEGIN, base64url de 43 o más,
-base32 de 32 o más y hex de 64 fuera de sha256:). Si salta cualquiera, no se
-publica ninguna línea de la batería, solo
+SIN CONCLUSION, PARADA, RESULTADO GLOBAL, MEDIDA y las cabeceras de sección
+"=== " (con la hora UTC, para medir la duración de cada sección). De ERROR
+INESPERADO solo pasa la cabecera, nunca la traza. Las líneas sangradas
+(detalles, salidas de órdenes) no pasan nunca. Sobre lo que pasa actúan dos
+detectores: el exacto (los secretos efímeros del runner en claro, en hex y en
+base64) y el de forma (otpauth://, secret=, token_invitacion=, -----BEGIN,
+base64url de 43 o más, base32 de 32 o más y hex de 64 fuera de sha256:). Una
+línea MEDIDA (plan v3.1, §3.1, C2a) pasa por los dos detectores y además
+tiene forma cerrada: la línea entera es "MEDIDA <nombre>" seguido de uno o
+más " <clave>=<número>", con el nombre de NOMBRES_MEDIDA, cada clave de
+CLAVES_MEDIDA y el número decimal con signo opcional, de hasta 7 cifras
+enteras y 3 decimales. Límite declarado: un secreto numérico corto (un TOTP
+de 6 cifras, por ejemplo) tiene esa forma y pasaría si una batería lo
+publicara en una MEDIDA; solo lo pararía el detector exacto, y solo si es un
+secreto del runner. Si salta cualquiera de
+las tres comprobaciones, no se publica ninguna línea de la batería, solo
 "SIN CONCLUSION filtro: posible secreto en la salida de <nombre>
 (<detector>: <motivo>, linea <n>)", y el job sale en rojo. detector es exacto
-o forma, motivo es uno del conjunto cerrado MOTIVOS_FILTRO (o "fuera del
-conjunto") y n el índice entre las líneas publicables: nunca texto de la
-línea. No es una garantía contra todo formato de secreto: los secretos que
-nacen durante la prueba solo los cubre la regla de forma.
+o forma (también para una MEDIDA fuera de su forma cerrada), motivo es uno
+del conjunto cerrado MOTIVOS_FILTRO (o "fuera del conjunto") y n el índice
+entre las líneas publicables: nunca texto de la línea. No es una garantía
+contra todo formato de secreto: los secretos que nacen durante la prueba solo
+los cubre la regla de forma.
 """
 
 import base64
@@ -59,11 +68,13 @@ import contextlib
 import datetime
 import importlib.util
 import io
+import math
 import os
 import pathlib
 import re
 import secrets
 import stat
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -76,9 +87,67 @@ BATERIAS = ("arranque", "copias", "denuncia", "despliegue", "escaneos", "esquele
 # tests/funcionales/lanzar.py): se ejecutan con un venv instalado con hashes.
 CON_VENV = ("spa", "funcionales")
 
-# Filtro: prefijos exactos de la lista blanca.
-PREFIJOS_PUBLICABLES = ("PASA  ", "FALLA ", "SIN CONCLUSION", "PARADA: ", "RESULTADO GLOBAL: ")
+# Filtro: prefijos exactos de la lista blanca. "MEDIDA " entra por la misma
+# lista (y así K5 de verificar_ci.py también vigila lo que llega a esas
+# líneas), pero publicar_bateria solo la deja salir con su forma cerrada.
+PREFIJOS_PUBLICABLES = ("PASA  ", "FALLA ", "SIN CONCLUSION", "PARADA: ", "RESULTADO GLOBAL: ", "MEDIDA ")
 CABECERA_SECCION = "=== "
+# Forma cerrada de las líneas MEDIDA (plan v3.1, §3.1, S3). Por qué cerrada:
+# una MEDIDA lleva números de tiempo al log público, y un prefijo libre sería
+# una vía para publicar cualquier texto (una salida de orden, un token) con
+# solo empezar por "MEDIDA ". Con nombres y claves de listas literales y
+# valores que solo pueden ser números decimales acotados, no cabe texto
+# libre. Los detectores siguen actuando por si un número coincidiera con un
+# secreto del runner (el exacto). Límite declarado: un secreto numérico corto
+# (un código TOTP de 6 cifras, por ejemplo) tiene la forma de un número y
+# pasaría la forma cerrada si una batería lo publicara; ni la forma ni el
+# detector de forma lo distinguen de un tiempo, solo el exacto si es un
+# secreto del runner. Por eso las baterías solo publican MEDIDA con
+# publicar_medida y valores calculados de tiempos y recuentos.
+# Listas escritas a mano: cada nombre y cada clave que publica una batería
+# tiene que estar aquí, o su línea sale como la del filtro (y verificar_ci.py
+# lo comprueba antes, por AST, en cada llamada a publicar_medida).
+PREFIJO_MEDIDA = "MEDIDA "
+NOMBRES_MEDIDA = (
+    # verificar_registro.py, d) tiempos: cada camino y las diferencias.
+    "registro_d_inexistente", "registro_d_cuenta", "registro_d_nuevo", "registro_d_sin_bd",
+    "registro_d_verificacion", "registro_d_diferencias",
+    # Brazo de diagnóstico (C2a, condición C de QA): el 422 enviado en dos
+    # partes con CONTROL_TIEMPO_MS entre las cabeceras y el cuerpo.
+    "registro_d_espera", "registro_d_espera_validez",
+    # Diferencias pareadas por bloque (condición B de QA).
+    "registro_d_par_inexistente_sin_bd", "registro_d_par_cuenta_sin_bd", "registro_d_par_nuevo_sin_bd",
+    "registro_d_par_inexistente_cuenta", "registro_d_par_inexistente_nuevo", "registro_d_par_cuenta_nuevo",
+    "registro_d_par_verificacion_sin_bd", "registro_d_par_espera_sin_bd",
+    # Peticiones de la batería a la regla registro del limitador, y su límite.
+    "registro_cupo",
+    # verificar_personal.py, d) tiempos: cada camino y las diferencias.
+    "personal_d_inexistente", "personal_d_erronea", "personal_d_en_espera", "personal_d_sin_hash",
+    "personal_d_inexistente_2", "personal_d_diferencias",
+    "personal_d_par_inexistente_erronea", "personal_d_par_inexistente_sin_hash",
+    "personal_d_par_inexistente_2_en_espera",
+    # verificar_personal.py, n) mamparo: los ms de los ocupantes y de las pruebas.
+    "personal_n_ocupantes", "personal_n_pruebas",
+)
+CLAVES_MEDIDA = (
+    "mediana", "riq", "n", "ic_inf", "ic_sup",
+    "peticiones", "limite", "respuestas_422", "excluidas",
+    "inexistente_sin_bd", "cuenta_sin_bd", "nuevo_sin_bd", "verificacion_sin_bd",
+    "inexistente_cuenta", "inexistente_nuevo", "cuenta_nuevo",
+    "inexistente_sin_hash", "inexistente_erronea", "inexistente_2_en_espera",
+    "ocupante_1", "ocupante_2", "ocupante_3", "ocupante_4",
+    "prueba_1", "prueba_2", "prueba_3", "prueba_4",
+)
+# Decimal con signo opcional, acotado a lo que de verdad se publica (S1 de
+# seguridad): hasta 7 cifras enteras y hasta 3 decimales. Caben los ms con 3
+# decimales (hasta casi 10 000 s), n y los recuentos de peticiones; una semilla
+# de C2b tendrá que caber también o cambiar este literal con su porqué. Ni
+# exponente, ni nan, ni inf, ni ".5". La cota quita sitio a un valor largo con
+# forma de secreto aunque sea solo de cifras.
+NUMERO_MEDIDA = r"[+-]?[0-9]{1,7}(?:\.[0-9]{1,3})?"
+PATRON_MEDIDA = re.compile(
+    "MEDIDA (?:" + "|".join(re.escape(nombre) for nombre in NOMBRES_MEDIDA) + ")"
+    + "(?: (?:" + "|".join(re.escape(clave) for clave in CLAVES_MEDIDA) + ")=" + NUMERO_MEDIDA + ")+")
 CABECERA_ERROR = "ERROR INESPERADO:"
 # La línea fija del filtro. "linea {n}" es el índice entre las líneas
 # publicables y cuenta desde 0 (el enumerate de publicar_bateria): la primera
@@ -98,10 +167,13 @@ PREFIJO_DIGEST = "sha256:"
 # Cualquier otro motivo se publica como MOTIVO_FUERA: así un motivo que lleve
 # texto de la línea (un cambio en detector_forma) nunca llega al log. El
 # detector exacto no tiene motivo propio y sale siempre como MOTIVO_FUERA: su
-# valor es un secreto del runner y no se dice nada de él.
+# valor es un secreto del runner y no se dice nada de él. El último motivo es
+# el de una MEDIDA fuera de su forma cerrada (C2a): dice qué comprobación
+# saltó y nada de la línea.
 MOTIVOS_FILTRO = ("otpauth://", "secret=", "token_invitacion=", "-----BEGIN", "hex de 64 fuera de sha256:",
-                  "base64url de 43 o mas", "base32 de 32 o mas")
+                  "base64url de 43 o mas", "base32 de 32 o mas", "MEDIDA fuera de la forma cerrada")
 MOTIVO_FUERA = "fuera del conjunto"
+MOTIVO_MEDIDA = "MEDIDA fuera de la forma cerrada"
 
 # Resultado de una batería: código 0 y esta última línea, exacta.
 ULTIMA_LINEA_OK = b"RESULTADO GLOBAL: OK"
@@ -381,16 +453,106 @@ def linea_filtro(nombre, detector, motivo, indice):
     return LINEA_FILTRO.format(nombre=nombre, detector=detector, motivo=publicable, n=indice)
 
 
+# ---------------------------------------------------------------------------
+# Funciones MEDIDA de las baterías (C2a). Esta es la copia de referencia: la
+# prueba la autoprueba de este fichero (sin Docker) y verificar_ci.py exige
+# que la copia de cada batería sea igual por AST. Las baterías no pueden
+# importarla (corren con -I y solo usan la biblioteca estándar), por eso se
+# copia y se vigila la copia en vez de compartir un módulo.
+# ---------------------------------------------------------------------------
+
+def publicar_medida(nombre, valores):
+    """Una línea MEDIDA (plan v3.1, §3.1, C2a) con los datos de tiempo que
+    solo iban en líneas sangradas. El filtro solo la publica con su forma
+    cerrada: nombre y cada clave de NOMBRES_MEDIDA y CLAVES_MEDIDA, y cada
+    valor un número (enteros tal cual, reales con 3 decimales). Un valor que
+    falta (None) o no es finito (inf, nan) se salta (S2 de seguridad): con él
+    la línea no casaría con la forma y el filtro taparía la batería entera.
+    La clave saltada se anota en una línea sangrada, que no se publica, para
+    que no pase en silencio. Sin ningún par no hay línea MEDIDA: la forma
+    exige al menos uno. No decide nada: ningún oráculo la lee."""
+    pares = []
+    for clave, valor in valores.items():
+        if valor is None:
+            p(f"   MEDIDA {nombre}: sin {clave} (sin valor)")
+        elif isinstance(valor, float) and not math.isfinite(valor):
+            p(f"   MEDIDA {nombre}: sin {clave} (valor no finito)")
+        elif isinstance(valor, int):
+            pares.append(f"{clave}={valor}")
+        else:
+            pares.append(f"{clave}={valor:.3f}")
+    if pares:
+        p(f"MEDIDA {nombre} " + " ".join(pares))
+
+
+def resumen_muestras(muestras):
+    """Mediana, rango intercuartílico y n de unas muestras en ms. Cuartiles
+    de statistics.quantiles con method="inclusive" y riq = Q3 - Q1. La
+    mediana necesita una muestra y el rango dos: sin ellas, el valor es None
+    y publicar_medida lo anota sin publicarlo."""
+    resumen = {"mediana": None, "riq": None, "n": len(muestras)}
+    if muestras:
+        resumen["mediana"] = statistics.median(muestras)
+    if len(muestras) >= 2:
+        cuartiles = statistics.quantiles(muestras, n=4, method="inclusive")
+        resumen["riq"] = cuartiles[2] - cuartiles[0]
+    return resumen
+
+
+def intervalo_mediana(muestras):
+    """Intervalo de confianza de la mediana, al 95 % o más, por estadísticos
+    de orden y sin supuesto de distribución (binomial): con las muestras
+    ordenadas x(1) <= ... <= x(n), es [x(k), x(n-k+1)] con el k mayor tal que
+    P(B <= k-1) <= 0,025, B ~ Binomial(n, 1/2). La cuenta es exacta, en
+    enteros: P(B <= i) <= 1/40 equivale a 40 * suma(comb(n, j), j <= i) <=
+    2**n. Con menos de 6 muestras no existe (P(B <= 0) = 1/2**n pasa de
+    0,025) y devuelve None. Supone muestras independientes."""
+    ordenadas = sorted(muestras)
+    n = len(ordenadas)
+    k = 0
+    acumulada = 0
+    for i in range(n + 1):
+        acumulada += math.comb(n, i)
+        if acumulada * 40 > 2 ** n:
+            break
+        k = i + 1
+    if k == 0:
+        return None
+    return ordenadas[k - 1], ordenadas[n - k]
+
+
+def resumen_pareado(diferencias):
+    """Resumen de unas diferencias pareadas (condición B de QA): el de
+    resumen_muestras y los dos extremos del intervalo de la mediana (None si
+    no hay muestras suficientes)."""
+    resumen = resumen_muestras(diferencias)
+    intervalo = intervalo_mediana(diferencias)
+    resumen["ic_inf"] = intervalo[0] if intervalo else None
+    resumen["ic_sup"] = intervalo[1] if intervalo else None
+    return resumen
+
+
+def medida_cerrada(linea):
+    """La línea MEDIDA entera casa con PATRON_MEDIDA. fullmatch y no match:
+    con match bastaría un comienzo válido y detrás podría ir cualquier
+    texto."""
+    return PATRON_MEDIDA.fullmatch(linea) is not None
+
+
 def publicar_bateria(nombre, publicables, formas):
     """Lo que se imprime de una batería. Si un detector salta en cualquier
-    línea, nada de la batería: solo la línea fija del filtro, con el detector,
-    el motivo cerrado y el índice de la primera línea que lo hizo saltar."""
+    línea, o una MEDIDA no tiene su forma cerrada, nada de la batería: solo
+    la línea fija del filtro, con el detector, el motivo cerrado y el índice
+    de la primera línea que lo hizo saltar. Una MEDIDA pasa por los dos
+    detectores igual que las demás líneas, antes que por su forma."""
     for indice, linea in enumerate(publicables):
         if detector_exacto(linea, formas):
             return [linea_filtro(nombre, "exacto", None, indice)], True
         motivo = detector_forma(linea)
         if motivo is not None:
             return [linea_filtro(nombre, "forma", motivo, indice)], True
+        if linea.startswith(PREFIJO_MEDIDA) and not medida_cerrada(linea):
+            return [linea_filtro(nombre, "forma", MOTIVO_MEDIDA, indice)], True
     return list(publicables), False
 
 
@@ -1056,6 +1218,126 @@ def autoprueba():
         negativo(publicar_bateria("prueba", [linea_forma], sin_formas)
                  == ([f"SIN CONCLUSION filtro: posible secreto en la salida de prueba (forma: {motivo}, linea 0)"],
                      True), control_limpia, f"filtro: el motivo {motivo} se publica tal cual")
+
+    # -- MEDIDA con forma cerrada (plan v3.1, §3.1, C2a) --------------------
+    # Control positivo: una MEDIDA válida (con un número negativo y un entero)
+    # pasa por filtrar y por publicar_bateria y sale intacta, sin su línea
+    # sangrada. Si el control falla, cada negativo de abajo es SIN CONCLUSION:
+    # una forma que lo rechazara todo los daría por buenos sin probar nada.
+    valida = "MEDIDA registro_d_diferencias inexistente_sin_bd=-0.250 cuenta_nuevo=0.125"
+    valida_n = "MEDIDA registro_d_inexistente mediana=12.345 riq=0.500 n=40"
+    control_medida = (filtrar(f"PASA  x\n{valida}\n   medianas en ms: x=1.00\n{valida_n}\n".encode())
+                      == ["PASA  x", valida, valida_n]
+                      and publicar_bateria("prueba", ["PASA  x", valida, valida_n], sin_formas)
+                      == (["PASA  x", valida, valida_n], False))
+    caso(control_medida, "medida: una MEDIDA valida se publica intacta y su linea sangrada no")
+    linea_medida = ("SIN CONCLUSION filtro: posible secreto en la salida de prueba "
+                    "(forma: MEDIDA fuera de la forma cerrada, linea 1)")
+    for linea_mala, texto in (
+            ("MEDIDA el registro tarda poco", "una MEDIDA con texto libre da la linea del filtro"),
+            ("MEDIDA registro_z mediana=1.0", "una MEDIDA con un nombre fuera de la lista da la linea del filtro"),
+            ("MEDIDA registro_d_inexistente media=1.0",
+             "una MEDIDA con una clave fuera de la lista da la linea del filtro"),
+            ("MEDIDA registro_d_inexistente mediana=1.0 y mas texto",
+             "una MEDIDA valida seguida de texto libre da la linea del filtro (fullmatch)"),
+            ("MEDIDA registro_d_inexistente", "una MEDIDA sin ningun par da la linea del filtro"),
+            ("MEDIDA registro_d_inexistente mediana=nan", "una MEDIDA con nan da la linea del filtro"),
+            ("MEDIDA registro_d_inexistente mediana=1e3", "una MEDIDA con exponente da la linea del filtro"),
+            ("MEDIDA registro_d_inexistente mediana=1.0 ", "una MEDIDA con un espacio final da la linea del filtro"),
+            # S1: la cota del número. 7 cifras enteras y 3 decimales caben
+            # (el control valido_cota de abajo); 8 cifras o 4 decimales no.
+            ("MEDIDA registro_d_inexistente n=12345678", "una MEDIDA con 8 cifras enteras da la linea del filtro"),
+            ("MEDIDA registro_d_inexistente mediana=1.2345",
+             "una MEDIDA con 4 decimales da la linea del filtro")):
+        negativo(publicar_bateria("prueba", ["PASA  x", linea_mala], sin_formas) == ([linea_medida], True),
+                 control_medida, f"medida: {texto}")
+    valido_cota = "MEDIDA registro_d_inexistente mediana=-1234567.891 n=1234567"
+    caso(publicar_bateria("prueba", [valido_cota], sin_formas) == ([valido_cota], False),
+         "medida: 7 cifras enteras y 3 decimales caben en la forma cerrada")
+    # Un token de 43 caracteres generado aquí, nunca leído del PC ni impreso:
+    # como texto libre lo para el detector de forma antes que la forma cerrada.
+    token_medida = secrets.token_urlsafe(32)
+    lineas_tm, _ = publicar_bateria("prueba", ["PASA  x", f"MEDIDA registro_d_inexistente {token_medida}"],
+                                    sin_formas)
+    negativo(lineas_tm == [("SIN CONCLUSION filtro: posible secreto en la salida de prueba "
+                            "(forma: base64url de 43 o mas, linea 1)")]
+             and not any(token_medida in linea for linea in lineas_tm), control_medida,
+             "medida: una MEDIDA con un token de 43 caracteres da la linea del filtro, sin el token")
+    # Un número de 43 cifras: con la cota ya no tiene la forma cerrada, pero
+    # lo para antes el detector de forma, que actúa primero.
+    negativo(publicar_bateria("prueba", ["PASA  x", "MEDIDA registro_d_inexistente n=" + "1234567890" * 4 + "123"],
+                              sin_formas)
+             == ([("SIN CONCLUSION filtro: posible secreto en la salida de prueba "
+                   "(forma: base64url de 43 o mas, linea 1)")], True), control_medida,
+             "medida: una MEDIDA con un numero de 43 cifras la para el detector de forma")
+    # El detector exacto sobre una MEDIDA con forma cerrada: un secreto
+    # sintético con forma de número (7 cifras, punto y 3 cifras: 11
+    # caracteres, porque el exacto ignora los valores de menos de 8), que el de
+    # forma no ve. Es el caso que demuestra que la MEDIDA pasa por los
+    # detectores (lo rompe el mutante "MEDIDA sin detectores"). Su control: la
+    # línea tiene la forma cerrada y la misma MEDIDA con otro número sale
+    # intacta con las mismas formas.
+    with tempfile.TemporaryDirectory() as temporal:
+        directorio = pathlib.Path(temporal) / "secrets"
+        directorio.mkdir()
+        cifras = ("".join(secrets.choice("0123456789") for _ in range(7)) + "."
+                  + "".join(secrets.choice("0123456789") for _ in range(3)))
+        (directorio / "sintetico.txt").write_text(cifras, encoding="ascii")
+        formas_cifras = leer_secretos(directorio)
+        otra = "MEDIDA registro_d_inexistente n=7"
+        control_cifras = (control_medida and detector_forma(f"MEDIDA registro_d_inexistente n={cifras}") is None
+                          and medida_cerrada(f"MEDIDA registro_d_inexistente n={cifras}")
+                          and publicar_bateria("prueba", ["PASA  x", otra], formas_cifras)
+                          == (["PASA  x", otra], False))
+        negativo(publicar_bateria("prueba", ["PASA  x", f"MEDIDA registro_d_inexistente n={cifras}"], formas_cifras)
+                 == ([("SIN CONCLUSION filtro: posible secreto en la salida de prueba "
+                       "(exacto: fuera del conjunto, linea 1)")], True), control_cifras,
+                 "medida: una MEDIDA con forma cerrada y un secreto con forma de numero la para el detector exacto")
+
+    # -- Funciones MEDIDA de las baterías: copia de referencia (C2a) --------
+    # publicar_medida (S2): un valor no finito o que falta no llega a la línea
+    # MEDIDA y queda anotado en una sangrada. Control: con valores finitos sale
+    # la línea literal y pasa el filtro.
+    def salida_de(valores):
+        capturada = io.StringIO()
+        with contextlib.redirect_stdout(capturada):
+            publicar_medida("registro_d_inexistente", valores)
+        return capturada.getvalue().splitlines()
+
+    control_publicar = salida_de({"mediana": 1.5, "n": 3}) == ["MEDIDA registro_d_inexistente mediana=1.500 n=3"]
+    caso(control_publicar and publicar_bateria("prueba", salida_de({"mediana": 1.5, "n": 3}), sin_formas)[1] is False,
+         "medida: publicar_medida da la linea literal con valores finitos y el filtro la publica")
+    negativo(salida_de({"mediana": 1.5, "riq": float("inf"), "ic_inf": float("nan"), "ic_sup": None, "n": 3})
+             == ["   MEDIDA registro_d_inexistente: sin riq (valor no finito)",
+                 "   MEDIDA registro_d_inexistente: sin ic_inf (valor no finito)",
+                 "   MEDIDA registro_d_inexistente: sin ic_sup (sin valor)",
+                 "MEDIDA registro_d_inexistente mediana=1.500 n=3"], control_publicar,
+             "medida: publicar_medida salta inf, nan y None y los anota en lineas sangradas")
+    negativo(salida_de({"mediana": None}) == ["   MEDIDA registro_d_inexistente: sin mediana (sin valor)"],
+             control_publicar, "medida: publicar_medida sin ningun par no imprime ninguna linea MEDIDA")
+    # resumen_muestras: cuartiles "inclusive" de [1, 2, 3, 4]: Q1 = 1,75 y
+    # Q3 = 3,25, así que riq = 1,5; mediana 2,5. Literales escritos a mano.
+    caso(resumen_muestras([4.0, 1.0, 3.0, 2.0]) == {"mediana": 2.5, "riq": 1.5, "n": 4},
+         "medida: resumen_muestras da mediana 2.5, riq 1.5 (inclusive) y n 4 con [1, 2, 3, 4]")
+    caso(resumen_muestras([]) == {"mediana": None, "riq": None, "n": 0}
+         and resumen_muestras([7.0]) == {"mediana": 7.0, "riq": None, "n": 1},
+         "medida: resumen_muestras sin muestras o con una deja None donde no hay valor")
+    # intervalo_mediana: los rangos de la tabla binomial al 95 % (escritos a
+    # mano, no derivados del código): n = 6 -> (1, 6); n = 10 -> (2, 9);
+    # n = 20 -> (6, 15); n = 40 -> (14, 27); n = 5 -> no hay intervalo.
+    # Con las muestras 1..n, el valor de cada rango es el propio rango.
+    control_ic = intervalo_mediana([6, 5, 4, 3, 2, 1]) == (1, 6)
+    caso(control_ic, "medida: intervalo de la mediana con n = 6 es [x(1), x(6)]")
+    for n_ic, esperado_ic in ((10, (2, 9)), (20, (6, 15)), (40, (14, 27))):
+        negativo(intervalo_mediana(list(range(n_ic, 0, -1))) == esperado_ic, control_ic,
+                 f"medida: intervalo de la mediana con n = {n_ic} es {esperado_ic}")
+    negativo(intervalo_mediana([1, 2, 3, 4, 5]) is None, control_ic,
+             "medida: con n = 5 no hay intervalo de la mediana al 95 %")
+    negativo(intervalo_mediana([3, 1, 4, 1, 5, 9, 2, 6, 5, 3]) == (1, 6), control_ic,
+             "medida: intervalo de la mediana con datos desordenados y repetidos (n = 10) es (1, 6)")
+    caso(resumen_pareado([-1.0, 0.0, 1.0, 2.0, 3.0, 4.0])
+         == {"mediana": 1.5, "riq": 2.5, "n": 6, "ic_inf": -1.0, "ic_sup": 4.0},
+         "medida: resumen_pareado junta mediana, riq, n y los extremos del intervalo")
 
     # -- Detector exacto, con secretos sintéticos de la autoprueba ---------
     with tempfile.TemporaryDirectory() as temporal:
