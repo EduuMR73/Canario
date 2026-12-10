@@ -1,0 +1,166 @@
+=== commit: 40e1b8869adb5cd9971abd3e85224dea38daf9e3
+   git status --porcelain vacio al arrancar; sin ignorados en app/ ni ficheros ocultos a git status
+PASA  app/personal.py usa Argon2id m=19456 KiB, t=2, p=1, hash_len=32, salt_len=16 y HASHES_SIMULTANEOS = 2 (literales)
+=== CPU: nucleos de la VM: [[0, 1], [2, 3], [4, 5], [6, 7], [8, 9], [10, 11], [12, 13], [14, 15]]; Canario en [2, 4] (nucleos [[2, 3], [4, 5]]); k6 en [6, 8, 10, 12]
+   PostgreSQL con log_checkpoints=on y log_autovacuum_min_duration=0 (solo en el override de estres): cambia el logging del sistema medido; sus lineas entran en la tabla por ventana
+=== l2: tasas {'inundacion': 153.06, 'login_pico': 102.04, 'login_base': 10.2}; tiempo estimado (peor caso) 11.2 min la repeticion 1 y 11.2 min las siguientes, 0.6 h en total
+PASA  app/personal.py usa Argon2id m=19456 KiB, t=2, p=1, hash_len=32, salt_len=16 y HASHES_SIMULTANEOS = 2 (literales)
+=== arranque de la pila (api, caddy)
+up -d --build --wait api caddy -> codigo 0
+PASA  la API usa los limites esperados y el log lo dice con la linea entera ('INFO canario.arranque: LIMITES (configurados): acceso=1000000/300 cuenta=1000000/60 denuncia=1000000/3600 destinatario=1000000/900 destinatario_dia=1000000/86400 mensajes=1000000/3600 otras=1000000/60 registro=1000000/3600 seguimiento=1000000/60')
+PASA  la API recien arrancada tiene RestartCount 0 (vale '0')
+PASA  todos los contenedores de Canario estan en el cpuset 2,4 ({'api': '2,4', 'caddy': '2,4', 'postgres': '2,4', 'redis': '2,4'})
+   repeticion 1: imagenes de referencia, api sha256:aea5ed54950af06946eb83290201044f97c73dc680bb115ec36d2ce65c2644b5 y caddy sha256:9e3454a5908a97c470bd851f0af417cf361dc23fbb423dcc35dcec5807268f09
+PASA  PostgreSQL arranca con log_checkpoints=on log_autovacuum_min_duration=0 (docker inspect, Args)
+=== control positivo inicial
+   PASA  limites del cgroup del control {'memory.max': '67108864', 'memory.swap.max': '67108864'}, esperados ('67108864', '67108864')
+   PASA  11 muestras crecientes en la primera encarnacion (minimo 5)
+   PASA  swap.current maximo 67108864 B (debe ser mayor que 0)
+   PASA  2 die con codigo 137 (esperados 2)
+   PASA  2 start (esperados 2: el inicial y el reinicio)
+   PASA  2 encarnaciones de cgroup (minimo 2)
+   PASA  la segunda encarnacion tiene inode nuevo y los contadores a 0
+   PASA  el contador oom del cgroup padre sube 2 veces durante el control (minimo 2). Informacion, no oraculo: oom_kill del hijo visto por encarnacion [False, True]; 2 eventos oom de Docker
+   empresas de la repeticion 1: A (atacada) y B (la del denunciante) dadas de alta
+   5 escenarios, memoria estimada de k6 3829 MiB de 4096 MiB
+   lector canario_estres_lector_2: cgroups {'api': ['/sys/fs/cgroup/docker/8ec19e4fa0823fbc4d509e648a6216f6d641f5110c138153608d6a8d63060a09'], 'caddy': ['/sys/fs/cgroup/docker/0e1811a405ada24f0689b82a4d94ae950f0dddadb2d82ae5f4ca5bb686f55e95'], 'postgres': ['/sys/fs/cgroup/docker/9591d02d6a6a72392f9ac101f95a53f1d135668fcb538281f641d89c69b6150a'], 'redis': ['/sys/fs/cgroup/docker/80756dd96b8289110503e7ac174aa14f9ea3d7991f7c2720b40b1de4658b233b']}; limites de la API {'memory.max': '268435456', 'memory.swap.max': '268435456'}
+   memoria base de la API: 52.9 MiB (anon + swap - swapcached)
+=== analisis de la repeticion 1 (l2)
+   CPU por contenedor (media/maxima, % de una CPU): api 55/167, caddy 5/28, k6 9/75, postgres 6/20, redis 1/7
+   victimas (BASE -> INUNDACION; veredicto B1):
+      denuncia BASE: n=600 p50/p95/p99 9/18/24 ms errores=0 estados={201: 600}
+      denuncia INUNDACION: n=600 p50/p95/p99 24/46/93 ms errores=0 estados={201: 600} descartes con aviso 0 -> PASA []
+      denuncia RECUPERACION (sin los primeros 20 s): n=500 p50/p95/p99 20/39/49 ms errores=0 estados={201: 500}
+      seguimiento BASE: n=600 p50/p95/p99 5/7/8 ms errores=0 estados={404: 600}
+      seguimiento INUNDACION: n=601 p50/p95/p99 18/37/95 ms errores=0 estados={404: 601} descartes con aviso 0 -> PASA []
+      seguimiento RECUPERACION (sin los primeros 20 s): n=499 p50/p95/p99 10/21/31 ms errores=0 estados={404: 499}
+      web_seguimiento BASE: n=600 p50/p95/p99 3/5/6 ms errores=0 estados={200: 600}
+      web_seguimiento INUNDACION: n=601 p50/p95/p99 14/33/84 ms errores=0 estados={200: 601} descartes con aviso 0 -> PASA []
+      web_seguimiento RECUPERACION (sin los primeros 20 s): n=500 p50/p95/p99 7/15/21 ms errores=0 estados={200: 500}
+   login inundado: INUNDACION: n=18368 p50/p95/p99 2011/2053/2075 ms errores=0 estados={401: 6162, 503: 12206} 503=12206 servida 153.1/s descartes con aviso 0; el ataque existe (B2): True
+   espera prevista de las victimas: 560 / 102,04 = 5.5 s y 560 / 73 (servida en L1) = 7.7 s
+   sonda_salud p95 por fase (si suben las dos sondas: CPU, bucle o GIL; solo web_seguimiento: hilos): cal 3 ms, base 3 ms, carga 12 ms, recup 7 ms
+   senales del log en cal: login_fallido=6
+   senales del log en base: login_fallido=61
+   senales del log en carga: hashes_saturados=3, login_fallido=6106
+   senales del log en recup: login_fallido=187
+   saturacion del hash en base: n en [0; 1309]
+   saturacion del hash en carga: n en [6167; 12222]
+   saturacion del hash en recup: n en [0; 4748]
+   sonda del login de B (informacion, fuera de k6, 1 cada 5 s): respuestas por fase cal/base/carga/recup 6/24/24/24; INUNDACION n=24 503=16 (67%) 401=8 estado 0=0 otros={} omitidas=0 (por fase: ninguna) abandonadas=0; tras el fin de k6: 0 respuestas, fin de la sonda 11:37:46 UTC; admitidas (401) 8/24 = 0,33 frente a c/lambda = 66/153,06 = 0,43 (c de threat-model l.705, literal); 503 del login de A en k6: 66.5%
+   informacion (H14, uno a uno): 12222 respuestas 503 (k6 12206, sonda 16) y 0 lineas uno a uno en el log de la API: 0 emparejadas con rutas sin hash, 0 con rutas de hash (k), 12222 503 sin linea, 0 lineas sin 503 (u)
+   informacion (H14, hash): seguros 12220, ambiguos 2, n 12222 (admisiones 3, resumenes 3, perdidos 0, caidos 0, anomalas 0, internos 0; n es cota inferior en 0 ventanas): 12220 <= 12222 <= 12222 cuadra; ventanas que no cuadran: ninguna; 0 503 de hash en menos de 2,0 s; n fuera de la carga 0
+   memoria de la API en toda la ejecucion de k6 (informativo, PASA por muestreo a 4 Hz): maximo 116826112 B <= 167772160 B; retenido estable: sin margen
+   reloj de fases (H15): la carga empieza 0.03 s despues de lo programado
+   repeticion 1, l2: PASA
+   repeticion 1, M1 (informacion): no aplica (sin FALLA) (CPU media de la API en la INUNDACION 158 %; l2 PASA)
+down -v entre repeticiones -> codigo 0
+=== arranque de la pila (api, caddy)
+up -d --no-build --wait api caddy -> codigo 0
+PASA  la API usa los limites esperados y el log lo dice con la linea entera ('INFO canario.arranque: LIMITES (configurados): acceso=1000000/300 cuenta=1000000/60 denuncia=1000000/3600 destinatario=1000000/900 destinatario_dia=1000000/86400 mensajes=1000000/3600 otras=1000000/60 registro=1000000/3600 seguimiento=1000000/60')
+PASA  la API recien arrancada tiene RestartCount 0 (vale '0')
+PASA  todos los contenedores de Canario estan en el cpuset 2,4 ({'api': '2,4', 'caddy': '2,4', 'postgres': '2,4', 'redis': '2,4'})
+PASA  repeticion 2: misma imagen que la repeticion 1 en api (sha256:aea5ed54950af06946eb83290201044f97c73dc680bb115ec36d2ce65c2644b5) y caddy (sha256:9e3454a5908a97c470bd851f0af417cf361dc23fbb423dcc35dcec5807268f09)
+PASA  PostgreSQL arranca con log_checkpoints=on log_autovacuum_min_duration=0 (docker inspect, Args)
+   empresas de la repeticion 2: A (atacada) y B (la del denunciante) dadas de alta
+   5 escenarios, memoria estimada de k6 3829 MiB de 4096 MiB
+   lector canario_estres_lector_3: cgroups {'api': ['/sys/fs/cgroup/docker/ff6e90d55ce2699dbb7e4c3536a298b04b9261849dd2b2dcd75249b1dba3f5a6'], 'caddy': ['/sys/fs/cgroup/docker/d876d40d22dfb55348405f178669d31a6cd78789d14787ccca200d3838f30228'], 'postgres': ['/sys/fs/cgroup/docker/37043b29ba1b3ce18c9110fc29facf92d469627a1cdb52ef7c11ec757aeb3135'], 'redis': ['/sys/fs/cgroup/docker/f14e1098802c03772f8d92d89d28e14e26dd742b149681bf77d19ee6ade6f399']}; limites de la API {'memory.max': '268435456', 'memory.swap.max': '268435456'}
+   memoria base de la API: 52.9 MiB (anon + swap - swapcached)
+=== analisis de la repeticion 2 (l2)
+   CPU por contenedor (media/maxima, % de una CPU): api 51/155, caddy 8/48, k6 12/83, postgres 6/20, redis 2/9
+   victimas (BASE -> INUNDACION; veredicto B1):
+      denuncia BASE: n=601 p50/p95/p99 20/28/35 ms errores=0 estados={201: 601}
+      denuncia INUNDACION: n=600 p50/p95/p99 80/293/461 ms errores=6 estados={201: 594, 503: 6} descartes con aviso 0 -> FALLA ['p95 293 ms degradado frente a 28 ms o por encima del SLO de 1000 ms', 'errores 1.00%']
+      denuncia RECUPERACION (sin los primeros 20 s): n=500 p50/p95/p99 19/28/42 ms errores=0 estados={201: 500}
+      seguimiento BASE: n=601 p50/p95/p99 11/17/21 ms errores=0 estados={404: 601}
+      seguimiento INUNDACION: n=600 p50/p95/p99 59/263/468 ms errores=4 estados={404: 596, 503: 4} descartes con aviso 0 -> FALLA ['p95 263 ms degradado frente a 17 ms o por encima del SLO de 500 ms']
+      seguimiento RECUPERACION (sin los primeros 20 s): n=500 p50/p95/p99 11/18/22 ms errores=0 estados={404: 500}
+      web_seguimiento BASE: n=601 p50/p95/p99 8/13/17 ms errores=0 estados={200: 601}
+      web_seguimiento INUNDACION: n=600 p50/p95/p99 47/249/482 ms errores=6 estados={200: 594, 503: 6} descartes con aviso 0 -> FALLA ['p95 249 ms degradado frente a 13 ms o por encima del SLO de 300 ms', 'errores 1.00%']
+      web_seguimiento RECUPERACION (sin los primeros 20 s): n=500 p50/p95/p99 8/12/16 ms errores=0 estados={200: 500}
+   login inundado: INUNDACION: n=18368 p50/p95/p99 2045/2214/2364 ms errores=0 estados={401: 2214, 503: 16154} 503=16154 servida 153.1/s descartes con aviso 0; el ataque existe (B2): True
+   espera prevista de las victimas: 560 / 102,04 = 5.5 s y 560 / 73 (servida en L1) = 7.7 s
+   sonda_salud p95 por fase (si suben las dos sondas: CPU, bucle o GIL; solo web_seguimiento: hilos): cal 12 ms, base 6 ms, carga 141 ms, recup 7 ms
+   senales del log en cal: login_fallido=6
+   senales del log en base: login_fallido=36
+   senales del log en carga: hashes_saturados=3, limitador_no_disponible=155 {'ConnectionError': 118, 'TimeoutError': 37}, login_fallido=2184
+   senales del log en recup: login_fallido=109
+   saturacion del hash en base: n en [0; 1956]
+   saturacion del hash en carga: n en [8118; 16037]
+   saturacion del hash en recup: n en [0; 5965]
+   sonda del login de B (informacion, fuera de k6, 1 cada 5 s): respuestas por fase cal/base/carga/recup 6/24/24/24; INUNDACION n=24 503=22 (92%) 401=2 estado 0=0 otros={} omitidas=0 (por fase: ninguna) abandonadas=0; tras el fin de k6: 0 respuestas, fin de la sonda 11:45:45 UTC; admitidas (401) 2/24 = 0,08 frente a c/lambda = 66/153,06 = 0,43 (c de threat-model l.705, literal); 503 del login de A en k6: 87.9%
+   informacion (H14, uno a uno): 16192 respuestas 503 (k6 16170, sonda 22) y 155 lineas uno a uno en el log de la API: 16 emparejadas con rutas sin hash, 139 con rutas de hash (k), 16037 503 sin linea, 0 lineas sin 503 (u)
+   informacion (H14, hash): seguros 15886, ambiguos 8, n 16037 (admisiones 3, resumenes 3, perdidos 0, caidos 0, anomalas 0, internos 0; n es cota inferior en 0 ventanas): 15886 <= 16037 <= 15894 NO CUADRA; ventanas que no cuadran: 11:43 seguros 5822 ambiguos 4 n 5965; 143 503 de hash en menos de 2,0 s; n fuera de la carga 0
+   memoria de la API en toda la ejecucion de k6 (informativo, PASA por muestreo a 4 Hz): maximo 118722560 B <= 167772160 B; retenido estable: sin margen
+   reloj de fases (H15): la carga empieza 0.01 s despues de lo programado
+   repeticion 2, l2: FALLA
+   repeticion 2, M1 (informacion): sin hallazgo de CPU (CPU media de la API en la INUNDACION 140 %; l2 FALLA)
+down -v entre repeticiones -> codigo 0
+=== arranque de la pila (api, caddy)
+up -d --no-build --wait api caddy -> codigo 0
+PASA  la API usa los limites esperados y el log lo dice con la linea entera ('INFO canario.arranque: LIMITES (configurados): acceso=1000000/300 cuenta=1000000/60 denuncia=1000000/3600 destinatario=1000000/900 destinatario_dia=1000000/86400 mensajes=1000000/3600 otras=1000000/60 registro=1000000/3600 seguimiento=1000000/60')
+PASA  la API recien arrancada tiene RestartCount 0 (vale '0')
+PASA  todos los contenedores de Canario estan en el cpuset 2,4 ({'api': '2,4', 'caddy': '2,4', 'postgres': '2,4', 'redis': '2,4'})
+PASA  repeticion 3: misma imagen que la repeticion 1 en api (sha256:aea5ed54950af06946eb83290201044f97c73dc680bb115ec36d2ce65c2644b5) y caddy (sha256:9e3454a5908a97c470bd851f0af417cf361dc23fbb423dcc35dcec5807268f09)
+PASA  PostgreSQL arranca con log_checkpoints=on log_autovacuum_min_duration=0 (docker inspect, Args)
+   empresas de la repeticion 3: A (atacada) y B (la del denunciante) dadas de alta
+   5 escenarios, memoria estimada de k6 3829 MiB de 4096 MiB
+   lector canario_estres_lector_4: cgroups {'api': ['/sys/fs/cgroup/docker/e5bc38cd4b1a505731de8895767ecc4de3ea8a9ec19b4cd7f3261a37bb695f7a'], 'caddy': ['/sys/fs/cgroup/docker/66e3b7b33b574b00cb0812ce70e9818841c28d747a04baf90a115b39253089d0'], 'postgres': ['/sys/fs/cgroup/docker/13a09c346a48fa17340cafdad8832f0338ff40bf9914a4c608bd850535e50ef5'], 'redis': ['/sys/fs/cgroup/docker/e1529d57d1bdcfd54f2cefb1f1bf2359e7efbde09049cc66127340fb77b5057e']}; limites de la API {'memory.max': '268435456', 'memory.swap.max': '268435456'}
+   memoria base de la API: 52.9 MiB (anon + swap - swapcached)
+=== analisis de la repeticion 3 (l2)
+   CPU por contenedor (media/maxima, % de una CPU): api 50/156, caddy 9/55, k6 12/85, postgres 6/19, redis 2/10
+   victimas (BASE -> INUNDACION; veredicto B1):
+      denuncia BASE: n=600 p50/p95/p99 23/43/55 ms errores=0 estados={201: 600}
+      denuncia INUNDACION: n=600 p50/p95/p99 106/441/669 ms errores=12 estados={201: 588, 503: 12} descartes con aviso 0 -> FALLA ['p95 441 ms degradado frente a 43 ms o por encima del SLO de 1000 ms', 'errores 2.00%']
+      denuncia RECUPERACION (sin los primeros 20 s): n=500 p50/p95/p99 20/31/35 ms errores=0 estados={201: 500}
+      seguimiento BASE: n=600 p50/p95/p99 12/22/31 ms errores=0 estados={404: 600}
+      seguimiento INUNDACION: n=600 p50/p95/p99 77/418/706 ms errores=8 estados={404: 592, 503: 8} descartes con aviso 0 -> FALLA ['p95 418 ms degradado frente a 22 ms o por encima del SLO de 500 ms', 'errores 1.33%']
+      seguimiento RECUPERACION (sin los primeros 20 s): n=500 p50/p95/p99 12/21/26 ms errores=0 estados={404: 500}
+      web_seguimiento BASE: n=600 p50/p95/p99 9/16/24 ms errores=0 estados={200: 600}
+      web_seguimiento INUNDACION: n=600 p50/p95/p99 60/399/661 ms errores=10 estados={200: 590, 503: 10} descartes con aviso 0 -> FALLA ['p95 399 ms degradado frente a 16 ms o por encima del SLO de 300 ms', 'errores 1.67%']
+      web_seguimiento RECUPERACION (sin los primeros 20 s): n=500 p50/p95/p99 9/15/20 ms errores=0 estados={200: 500}
+   login inundado: INUNDACION: n=18368 p50/p95/p99 2070/2334/2590 ms errores=0 estados={401: 1953, 503: 16415} 503=16415 servida 153.1/s descartes con aviso 0; el ataque existe (B2): True
+   espera prevista de las victimas: 560 / 102,04 = 5.5 s y 560 / 73 (servida en L1) = 7.7 s
+   sonda_salud p95 por fase (si suben las dos sondas: CPU, bucle o GIL; solo web_seguimiento: hilos): cal 6 ms, base 7 ms, carga 91 ms, recup 6 ms
+   senales del log en cal: login_fallido=6
+   senales del log en base: login_fallido=39
+   senales del log en carga: hashes_saturados=3, limitador_no_disponible=299 {'TimeoutError': 14, 'ConnectionError': 285}, login_fallido=1925
+   senales del log en recup: login_fallido=113
+   saturacion del hash en base: n en [0; 2690]
+   saturacion del hash en carga: n en [8140; 16169]
+   saturacion del hash en recup: n en [0; 5341]
+   sonda del login de B (informacion, fuera de k6, 1 cada 5 s): respuestas por fase cal/base/carga/recup 6/24/24/24; INUNDACION n=24 503=23 (96%) 401=1 estado 0=0 otros={} omitidas=0 (por fase: ninguna) abandonadas=0; tras el fin de k6: 0 respuestas, fin de la sonda 11:53:40 UTC; admitidas (401) 1/24 = 0,04 frente a c/lambda = 66/153,06 = 0,43 (c de threat-model l.705, literal); 503 del login de A en k6: 89.4%
+   informacion (H14, uno a uno): 16468 respuestas 503 (k6 16445, sonda 23) y 299 lineas uno a uno en el log de la API: 30 emparejadas con rutas sin hash, 269 con rutas de hash (k), 16169 503 sin linea, 0 lineas sin 503 (u)
+   informacion (H14, hash): seguros 15892, ambiguos 8, n 16169 (admisiones 3, resumenes 3, perdidos 0, caidos 0, anomalas 0, internos 0; n es cota inferior en 0 ventanas): 15892 <= 16169 <= 15900 cuadra solo con la incertidumbre del uno a uno (k 269, u 0, z 0 = k6 0 + sonda 0 + abandonadas 0); ventanas que no cuadran: 11:49 seguros 2689 ambiguos 0 n 2690; 11:50 seguros 7869 ambiguos 8 n 8138; 269 503 de hash en menos de 2,0 s; n fuera de la carga 0
+   memoria de la API en toda la ejecucion de k6 (informativo, PASA por muestreo a 4 Hz): maximo 119033856 B <= 167772160 B; retenido estable: sin margen
+   reloj de fases (H15): la carga empieza 0.00 s despues de lo programado
+   repeticion 3, l2: FALLA
+   repeticion 3, M1 (informacion): sin hallazgo de CPU (CPU media de la API en la INUNDACION 135 %; l2 FALLA)
+=== control positivo final
+   PASA  limites del cgroup del control {'memory.max': '67108864', 'memory.swap.max': '67108864'}, esperados ('67108864', '67108864')
+   PASA  14 muestras crecientes en la primera encarnacion (minimo 5)
+   PASA  swap.current maximo 67108864 B (debe ser mayor que 0)
+   PASA  2 die con codigo 137 (esperados 2)
+   PASA  2 start (esperados 2: el inicial y el reinicio)
+   PASA  2 encarnaciones de cgroup (minimo 2)
+   PASA  la segunda encarnacion tiene inode nuevo y los contadores a 0
+   PASA  el contador oom del cgroup padre sube 2 veces durante el control (minimo 2). Informacion, no oraculo: oom_kill del hijo visto por encarnacion [False, False]; 2 eventos oom de Docker
+   anti-fuga: PASA: ningun valor sembrado en los ficheros guardados
+=== veredicto de l2 (3 repeticiones validas, A1)
+   repeticion 1, l2: PASA
+   repeticion 2, l2: FALLA
+   repeticion 3, l2: FALLA
+   sonda del login de B (informacion, suma de 3 repeticiones con la sonda completa): INUNDACION n=72 503=61 admitidas (401) 11/72 = 0,15 frente a c/lambda = 0,43; con 24 respuestas por repeticion el error binomial es de unos 10 puntos y con 72, de unos 6
+   victima denuncia (mediana de los p95): FALLA ['p95 293 ms degradado frente a 28 ms o por encima del SLO de 1000 ms', 'errores 1.00%']
+   victima seguimiento (mediana de los p95): FALLA ['p95 263 ms degradado frente a 17 ms o por encima del SLO de 500 ms']
+   victima web_seguimiento (mediana de los p95): FALLA ['p95 249 ms degradado frente a 13 ms o por encima del SLO de 300 ms', 'errores 1.00%']
+   M1: sin hallazgo de CPU (informacion; mediana de la CPU media de la API en la INUNDACION 140 %, umbral 180 %; l2 FALLA; no cambia ningun veredicto ni la regla de parada)
+FALLA l2: FALLA
+   resultados: C:\Users\ASUS\AppData\Local\Temp\canario_estres_salida_lai61g7a\resultados.json
+=== limpieza
+down -v --rmi local -> codigo 0
+PASA  ningun contenedor, red, volumen ni imagen con prefijo canario_estres
+PASA  la prueba no ha modificado el repo (git status igual al del arranque)
+PASA  el commit no cambia durante la prueba (40e1b8869adb5cd9971abd3e85224dea38daf9e3)
+Salida (CSV y panel de k6, logs, docker stats, resultados): C:\Users\ASUS\AppData\Local\Temp\canario_estres_salida_lai61g7a
+RESULTADO GLOBAL: NO OK (hay FALLA o SIN CONCLUSION)
