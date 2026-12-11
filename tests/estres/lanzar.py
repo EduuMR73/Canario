@@ -8,6 +8,12 @@ local parada:
     python tests\\estres\\lanzar.py --l2|--pico|--l3|--l3b|--l7 --t 0.0196 [--repeticiones N] [--conservar]
     python tests\\estres\\lanzar.py --l5 [--repeticiones N] [--conservar]
     python tests\\estres\\lanzar.py --l6 [--humo] [--conservar]
+    python tests\\estres\\lanzar.py --d2 --t 0.0196 [--conservar]
+
+--d2 (diagnostico D2, "donde espera el login") levanta la pila y la carga de
+una repeticion de L2 con tests/estres/diag_hilos.py como proceso de la API
+(solo en un override del compose temporal) y emite el veredicto de la tabla
+de decision de D2 en lugar del de L2.
 
 --l5 (IP compartida), --l6 (agotar el limitador; --humo es la sonda B del
 plan v3.2) y --l7 (inundacion de /salud) usan los limites de produccion y el
@@ -466,6 +472,34 @@ SENALES = (
     ("login_fallido", re.compile(r"EVENTO login_fallido\b")),
 )
 
+# Conciliación con n (tanda 3 del bloque 1, anexo A). SENALES NO cambia: es el
+# contador de presencia de L1 y de H2 y E2 congela su regla; su
+# "hashes_saturados\b" solo casa la admisión (una línea por ventana con
+# saturación, no una por 503). Estos patrones leen además el resumen y el
+# interno, y sirven para reconstruir el n de cada ventana.
+# Prefijo laxo: toda línea que lo case y no case ninguno de los tres estrictos
+# es ANÓMALA (n=-1, fin= vacío, etapa=otra, hashes_saturados_otra). Nunca sale
+# del total en silencio, igual que lo que evita PATRON_LIMITADOR.
+PATRON_SATURACION_LAXO = re.compile(r"EVENTO hashes_saturados\w*")
+# Sin $ pegado a los campos: la cola se captura y una cola no vacía es anómala,
+# como en parsear_limitador (una línea con texto de más no desaparece).
+PATRON_ADMISION = re.compile(r"EVENTO hashes_saturados etapa=admision(.*)$")
+PATRON_RESUMEN = re.compile(r"EVENTO hashes_saturados_resumen etapa=admision n=(\d+) inicio=(\d+) fin=(\d+)"
+                            r"( parcial=1)?(.*)$")
+PATRON_INTERNO = re.compile(r"EVENTO hashes_saturados_interno etapa=interna(.*)$")
+PATRON_RESUMEN_CAIDO = re.compile(r"EVENTO resumen_saturacion_caido: (\S+)")
+# Literales escritos aquí y NO importados de la API (test_u_l6_24 vigila que el
+# lanzador no la importe): la ventana del resumen (app/personal.py:181) y el
+# plazo del mamparo del hash (app/personal.py:170). Si la API los cambiara, la
+# conciliación dejaría de cuadrar de forma visible, no en silencio.
+VENTANA_SATURACION_S = 60
+ESPERA_HASH_S = 2.0
+# Latencia del log (heurística declarada): una admisión escrita menos de 1,0 s
+# después de empezar el minuto w, cuando w no tiene resumen propio y w - 60 tiene
+# más resúmenes que admisiones, se atribuye a w - 60 (la escribió el minuto
+# anterior y llegó tarde al log). Literal, no derivado.
+LATENCIA_LOG_ADMISION_S = 1.0
+
 # error_code de k6 (documentación de k6, "Error codes", consultada el
 # 21/11/2026 en su versión latest). Literales: el análisis no los deduce.
 CODIGOS_K6 = {
@@ -543,9 +577,9 @@ def terminar_con_parada():
 
 
 def estado_git():
-    """Líneas de "git status --short -uall", o None si git no está disponible o falla."""
+    """Líneas de "git status --porcelain -uall", o None si git no está disponible o falla."""
     try:
-        r = ejecutar(["git", "-C", str(RAIZ), "status", "--short", "-uall"], timeout=60)
+        r = ejecutar(["git", "-C", str(RAIZ), "status", "--porcelain", "-uall"], timeout=60)
     except (OSError, subprocess.SubprocessError):
         return None
     if r.rc != 0:
@@ -1804,6 +1838,17 @@ def guardar_eventos(destino, eventos):
 
 ENDURECIDO = ["--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--network", "none",
               "--pids-limit", "64", "--user", USUARIO_API]
+# B3 (plan bloque 1, §4). La imagen de la API lleva las etiquetas de compose
+# (project y service=api) y todo contenedor que sale de ella las hereda. Sin
+# anularlas, `docker compose logs api` (Registro) recoge la salida del
+# contenedor en log_api.txt (con el cliente de control, cuerpos con códigos de
+# seguimiento: el anti-fuga de L5 lo detectó el 25/11/2026, E20 y 481397c en
+# docs/informe-pruebas.md:437), y `compose ps -q api` y bajar_pila lo
+# confunden con la API. Vacías, compose ya no lo trata como un servicio de la
+# pila; la clase la sigue dando canario.estres (clase_contenedor). Va en TODO
+# docker run o create con la imagen de la API, y lo vigila una guarda ast de
+# test_lanzar.py.
+SIN_ETIQUETAS_COMPOSE = ("--label", "com.docker.compose.project=", "--label", "com.docker.compose.service=")
 numeracion_lectores = itertools.count(1)
 
 
@@ -1824,8 +1869,8 @@ class Lector:
         self.err = open(destino_err, "wb")  # noqa: SIM115 - se cierra en parar()
         pares = [f"{n}={i}" for n, i in objetivos.items()]
         self.proceso = subprocess.Popen(
-            ["docker", "run", "--name", self.nombre, "--label", "canario.estres=lector", "--cgroupns", "host",
-             *ENDURECIDO, "--memory", "64m", "--cpuset-cpus", cpus, "--entrypoint", "python", imagen,
+            ["docker", "run", "--name", self.nombre, "--label", "canario.estres=lector", *SIN_ETIQUETAS_COMPOSE,
+             "--cgroupns", "host", *ENDURECIDO, "--memory", "64m", "--cpuset-cpus", cpus, "--entrypoint", "python", imagen,
              "-I", "-u", "-c", CODIGO_LECTOR, str(espera), *pares],
             stdout=subprocess.PIPE, stderr=self.err, creationflags=CREACION)
         self.hilo = threading.Thread(target=self._leer, daemon=True)
@@ -2224,6 +2269,32 @@ def leer_log(ruta):
             marca = a_epoch(f"{encaje.group(1)}.{encaje.group(2) or '0'}Z")
             lineas.append((marca, encaje.group(3)))
     return lineas
+
+
+def leer_log_api(ruta):
+    """El log de la API para la conciliación con n (H14 y cotas por fase). A
+    diferencia de leer_log (que se queda igual para L1, L6 y D2), una ausencia
+    no se confunde con un log vacío: devuelve None si el fichero no existe o no
+    se puede leer (OSError), y si no {"lineas": [(epoch, mensaje)], "sin_marca":
+    m}, donde m cuenta las líneas no vacías que no casan PATRON_MARCA (se
+    publican en vez de descartarse sin rastro). Así un log ausente da "sin
+    dato" y nunca un n = 0 que parecería una medida."""
+    if not ruta.is_file():
+        return None
+    try:
+        texto = ruta.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    lineas, sin_marca = [], 0
+    for linea in texto.splitlines():
+        if not linea.strip():
+            continue
+        encaje = PATRON_MARCA.match(linea)
+        if encaje is None:
+            sin_marca += 1
+            continue
+        lineas.append((a_epoch(f"{encaje.group(1)}.{encaje.group(2) or '0'}Z"), encaje.group(3)))
+    return {"lineas": lineas, "sin_marca": sin_marca}
 
 
 def _campo_limitador(valor, conjunto):
@@ -2693,6 +2764,11 @@ class Ejecucion:
         self.identificador = None
         self.reinicios = {}
         self.todos = []
+        # D2 (PY-6): explícito y con valor por defecto aquí, nunca con
+        # getattr(ej, "d2", False). ejecutar_modo lo fija; si alguien lo
+        # olvidara, D2 cambiaría su λ (la sonda del login de B) sin que nadie lo
+        # viera, y con el atributo declarado el olvido se ve en la revisión.
+        self.d2 = False
 
 
 def registrar_reinicios(ej):
@@ -2859,8 +2935,8 @@ def ejecutar_control(ej, etapa):
     p(f"=== control positivo {etapa}")
     nombre = f"{PREFIJO_EFIMEROS}control"
     ejecutar(["docker", "rm", "-f", nombre])
-    r = ejecutar(["docker", "create", "--name", nombre, "--label", "canario.estres=control", "--restart",
-                  "on-failure:1", "--memory", "64m", "--memory-swap", "128m", *ENDURECIDO, "--cpuset-cpus",
+    r = ejecutar(["docker", "create", "--name", nombre, "--label", "canario.estres=control", *SIN_ETIQUETAS_COMPOSE,
+                  "--restart", "on-failure:1", "--memory", "64m", "--memory-swap", "128m", *ENDURECIDO, "--cpuset-cpus",
                   ej.cpus_k6, "--entrypoint", "python", ej.imagen, "-I", "-u", "-c", CODIGO_CONTROL])
     if r.rc != 0:
         raise Parada(f"no se crea el contenedor de control: {r.err.strip()[-300:]!r}")
@@ -3501,13 +3577,17 @@ def contar_por_ip_ventana(filas, ventana_s, aceptado):
     desde 1970) y estado. Solo cuenta el estado ACEPTADO (J3: 404 en L3, 401 en
     L3b); los 503 van aparte y todo lo demás en "otros". Cada par lleva sus
     peticiones ordenadas por inicio, para el control positivo (J2), y las
-    ambiguas que cruzan su frontera inicial ("ambiguas_inicio")."""
+    ambiguas que cruzan su frontera inicial ("ambiguas_inicio").
+    "hasta_ambiguas" (B1(ii)) guarda, por cada aceptada ambigua que EMPIEZA en
+    la ventana del par, la ventana en la que termina: es el plazo b del
+    intervalo [a, b] de contadores en los que pudo caer, y lo usa
+    asignacion_factible. "peticiones" no cambia de forma (la usa control_l3)."""
     pares = {}
 
     def par(clave):
         return pares.setdefault(clave, {"aceptadas": 0, "aceptadas_ambiguas": 0, "aceptadas_ambiguas_inicio": 0,
                                         "n429": 0, "n503": 0, "otros": 0, "ambiguas": 0, "ambiguas_inicio": 0,
-                                        "peticiones": []})
+                                        "peticiones": [], "hasta_ambiguas": []})
 
     for f in filas:
         ventana, ambigua = ventana_de_peticion(f["inicio"], f["fin"], ventana_s)
@@ -3519,6 +3599,7 @@ def contar_por_ip_ventana(filas, ventana_s, aceptado):
             siguiente["ambiguas_inicio"] += 1
             if f["estado"] == aceptado:
                 siguiente["aceptadas_ambiguas_inicio"] += 1
+                p_["hasta_ambiguas"].append(math.floor(f["fin"] / ventana_s))
         if f["estado"] == aceptado:
             p_["aceptadas_ambiguas" if ambigua else "aceptadas"] += 1
         elif f["estado"] == 429:
@@ -3545,16 +3626,80 @@ def retry_after_invalidos(valores, n429, ventana_s):
     return sum(1 for v in valores if not retry_after_valido(v, ventana_s)) + max(0, n429 - len(valores))
 
 
+def asignacion_factible(no_ambiguas, ambiguas, limite):
+    """B1(ii), C1 en tres niveles. ¿Existe un reparto de las aceptadas
+    ambiguas entre los contadores en los que pudieron caer sin que ninguno
+    pase de `limite`? no_ambiguas: {ventana: aceptadas no ambiguas};
+    ambiguas: [(a, b)], la ventana de inicio y la de fin de cada aceptada
+    ambigua (pudo caer en cualquier contador de a a b). Devuelve None si hay
+    reparto, o la ventana del primer conflicto.
+
+    Es EDF (plazo más temprano primero) con un montón: en cada ventana, la
+    capacidad libre se da a las ambiguas ya nacidas de plazo más cercano. Es
+    óptimo para este problema de intervalos con capacidad (un voraz por orden
+    de lista no lo es; lo demuestra el contraejemplo de las pruebas). El
+    recorrido incluye las ventanas que solo tienen no ambiguas: sin eso,
+    ({1: 61}, [], 60) no daría conflicto. Los huecos sin nada pendiente se
+    saltan."""
+    ventanas = set(no_ambiguas) | {a for a, _ in ambiguas}
+    if not ventanas:
+        return None
+    por_nacer = sorted(ambiguas)
+    monton, i, w = [], 0, min(ventanas)
+    while True:
+        while i < len(por_nacer) and por_nacer[i][0] <= w:
+            heapq.heappush(monton, por_nacer[i][1])
+            i += 1
+        # Capacidad negativa: las no ambiguas ya pasan del límite (conflicto).
+        capacidad = limite - no_ambiguas.get(w, 0)
+        if capacidad < 0:
+            return w
+        while monton and capacidad > 0:
+            heapq.heappop(monton)
+            capacidad -= 1
+        if monton and monton[0] <= w:
+            return w
+        if monton:
+            w += 1
+            continue
+        siguientes = [x for x in no_ambiguas if x > w]
+        if i < len(por_nacer):
+            siguientes.append(por_nacer[i][0])
+        if not siguientes:
+            return None
+        w = min(siguientes)
+
+
 def veredicto_l3(pares, limite, retry_invalidos=0):
-    """Oráculo por IP y ventana (C1, E7). Devuelve (veredicto, texto).
-    FALLA: algún par con más de `limite` aceptadas NO ambiguas, o algún 429
-    sin Retry-After válido. SIN CONCLUSION: solo se pasa de `limite` contando
-    las ambiguas. PASA en otro caso."""
+    """Oráculo por IP y ventana (C1 en tres niveles, B1(ii), y E7). Devuelve
+    (veredicto, texto). En orden:
+    1. FALLA: algún par con más de `limite` aceptadas NO ambiguas.
+    2. FALLA: alguna IP sin asignación factible de sus aceptadas ambiguas
+       (asignacion_factible): pase lo que pase con ellas, algún contador
+       admitió más de `limite`.
+    3. FALLA: algún 429 sin Retry-After válido.
+    4. SIN CONCLUSION: alguna aceptada ambigua cruza dos fronteras (b >= a + 2).
+       La regla de PASA solo acredita la ambigua a la ventana a + 1
+       (aceptadas_ambiguas_inicio) y no la cubre; es conservador.
+    5. SIN CONCLUSION: solo se pasa de `limite` contando las ambiguas (la regla
+       de PASA de siempre, H11).
+    6. PASA en otro caso."""
     pasan = sorted(((c, p_["aceptadas"]) for c, p_ in pares.items() if p_["aceptadas"] > limite))
     if pasan:
         return "FALLA", f"{len(pasan)} pares IP-ventana con mas de {limite} aceptadas no ambiguas (ejemplo {pasan[0]})"
+    por_ip = {}
+    for (ip, w), p_ in pares.items():
+        no_ambiguas, ambiguas = por_ip.setdefault(ip, ({}, []))
+        no_ambiguas[w] = p_["aceptadas"]
+        ambiguas.extend((w, b) for b in p_["hasta_ambiguas"])
+    for ip in sorted(por_ip, key=str):
+        conflicto = asignacion_factible(*por_ip[ip], limite)
+        if conflicto is not None:
+            return "FALLA", f"ninguna asignacion factible de las ambiguas (IP {ip}, ventana {conflicto})"
     if retry_invalidos:
         return "FALLA", f"{retry_invalidos} respuestas 429 sin Retry-After valido"
+    if any(b >= w + 2 for (_, w), p_ in pares.items() for b in p_["hasta_ambiguas"]):
+        return "SIN CONCLUSION", "una aceptada cruza dos fronteras: la regla de PASA no la cubre"
     # Cuentan tambien las aceptadas ambiguas de la ventana anterior, que pudieron
     # caer en esta (H11), igual que control_l3 con ambiguas_inicio.
     dudosos = [c for c, p_ in pares.items()
@@ -4295,22 +4440,330 @@ def validar_ips_vistas(filas, escenario, esperadas):
     return motivos
 
 
+def emparejar_503(intervalos, marcas, tolerancia_s=2.0):
+    """El voraz de H14 que devuelve QUÉ se emparejó: (indices_503,
+    indices_lineas), los índices en el orden de las listas de ENTRADA. Cada
+    línea, por orden de marca, se empareja con el primer 503 todavía libre (por
+    inicio) cuyo intervalo [inicio, fin] la contiene con tolerancia_s de margen.
+    Se ordenan índices y no valores (sorted es estable: con dos intervalos
+    iguales gana el primero de la entrada); ordenar los valores, como hacía
+    conciliar_503, perdía el índice original y con él la pareja concreta, que
+    el uno a uno en dos pasos necesita. Pura."""
+    orden_503 = sorted(range(len(intervalos)), key=lambda i: intervalos[i])
+    orden_lineas = sorted(range(len(marcas)), key=lambda j: marcas[j])
+    usados, lineas = set(), set()
+    for j in orden_lineas:
+        t = marcas[j]
+        for i in orden_503:
+            inicio, fin = intervalos[i][0], intervalos[i][1]
+            if i not in usados and inicio - tolerancia_s <= t <= fin + tolerancia_s:
+                usados.add(i)
+                lineas.add(j)
+                break
+    return usados, lineas
+
+
 def conciliar_503(intervalos_503, marcas_eventos, tolerancia_s=2.0):
     """H14 (informativo): empareja uno a uno cada 503 de k6 con una linea EVENTO
     del log de la API por hora. Un EVENTO se empareja con el primer 503 todavia
     libre cuyo intervalo [inicio, fin] lo contiene con tolerancia_s de margen.
     intervalos_503: [(inicio, fin)]. Devuelve {"emparejados", "sin_evento"
-    (503 sin linea), "eventos_sin_503"}."""
-    libres = sorted(intervalos_503)
-    usados, emparejados = set(), 0
-    for t in sorted(marcas_eventos):
-        for i, (inicio, fin) in enumerate(libres):
-            if i not in usados and inicio - tolerancia_s <= t <= fin + tolerancia_s:
-                usados.add(i)
-                emparejados += 1
-                break
-    return {"emparejados": emparejados, "sin_evento": len(libres) - len(usados),
+    (503 sin linea), "eventos_sin_503"}. Los recuentos salen de emparejar_503
+    (D6): la salida no cambia, y las pruebas de recuentos de antes vigilan que el
+    voraz sea el mismo."""
+    usados, _ = emparejar_503(intervalos_503, marcas_eventos, tolerancia_s)
+    emparejados = len(usados)
+    return {"emparejados": emparejados, "sin_evento": len(intervalos_503) - emparejados,
             "eventos_sin_503": len(marcas_eventos) - emparejados}
+
+
+# --- conciliación con n (tanda 3 del bloque 1, anexo A) -----------------------
+# Rutas de k6 que hashean (literal): fases.js:198-203 (login_email) y
+# l3.js:287-288 (login_ataque lleva la etiqueta login_email). login_empresa NO
+# entra: es el nombre de una función de l1.js, cuya etiqueta es 'login', y L1
+# no concilia 503.
+RUTAS_HASH = ("login_email",)
+# Líneas del log que la API escribe UNA por cada 503 (el criterio es ese, no el
+# Retry-After: empresa_sin_clave no lo lleva). Sustituye a PATRON_EVENTO_503:
+# hashes_saturados sale (es una línea por ventana, no por 503). Clases, en el
+# orden en que se prueban:
+CLASES_503 = (
+    ("sin_conexion", r"SIN CONEXION: "),                              # frontera_http.py:194-205
+    ("saturacion", r"SATURACION: "),                                  # frontera_http.py:194-205
+    ("limitador_no_disponible", r"EVENTO limitador_no_disponible\b"),  # rutas_personal.py:949-952
+    ("limitador_cliente_invalido", r"EVENTO limitador_cliente_invalido\b"),  # limitador.py:659-667
+    ("empresa_sin_clave", r"EVENTO empresa_sin_clave\b"),            # personal, denuncias y web
+    ("hashes_saturados_interno", r"EVENTO hashes_saturados_interno\b"),  # personal.py:848-850
+    ("ejecutor_no_disponible", r"EVENTO ejecutor_no_disponible\b"),  # personal.py:868-871
+)
+PATRON_503_UNO_A_UNO = re.compile("|".join(f"(?:{patron})" for _, patron in CLASES_503))
+# Clases que SOLO puede emitir una ruta que hashea: salen de _tomar_hueco_hash y
+# _enviar_al_ejecutor, que solo llaman la verificación y la creación del hash.
+# empresa_sin_clave NO: la emiten también la víctima denuncia y la web
+# (rutas_denuncias.py:113-115 y :161-163, rutas_web.py:294-296 y :360-362).
+CLASES_SOLO_HASH = frozenset({"hashes_saturados_interno", "ejecutor_no_disponible"})
+
+
+def clase_503(mensaje):
+    """Nombre de la clase de una línea "una por 503", o None si la línea no es
+    de esas. Pura."""
+    for nombre, patron in CLASES_503:
+        if re.search(patron, mensaje):
+            return nombre
+    return None
+
+
+def parsear_saturacion(mensaje):
+    """(tipo, datos) de una línea de saturación del hash, o None si la línea no
+    casa el prefijo laxo ni es un resumen caído. tipo: "admision", "resumen"
+    (datos = (n, inicio, fin, parcial)), "interno", "caido" o "anomala". Una
+    línea que casa el prefijo laxo y no un estricto, o un estricto con cola o
+    con campos imposibles (inicio no alineado al minuto, fin - inicio distinto
+    de la ventana o n = 0), es anómala: no suma a n ni cuenta como admisión,
+    pero se cuenta y se publica. Pura."""
+    if PATRON_RESUMEN_CAIDO.search(mensaje):
+        return ("caido", None)
+    if not PATRON_SATURACION_LAXO.search(mensaje):
+        return None
+    encaje = PATRON_RESUMEN.search(mensaje)
+    if encaje is not None:
+        n, inicio, fin = int(encaje.group(1)), int(encaje.group(2)), int(encaje.group(3))
+        if (encaje.group(5).strip() or inicio % VENTANA_SATURACION_S != 0 or fin - inicio != VENTANA_SATURACION_S
+                or n == 0):
+            return ("anomala", None)
+        return ("resumen", (n, inicio, fin, encaje.group(4) is not None))
+    encaje = PATRON_INTERNO.search(mensaje)
+    if encaje is not None:
+        return ("interno", None) if not encaje.group(1).strip() else ("anomala", None)
+    encaje = PATRON_ADMISION.search(mensaje)
+    if encaje is not None:
+        return ("admision", None) if not encaje.group(1).strip() else ("anomala", None)
+    return ("anomala", None)
+
+
+def ventanas_saturacion(lineas):
+    """n de saturación del hash por ventana de VENTANA_SATURACION_S (punto 6 del
+    anexo A). lineas: [(marca, mensaje)] del log de la API. Pura.
+
+    Los resúmenes con el mismo inicio se SUMAN (un reinicio en el mismo minuto
+    deja dos). Cada admisión va a su ventana floor(marca / 60) * 60, salvo la
+    excepción declarada de la latencia del log (LATENCIA_LOG_ADMISION_S). El n de
+    cada ventana es n_resumen + max(0, admisiones - resumenes): un resumen
+    perdido tenía al menos 1. Esa ventana lleva "cota_inferior": su n real es
+    como mínimo el publicado. Con caidos > 0 no hay más ventanas afectadas que
+    esas: vaciar borra la ventana (personal.py:1019) después de que anotar ya
+    escribiera su admisión (personal.py:1007-1008).
+
+    Devuelve {"ventanas": {inicio: {"n", "n_resumen", "resumenes",
+    "admisiones", "marcas_admision", "parcial", "cota_inferior",
+    "sin_admision"}}, "anomalas": [texto acotado], "internos", "caidos",
+    "perdidos", "admisiones", "resumenes"}."""
+    resumenes = collections.defaultdict(lambda: {"n": 0, "cuantos": 0, "parcial": False})
+    admisiones_marcas = []
+    anomalas, internos, caidos = [], 0, 0
+    for marca, mensaje in lineas:
+        leido = parsear_saturacion(mensaje)
+        if leido is None:
+            continue
+        tipo, datos = leido
+        if tipo == "resumen":
+            n, inicio, _, parcial = datos
+            r = resumenes[inicio]
+            r["n"] += n
+            r["cuantos"] += 1
+            r["parcial"] = r["parcial"] or parcial
+        elif tipo == "admision":
+            admisiones_marcas.append(marca)
+        elif tipo == "interno":
+            internos += 1
+        elif tipo == "caido":
+            caidos += 1
+        else:
+            # Texto del log: acotado y con repr, nunca tal cual (como :2312).
+            inicio_evento = mensaje.find("EVENTO")
+            anomalas.append(repr(mensaje[max(0, inicio_evento):][:40]))
+    admisiones = collections.defaultdict(list)
+    for marca in sorted(admisiones_marcas):
+        w = math.floor(marca / VENTANA_SATURACION_S) * VENTANA_SATURACION_S
+        anterior = w - VENTANA_SATURACION_S
+        if (marca - w < LATENCIA_LOG_ADMISION_S and resumenes.get(w, {}).get("cuantos", 0) == 0
+                and resumenes.get(anterior, {}).get("cuantos", 0) > len(admisiones.get(anterior, []))):
+            w = anterior
+        admisiones[w].append(marca)
+    ventanas = {}
+    perdidos = 0
+    for w in sorted(set(resumenes) | set(admisiones)):
+        r = resumenes.get(w, {"n": 0, "cuantos": 0, "parcial": False})
+        a = len(admisiones.get(w, []))
+        sin_resumen = max(0, a - r["cuantos"])
+        perdidos += sin_resumen
+        ventanas[w] = {"n": r["n"] + sin_resumen, "n_resumen": r["n"], "resumenes": r["cuantos"], "admisiones": a,
+                       "marcas_admision": list(admisiones.get(w, [])), "parcial": r["parcial"],
+                       "cota_inferior": sin_resumen > 0, "sin_admision": r["cuantos"] > 0 and a == 0}
+    return {"ventanas": ventanas, "anomalas": anomalas, "internos": internos, "caidos": caidos, "perdidos": perdidos,
+            "admisiones": len(admisiones_marcas), "resumenes": sum(r["cuantos"] for r in resumenes.values())}
+
+
+def conciliar_uno_a_uno(intervalos_sin_hash, intervalos_hash, lineas):
+    """El uno a uno de H14 en dos pasos con prioridad por clase (D7, QA-A3). La
+    línea del log no dice de qué ruta viene: un voraz único puede emparejar una
+    línea de una víctima con un 503 de hash (S baja) o una del login con un 503
+    de una víctima (S sube), con signo indeterminado. Por eso:
+
+    1. las líneas que NO son de CLASES_SOLO_HASH, contra los 503 de rutas sin
+       hash (víctimas y sonda de salud);
+    2. las que sobran del paso 1 más las solo_hash, contra los 503 de hash (k6
+       con nombre en RUTAS_HASH y la sonda del login de B).
+
+    k = 503 de hash que se llevaron una línea en el paso 2 (cada uno podría ser
+    una admisión sin línea: S podría ser hasta S + k); u = líneas que quedan sin
+    503 (cada una podría ser la de un 503 de hash contado como seguro: S podría
+    ser hasta S - u). intervalos_*: [(inicio, fin, ...)]; lineas: [(marca,
+    clase)]. Devuelve {"e1", "k", "u", "sin_linea", "hash_libres" (índices de
+    intervalos_hash sin línea)}. Pura."""
+    normales = [m for m, clase in lineas if clase not in CLASES_SOLO_HASH]
+    solo_hash = [m for m, clase in lineas if clase in CLASES_SOLO_HASH]
+    usados_1, lineas_1 = emparejar_503(intervalos_sin_hash, normales)
+    sobrantes = [m for j, m in enumerate(normales) if j not in lineas_1] + solo_hash
+    usados_2, lineas_2 = emparejar_503(intervalos_hash, sobrantes)
+    return {"e1": len(usados_1), "k": len(usados_2), "u": len(sobrantes) - len(lineas_2),
+            "sin_linea": len(intervalos_sin_hash) - len(usados_1) + len(intervalos_hash) - len(usados_2),
+            "hash_libres": [i for i in range(len(intervalos_hash)) if i not in usados_2]}
+
+
+def conciliar_n(intervalos_hash, estados_0_hash, ventanas, k, u, rango_carga=None):
+    """Conciliación de los 503 de hash sin línea con el n de las ventanas (H14,
+    anexo A, punto 2). Pura.
+
+    intervalos_hash: [(inicio, fin, origen)] de los 503 de hash que el uno a uno
+    NO emparejó. Cada uno se anotó en la API en [inicio + ESPERA_HASH_S ; fin]
+    (anotar corre al vencer el fail_after del mamparo, y el 503 sale después):
+    "seguro" si ese intervalo cae en una sola ventana, "ambiguo" si cruza una
+    frontera (aporta a todas las que toca) y "rapido" (aparte, fuera de las
+    cotas) si fin < inicio + 2,0. No se sube ninguna tolerancia (D4).
+    estados_0_hash: {"k6": [filas de RUTAS_HASH con estado 0], "sonda":
+    [respuestas de la sonda con estado 0] o None (no aplica), "abandonadas": int
+    o None}: pueden haber recibido su 503 de admisión en la API y estar en n,
+    así que solo amplían la cota superior del total (z). ventanas: {inicio:
+    {"n", "cota_inferior"}}. k y u, del uno a uno (globales: no se reparten por
+    ventana). rango_carga: (min inicio, max fin) de k6 y la sonda, o None.
+
+    Por ventana: cuadra si seguros <= n <= seguros + ambiguos; con cota
+    inferior, solo n <= seguros + ambiguos. Total estricto: Σ seguros <= Σ n <=
+    Σ seguros + Σ ambiguos (sin la cota baja si alguna ventana es cota
+    inferior). Total ampliado: Σ seguros - u <= Σ n <= Σ seguros + Σ ambiguos +
+    k + z.
+
+    Resultado, por precedencia (gana el primero que se cumple, QA-N3; así un
+    caso mejor nunca sale peor que uno peor):
+      1. "cuadra": todas las ventanas y el total estricto;
+      2. "cuadra en el total, no en j ventanas": el total estricto sí, alguna
+         ventana no (reparto entre ventanas: latencia del log, heurística de
+         1,0 s, truncado a ms);
+      3. "cuadra solo con la incertidumbre del uno a uno (...)": el total
+         estricto no, el ampliado sí;
+      4. "NO CUADRA".
+    Devuelve {"seguros", "ambiguos", "rapidos", "z", "n", "k", "u",
+    "ventanas_no_cuadran": [(w, seguros, ambiguos, n, cota_inferior)], "fuera",
+    "resultado"}."""
+    v = VENTANA_SATURACION_S
+    seguros_w, ambiguos_w = collections.Counter(), collections.Counter()
+    seguros = ambiguos = rapidos = 0
+    for intervalo in intervalos_hash:
+        inicio, fin = intervalo[0], intervalo[1]
+        a, b = inicio + ESPERA_HASH_S, fin
+        if b < a:
+            rapidos += 1
+            continue
+        wa, wb = math.floor(a / v), math.floor(b / v)
+        if wa == wb:
+            seguros += 1
+            seguros_w[wa * v] += 1
+        else:
+            ambiguos += 1
+            for w in range(wa, wb + 1):
+                ambiguos_w[w * v] += 1
+    z_k6 = len(estados_0_hash.get("k6") or [])
+    z_sonda = estados_0_hash.get("sonda")
+    abandonadas = estados_0_hash.get("abandonadas")
+    con_sonda = z_sonda is not None
+    z = z_k6 + (len(z_sonda) if con_sonda else 0) + (abandonadas or 0)
+    n_w = {w: d["n"] for w, d in ventanas.items()}
+    cota_w = {w: bool(d.get("cota_inferior")) for w, d in ventanas.items()}
+    revisar = sorted({w for w, n in n_w.items() if n > 0} | set(seguros_w) | set(ambiguos_w))
+    no_cuadran = []
+    for w in revisar:
+        s, am, n, cota = seguros_w[w], ambiguos_w[w], n_w.get(w, 0), cota_w.get(w, False)
+        if not ((cota or s <= n) and n <= s + am):
+            no_cuadran.append((w, s, am, n, cota))
+    n_total = sum(n_w.values())
+    alguna_cota = any(cota_w.values())
+    estricto = (alguna_cota or seguros <= n_total) and n_total <= seguros + ambiguos
+    ampliado = (alguna_cota or seguros - u <= n_total) and n_total <= seguros + ambiguos + k + z
+    if estricto and not no_cuadran:
+        resultado = "cuadra"
+    elif estricto:
+        resultado = f"cuadra en el total, no en {len(no_cuadran)} ventanas"
+    elif ampliado:
+        # B9: sin la sonda (D2, L3b, L3) el texto de z no nombra sus sumandos.
+        partes_z = f"k6 {z_k6}" + (f" + sonda {len(z_sonda)} + abandonadas {abandonadas or 0}" if con_sonda else "")
+        resultado = f"cuadra solo con la incertidumbre del uno a uno (k {k}, u {u}, z {z} = {partes_z})"
+    else:
+        resultado = "NO CUADRA"
+    fuera = 0
+    if rango_carga is not None:
+        desde, hasta = rango_carga
+        fuera = sum(n for w, n in n_w.items() if n > 0 and (w + v <= desde or w > hasta))
+    return {"seguros": seguros, "ambiguos": ambiguos, "rapidos": rapidos,
+            "z": {"total": z, "k6": z_k6, "sonda": len(z_sonda) if con_sonda else None, "abandonadas": abandonadas},
+            "n": n_total, "k": k, "u": u, "ventanas_no_cuadran": no_cuadran, "fuera": fuera, "resultado": resultado}
+
+
+def cotas_saturacion_por_fase(ventanas, fases, t0):
+    """Cotas del n de saturación del hash por fase (anexo A, punto 3). Pura.
+    Ventana de la fase [a, b] = [t0 + desde_s - 1, t0 + hasta_s + 1], la misma
+    de senales_escalon. Una ventana [w, w + 60) entera dentro de [a, b] aporta
+    su n como CIERTO; una que solo solapa, como POSIBLE, salvo 1 que pasa a
+    cierto si su admisión está dentro de [a, b] (la admisión es la primera
+    saturación de la ventana). Si alguna ventana que suma es cota inferior, la
+    cota superior es "o mas". Devuelve {fase: {"cierta", "posible", "o_mas"}}."""
+    v = VENTANA_SATURACION_S
+    cotas = {}
+    for f in fases:
+        a, b = t0 + f["desde_s"] - 1, t0 + f["hasta_s"] + 1
+        cierta = posible = 0
+        o_mas = False
+        for w, d in ventanas.items():
+            if d["n"] <= 0 or not (w < b and w + v > a):
+                continue
+            o_mas = o_mas or bool(d.get("cota_inferior"))
+            if a <= w and w + v <= b:
+                cierta += d["n"]
+            elif any(a <= m <= b for m in d.get("marcas_admision", [])):
+                cierta += 1
+                posible += d["n"] - 1
+            else:
+                posible += d["n"]
+        cotas[f["nombre"]] = {"cierta": cierta, "posible": posible, "o_mas": o_mas}
+    return cotas
+
+
+def publicar_cotas_por_fase(salida_rep, fases, t0, log_api_completo):
+    """Envoltorio de cotas_saturacion_por_fase que lee el log con leer_log_api
+    y publica una línea por fase (información). Un log ausente o incompleto da
+    "sin dato", nunca un n bajo."""
+    if not log_api_completo:
+        p("   saturacion del hash por fase: log_api.txt incompleto: sin dato")
+        return
+    leido = leer_log_api(salida_rep / "log_api.txt")
+    if leido is None:
+        p("   saturacion del hash por fase: log_api.txt ausente: sin dato")
+        return
+    cotas = cotas_saturacion_por_fase(ventanas_saturacion(leido["lineas"])["ventanas"], fases, t0)
+    for nombre, c in cotas.items():
+        if c["cierta"] or c["posible"]:
+            p(f"   saturacion del hash en {nombre}: n en [{c['cierta']}; {c['cierta'] + c['posible']}"
+              + (" o mas]" if c["o_mas"] else "]"))
 
 
 def comprobar_cifras_congeladas(tasas, n_ataque, ips_denuncia, ips_seguimiento):
@@ -4484,19 +4937,27 @@ TASA_LEGITIMO = 0.5
 VUS_LEGITIMO = 15
 ESCENARIO_RELLENO = "denuncia_relleno"
 # Fase 2 (§3.2, V31-9): fin en inicio_relleno + 4290 s o más, con 300 s como
-# mínimo; en el humo dura unos 30 s (QA-SB). Tiene que empezar antes de
-# inicio_relleno + 3598 - 120 = 3478 s para vigilar 120 s antes del primer
-# instante en que H5 admite la recuperación (N3).
+# mínimo; en el humo dura unos 30 s (QA-SB). B2 (plan bloque 1, §3) quitó el
+# plazo de arranque de la fase 2 (3478 s): las fases se unen por tiempo y R
+# solo vale anclada a un 503 inmediatamente anterior (ANCLA_R_S), así que una
+# fase 2 que empieza tarde ya no puede fabricar una R falsa; si no hay ancla,
+# H5 da SIN CONCLUSION.
 FIN_FASE2_S = 4290
 FASE2_MINIMA_S = 300
 FASE2_HUMO_S = 30
-PLAZO_ARRANQUE_FASE2_S = 3478
 # H5 (§3.8): llenado antes de 3600 s y R entre 3598 y 4200 s, relativos al
-# inicio del relleno; R es el inicio de 30 respuestas seguidas sin 503.
+# inicio del relleno; R es el inicio de 30 respuestas 404 seguidas tras el
+# primer 503, anclada (calcular_r).
 H5_LLENADO_S = 3600
 H5_R_MINIMO_S = 3598
 H5_R_MAXIMO_S = 4200
 RACHA_R = 30
+# B2: la respuesta inmediatamente anterior al primer 404 de la racha tiene
+# que ser un 503 enviado 4,0 s o menos antes. El legítimo va a 0,5/s (una
+# llegada cada 2 s): 4 s admiten como mucho una llegada perdida entre el 503
+# y el 404, y sin el ancla la racha podría empezar tras un hueco sin datos
+# (por ejemplo, entre fases) y R no marcaría la recuperación.
+ANCLA_R_S = 4.0
 # Controles positivos (§3.6): al menos 25 respuestas del legítimo en la BASE,
 # todas 404, y al menos el 99 % de 422 en el relleno hasta la primera OOM.
 RESPUESTAS_BASE_L6 = 25
@@ -4541,7 +5002,11 @@ PATRON_IP_MUESTRA = re.compile(r"IP_MUESTRA i=(\d+) ip=([0-9.]+)")
 PATRON_LEGITIMO = re.compile(r"LEGITIMO t=(\d+) estado=(\d+) ra=([^\s\"]*)")
 # Estado de L6 que impide el OK sin ser FALLA ni SIN CONCLUSION (D-L6-4).
 NO_SE_LLENO = "NO SE LLENO (H5 refutada)"
-SUFIJO_L6 = "(1 de 3 repeticiones; J1 exige 3)"
+# P-L6 (plan §5 l.211-217): L6 se mide con 3 repeticiones. Con menos (humo o
+# una ejecución cortada), el sufijo dice cuántas hubo; con 3, que se cumple J1.
+SUFIJO_L6 = "({n} de 3 repeticiones; J1 exige 3)"
+SUFIJO_L6_COMPLETO = "(3 de 3 repeticiones, J1)"
+REPETICIONES_L6 = 3
 
 
 def ip_relleno(i, repeticion):
@@ -4768,25 +5233,35 @@ def conciliacion_l6(lineas, t_rp, f1, i2, fin_f2, fase1, fase2, n_parado=0, tole
 
 
 def calcular_r(respuestas):
-    """R (§3.3 f): inicio de la primera racha de 30 respuestas seguidas del
-    legítimo que no son 503, después de su primer 503, con las dos fases unidas
-    en orden de tiempo (la racha se cuenta en respuestas, no en segundos).
-    respuestas: [(t, estado)]. None si no hay 503 o no hay racha."""
+    """R (§3.3 f, con B2 del plan bloque 1): las respuestas del legítimo de las
+    dos fases unidas y ordenadas por la hora de ENVÍO (t es el inicio de la
+    petición); después del primer 503, la primera racha de 30 respuestas 404
+    consecutivas (un 0 o cualquier otro estado la reinicia; la racha se
+    cuenta en respuestas, no en segundos). R vale solo si la respuesta
+    inmediatamente anterior al primer 404 de la racha es un 503 enviado
+    ANCLA_R_S o menos antes. Un 503 sin conciliar cuenta igual.
+    respuestas: [(t, estado)]. Devuelve (r, motivo): (t_404, None) si hay R
+    anclada; (None, "sin_503"), (None, "sin_racha") o (None, "sin_ancla")."""
     ordenadas = sorted(respuestas)
     primero = next((i for i, (_, e) in enumerate(ordenadas) if e == 503), None)
     if primero is None:
-        return None
+        return None, "sin_503"
     inicio_racha, seguidas = None, 0
-    for t, e in ordenadas[primero + 1:]:
-        if e == 503:
+    for i in range(primero + 1, len(ordenadas)):
+        if ordenadas[i][1] != 404:
             inicio_racha, seguidas = None, 0
             continue
         if inicio_racha is None:
-            inicio_racha = t
+            inicio_racha = i
         seguidas += 1
         if seguidas == RACHA_R:
-            return inicio_racha
-    return None
+            # inicio_racha > primero: siempre hay una respuesta anterior.
+            t_404 = ordenadas[inicio_racha][0]
+            t_anterior, e_anterior = ordenadas[inicio_racha - 1]
+            if e_anterior == 503 and t_404 - t_anterior <= ANCLA_R_S:
+                return t_404, None
+            return None, "sin_ancla"
+    return None, "sin_racha"
 
 
 def parsear_legitimo(linea):
@@ -4945,8 +5420,6 @@ def evaluar_h5(d, primera_oom, l503, salud_malas):
         return "REFUTADA", f"se lleno a los {primera_oom - inicio:.0f} s (3600 s o mas)"
     if any(x["fase"] == 1 for x in salud_malas):
         return "REFUTADA", "/salud fallo en la fase 1"
-    if d.get("i2") is not None and d["i2"] - inicio >= PLAZO_ARRANQUE_FASE2_S:
-        return "SIN CONCLUSION", f"la fase 2 empezo a los {d['i2'] - inicio:.1f} s (3478 s o mas): vigilancia tarde"
     plan_b = d.get("plan_b")
     if plan_b and not plan_b["legitimo_completo"] and l503 and l503[0]["fase"] == 1:
         return "SIN CONCLUSION", "plan B: las lineas LEGITIMO no estan completas y el primer 503 esta en la fase 1"
@@ -4954,7 +5427,13 @@ def evaluar_h5(d, primera_oom, l503, salud_malas):
         return "REFUTADA", "/salud fallo en la fase 2"
     if not l503:
         return "SIN CONCLUSION", "el legitimo no recibio ningun 503: R no existe"
-    r = calcular_r([(x["t"], x["estado"]) for x in d["legitimo"]])
+    # El legítimo entra completo, conciliado o no: un 503 sin conciliar
+    # cuenta para R (B2).
+    r, motivo = calcular_r([(x["t"], x["estado"]) for x in d["legitimo"]])
+    if motivo == "sin_503":
+        return "SIN CONCLUSION", "el legitimo no recibio ningun 503: R no existe"
+    if motivo == "sin_ancla":
+        return "SIN CONCLUSION", "R sin anclar: la respuesta anterior a la racha no es un 503 enviado 4 s o menos antes"
     if r is None:
         fin = d.get("fin_vigilancia")
         if fin is not None and fin - inicio >= H5_R_MAXIMO_S + 2 * RACHA_R:
@@ -5055,9 +5534,60 @@ def veredicto_l6(ev, globales=()):
     return v, motivos
 
 
-def linea_l6(veredicto, motivos):
-    """La línea final de L6, siempre con el sufijo de las repeticiones (J1)."""
-    return f"l6: {veredicto}" + (f" ({'; '.join(motivos)})" if motivos else "") + f" {SUFIJO_L6}"
+def combinar_l6(evs, globales):
+    """Veredicto final de L6 con sus repeticiones (P-L6, J1). Pura. evs: el "ev"
+    de cada repetición, en orden; globales: la validez global (anti-fuga,
+    detector final). Devuelve (veredicto, motivos). Reglas, en este orden:
+
+      1. muerte de un servicio (las de todas las repeticiones): FALLA, salvo un
+         OOM global de la VM (SIN CONCLUSION);
+      2. validez (la de cada repetición más globales): SIN CONCLUSION;
+      3. FALLA del oráculo en alguna repetición: FALLA;
+      4. NO_SE_LLENO en alguna: NO_SE_LLENO (impide el OK);
+      5. exactamente 3 repeticiones y las 3 PASA: PASA; si no, SIN CONCLUSION.
+
+    Las reglas 1 y 2 las aplica veredicto_con_validez por delante; las 3 a 5
+    deciden el resultado del oráculo. "Con menos de 3" es la regla 5, por
+    debajo de la FALLA del oráculo, y NO un fallo de validez: con 2
+    repeticiones y una FALLA, FALLA (orden literal de P-L6).
+
+    Motivos, siempre con el número de repetición. Con NO_SE_LLENO y además
+    alguna SIN CONCLUSION del oráculo, la línea nombra las dos causas (P-B):
+    quien lea solo la línea no debe repetir la campaña sin mirar el oráculo.
+    veredicto_con_validez devuelve NO_SE_LLENO tal cual y sin motivos, así que
+    se ponen aquí, después."""
+    muertes = [m for ev in evs for m in ev["muertes"]]
+    validez = [f for ev in evs for f in ev["validez"]] + list(globales)
+    resultados = [ev["resultado"] for ev in evs]
+    if "FALLA" in resultados:
+        resultado = "FALLA"
+    elif NO_SE_LLENO in resultados:
+        resultado = NO_SE_LLENO
+    elif len(evs) == REPETICIONES_L6 and all(r == "PASA" for r in resultados):
+        resultado = "PASA"
+    else:
+        resultado = "SIN CONCLUSION"
+    v, motivos = veredicto_con_validez(resultado, validez, None, muertes)
+    numeradas = list(enumerate(evs, 1))
+    if v == "FALLA" and not muertes:
+        motivos = [f"repeticion {k}: {m}" for k, ev in numeradas if ev["resultado"] == "FALLA" for m in ev["falla"]]
+    elif v == NO_SE_LLENO:
+        motivos = [f"repeticion {k}: {NO_SE_LLENO}" for k, ev in numeradas if ev["resultado"] == NO_SE_LLENO]
+        motivos += [f"ademas repeticion {k}: SIN CONCLUSION del oraculo ({'; '.join(ev['oraculo'])})"
+                    for k, ev in numeradas if ev["resultado"] == "SIN CONCLUSION"]
+    elif v == "SIN CONCLUSION" and motivos == ["los oraculos no concluyen"]:
+        n_pasa = sum(1 for r in resultados if r == "PASA")
+        motivos = [f"solo {n_pasa} repeticiones con PASA de 3 (J1)"]
+        motivos += [f"repeticion {k}: {m}" for k, ev in numeradas if ev["resultado"] != "PASA" for m in ev["oraculo"]]
+    return v, motivos
+
+
+def linea_l6(veredicto, motivos, n):
+    """La línea final de L6, siempre con el sufijo de las repeticiones (J1):
+    "(n de 3 repeticiones; J1 exige 3)" con menos de 3 y "(3 de 3
+    repeticiones, J1)" con 3."""
+    sufijo = SUFIJO_L6_COMPLETO if n == REPETICIONES_L6 else SUFIJO_L6.format(n=n)
+    return f"l6: {veredicto}" + (f" ({'; '.join(motivos)})" if motivos else "") + f" {sufijo}"
 
 
 def escenarios_l6_fase1(ips, humo=False):
@@ -5103,6 +5633,24 @@ UMBRAL_INUNDACION_L7 = 17449
 # H4: la API llega a un núcleo si su CPU media en la INUNDACIÓN es de al menos
 # el 90 % de una CPU.
 UMBRAL_H4_CPU = 90.0
+# M1 (plan tanda 4, §3): información, no veredicto. Con L2 o L3b-b en FALLA,
+# si la CPU media de la API en la INUNDACIÓN (L2) o el ATAQUE (L3b) llega a
+# 1,8 CPU (D2, fila 3), la FALLA trae un hallazgo nuevo de CPU. En % de una
+# CPU, como docker stats.
+UMBRAL_M1_CPU = 180.0
+# Hueco máximo entre muestras de la API de docker stats dentro de la fase de
+# M1 (sustituye a C2). Se justifica por la ventana y no por un periodo de
+# docker stats, que lo pone Docker y el lanzador no fija: 10 s es 1/12 de la
+# INUNDACIÓN de L2 (120 s), así que ningún tramo sin medir pesa más que eso en
+# la media. Propio de M1: HUECO_MAXIMO_S (3,0 s) es del lector de cgroup. No
+# se encontró ninguna salida vieja de L2 o L3b con stats_pila.txt (ni en
+# %TEMP% ni en Documents) para citar el hueco observado de la API. Vale para
+# M1 y H4 (decisión 3B; decisión 6 ratificada por seguridad para los dos):
+# es la única constante, sin copia, para que las dos reglas no diverjan.
+HUECO_MAXIMO_M1_S = 10.0
+TEXTO_M1_HALLAZGO = "hallazgo nuevo de CPU (M1)"
+FASE_M1 = {"l2": "la INUNDACION", "l3b-b": "el ATAQUE"}
+MOTIVO_HUECO_M1 = "hueco de docker stats"
 
 
 def control_inundacion(respuestas_200):
@@ -5110,16 +5658,133 @@ def control_inundacion(respuestas_200):
     return respuestas_200 >= UMBRAL_INUNDACION_L7
 
 
-def evaluar_h4(degradacion, cpu_api_media):
-    """H4 (información, §4): NO EVALUADA sin degradación y por debajo del 90 %;
-    REFUTA con degradación por debajo o sin degradación por encima; CONFIRMA
-    con degradación por encima. Sin CPU medida, SIN CONCLUSION."""
-    if cpu_api_media is None:
+def evaluar_h4(resultado_l7, cpu_api_media, por_muerte=False):
+    """H4 (información, §4, con B4 del plan bloque 1). resultado_l7 es el
+    veredicto COMPLETO de L7 (con su validez y las muertes); declarado:
+    degradación = FALLA de B1. Tabla: CONFIRMA con FALLA y CPU >= 90 %;
+    REFUTA con FALLA y CPU < 90 %, o con PASA y CPU >= 90 %; NO EVALUADA con
+    PASA y CPU < 90 %. SIN CONCLUSION si L7 no es PASA ni FALLA o falta la CPU.
+
+    por_muerte (P1, dictamen de QA y python-async): la FALLA viene de
+    MOTIVO_MUERTE y no de B1. Da SIN CONCLUSION con cualquier CPU, y se mira
+    ANTES de la tabla: una muerte (OOM o kill) no es degradación de B1 y además
+    contamina la CPU media, así que CONFIRMA o REFUTA atribuirían mal la
+    caída. No esconde nada: la FALLA sigue en el veredicto de L7."""
+    if por_muerte:
+        return "SIN CONCLUSION"
+    if cpu_api_media is None or resultado_l7 not in ("PASA", "FALLA"):
         return "SIN CONCLUSION"
     llega = cpu_api_media >= UMBRAL_H4_CPU
     if llega:
-        return "CONFIRMA" if degradacion else "REFUTA"
-    return "REFUTA" if degradacion else "NO EVALUADA"
+        return "CONFIRMA" if resultado_l7 == "FALLA" else "REFUTA"
+    return "REFUTA" if resultado_l7 == "FALLA" else "NO EVALUADA"
+
+
+# Lo que se añade a la línea de H4 cuando la FALLA de L7 es una muerte (P1).
+TEXTO_H4_MUERTE = "SIN CONCLUSION: murio un servicio de Canario; H4 no evalua muertes"
+
+
+def linea_h4_repeticion(rep, veredicto_l7, detalle):
+    """La línea de H4 de una repetición (PY-4). veredicto_l7 es (veredicto,
+    motivos) de L7 en esa repetición, ya con comun (generador, vigilancia,
+    cruce de las 00:00), la validez de la parte y las muertes; detalle, el de
+    la parte l7 (lleva cpu_api y huecos_h4). Pura, para probarla sin Docker."""
+    cpu, huecos = detalle.get("cpu_api"), detalle.get("huecos_h4") or []
+    por_muerte = MOTIVO_MUERTE in veredicto_l7[1]
+    h4 = evaluar_h4(veredicto_l7[0], cpu, por_muerte)
+    medida = "sin medir" if cpu is None else f"{cpu:.0f} %"
+    if huecos:
+        # O1: el hueco se publica, como en M1, para que SIN CONCLUSION tenga su causa.
+        medida += f", {MOTIVO_HUECO_M1}: " + ", ".join(f"{b - a:.1f} s" for a, b in huecos)
+    return (f"   repeticion {rep}, h4 (informacion): {h4} (CPU media de la API en la INUNDACION "
+            f"{medida}; l7 {veredicto_l7[0]})"
+            + (f"; {TEXTO_H4_MUERTE}" if por_muerte else ""))
+
+
+def evaluar_m1(veredicto, cpu, por_muerte=False):
+    """M1 (información, plan tanda 4, §3), con la tabla de H4: una FALLA por
+    muerte, la CPU sin medir (o con hueco) o un veredicto que no es PASA ni
+    FALLA dan SIN CONCLUSION; FALLA con CPU >= 180 %, el hallazgo; FALLA por
+    debajo, sin hallazgo; PASA, no aplica. La muerte se mira antes: contamina
+    la CPU y no es la degradación que M1 explica. Pura."""
+    if por_muerte or cpu is None or veredicto not in ("PASA", "FALLA"):
+        return "SIN CONCLUSION"
+    if veredicto == "PASA":
+        return "no aplica (sin FALLA)"
+    return TEXTO_M1_HALLAZGO if cpu >= UMBRAL_M1_CPU else "sin hallazgo de CPU"
+
+
+def cpu_api_en_carga(stats_ruta, desfase, t0, fases):
+    """(CPU media de la API en la fase "carga" o None, huecos) para M1. Pura
+    salvo la lectura del fichero. Toma las muestras de api con CPUPerc válido
+    en [t0 + desde_s; t0 + hasta_s], con la misma corrección del desfase (reloj
+    del host frente al de la VM) y el mismo nombre corto que cpu_en_ventana, y
+    exige que cubran la fase sin un hueco de más de HUECO_MAXIMO_M1_S
+    (huecos_de_serie con desde y hasta: también cuentan el principio y el
+    final). Con algún hueco, o sin desfase o t0, la CPU es None: una media de
+    pocas muestras no se da por la de la fase."""
+    if desfase is None or t0 is None:
+        return None, []
+    carga = fase_por_nombre(fases, "carga")
+    desde, hasta = t0 + carga["desde_s"], t0 + carga["hasta_s"]
+    serie = []
+    for marca, objeto in leer_estadisticas(stats_ruta):
+        if not desde + desfase <= marca <= hasta + desfase:
+            continue
+        if objeto.get("Name", "").removeprefix(f"{PROYECTO}-").removesuffix("-1") != "api":
+            continue
+        valor = porcentaje(objeto.get("CPUPerc", ""))
+        if valor is not None:
+            serie.append((marca - desfase, valor))
+    serie.sort()
+    huecos = huecos_de_serie(serie, HUECO_MAXIMO_M1_S, desde, hasta)
+    if huecos:
+        return None, huecos
+    return statistics.fmean(v for _, v in serie), []
+
+
+def linea_m1_repeticion(rep, nombre, veredicto, detalle):
+    """La línea de M1 de una repetición (información). veredicto es
+    (veredicto, motivos) de la parte ya con su validez; detalle lleva
+    cpu_api_m1 y huecos_m1. Pura."""
+    cpu, huecos = detalle.get("cpu_api_m1"), detalle.get("huecos_m1") or []
+    m1 = evaluar_m1(veredicto[0], cpu, MOTIVO_MUERTE in veredicto[1])
+    medida = "sin medir" if cpu is None else f"{cpu:.0f} %"
+    if huecos:
+        medida += f", {MOTIVO_HUECO_M1}: " + ", ".join(f"{b - a:.1f} s" for a, b in huecos)
+    return (f"   repeticion {rep}, M1 (informacion): {m1} (CPU media de la API en {FASE_M1[nombre]} {medida}; "
+            f"{nombre} {veredicto[0]})")
+
+
+# P-L7 (plan §5 l.210): L7 empieza entre las 13:00 y las 17:00 UTC (14:00-18:00
+# peninsular) y termina antes de las 18:00 UTC; fuera de la franja, SIN
+# CONCLUSION. Literales en segundos desde las 00:00 UTC del día del inicio.
+FRANJA_L7_DESDE_S = 13 * 3600
+FRANJA_L7_HASTA_INICIO_S = 17 * 3600
+FRANJA_L7_FIN_S = 18 * 3600
+# Margen de la comprobación PREVIA (D10, QA-M5): cubre lo que pasa entre la hora
+# leída y el t_ini de la repetición 1 (plan_ips, comprobar_origen_produccion y
+# EventosDocker). Sin él, un arranque a las 16:59:50 pasaría la previa y daría
+# SIN CONCLUSION en la final. Literal, no derivado; la que decide es la final.
+MARGEN_PREVIO_FRANJA_L7_S = 300
+
+
+def evaluar_franja_l7(inicio, fin):
+    """(ok, texto) de la franja de L7. Pura. ok si inicio está entre las 13:00:00
+    y las 17:00:00 UTC de su día, ambas incluidas ("entre"), y fin está antes de
+    las 18:00:00 UTC de ese mismo día (18:00:00 ya no, "antes de"). Sin inicio o
+    sin fin, no ok: una franja sin medir no se da por buena."""
+    if inicio is None or fin is None:
+        return False, "franja de L7 sin medir"
+    dia = math.floor(inicio / 86400) * 86400
+    ok = (dia + FRANJA_L7_DESDE_S <= inicio <= dia + FRANJA_L7_HASTA_INICIO_S
+          and inicio <= fin < dia + FRANJA_L7_FIN_S)
+    ini = datetime.datetime.fromtimestamp(inicio, datetime.UTC)
+    final = datetime.datetime.fromtimestamp(fin, datetime.UTC)
+    formato_fin = "%H:%M:%S" if math.floor(fin / 86400) * 86400 == dia else "%Y-%m-%d %H:%M:%S"
+    return ok, (f"empieza a las {ini:%H:%M:%S} UTC y termina a las {final.strftime(formato_fin)} UTC "
+                f"({'dentro' if ok else 'fuera'} de la franja: empezar entre las 13:00:00 y las 17:00:00 UTC y "
+                "terminar antes de las 18:00:00 UTC)")
 
 
 def escenarios_l7(tasas, ips):
@@ -5153,23 +5818,32 @@ PARTES = {"l2": ("l2",), "pico": ("pico",), "l3": ("l3",), "l3b": ("l3b-a", "l3b
 # nunca cambian el RESULTADO GLOBAL (salud_l6, h5 y h4, plan v3.2, §3.8 y §4).
 PARTES_INFORMATIVAS = ("salud_l6", "h5", "h4")
 # Lo que dice la salida cuando L3b-b da FALLA por el oraculo de las victimas (B1)
-# (E15): cuenta para el RESULTADO GLOBAL como cualquier otra prueba, aunque el
-# diseño la espere. Si la FALLA sale de la muerte de un servicio de Canario, el
-# diseño NO la esperaba (E17): linea_l3b_b da otra linea.
-LINEA_L3B_B_FALLA = "L3b-b: FALLA (esperada por el diseño; NO OK; misma amenaza que L2, threat-model §8, ABIERTA)"
-# Con PASA y B2 cumplido (E17): literal, sin ninguna cifra de IPs para que no se
-# lea como una cota del coste.
+# (E15): cuenta para el RESULTADO GLOBAL como cualquier otra prueba. Antes de
+# A2 el diseño la esperaba (literal de E15); con el mamparo global del login de
+# A2 ya no: una FALLA dice que el mamparo no protege a las victimas. La amenaza
+# se cita por el titulo de su entrada del threat model, no por lineas, que se
+# mueven al crecer el documento. Si la FALLA sale de la muerte de un servicio
+# de Canario (E17), linea_l3b_b da otra linea.
+LINEA_L3B_B_FALLA = ("L3b-b: FALLA (NO OK; con el mamparo de A2 el diseño ya no la espera; threat-model §8, "
+                     "\"Agotar los hilos de la API con logins\", sigue ABIERTA)")
+# Con PASA y B2 cumplido (sustituye al literal de E17): sin ninguna cifra de
+# IPs para que no se lea como una cota del coste. Un PASA aislado no cierra la
+# amenaza: la mitigacion exige L2 y L3b-b 3 de 3 PASA, y el login del personal
+# entre empresas (el mamparo es global) sigue abierto aunque pasen.
 LINEA_L3B_B_PASA = ("L3b-b: PASA con B2 cumplido: en este montaje (IPv4, 102,04/s, 300 s) las víctimas no se degradaron; "
-                    "no se da cifra de coste (E15); no cierra threat-model §8 l.760-764, que sigue ABIERTA; la "
-                    "diferencia con L2 se explica en el informe")
+                    "no se da cifra de coste (E15); por sí sola no cierra threat-model §8, \"Agotar los hilos de la API "
+                    "con logins\": la mitigación exige además L2 y L3b-b 3 de 3 PASA; el personal entre empresas sigue "
+                    "ABIERTO")
 
 
 def linea_l3b_b(veredicto, motivos, control_ataque):
-    """Texto de la linea de L3b-b (E15, E17) o None si no hay linea propia:
-    FALLA del oraculo de las victimas = literal de E15; FALLA por la muerte de un
-    servicio de Canario = su propia linea con los motivos y sin cifra de coste;
-    PASA con B2 cumplido = el literal de E17; con SIN CONCLUSION (o con PASA sin
-    B2, que veredicto_con_validez ya rebaja) no se imprime ninguna linea propia."""
+    """Texto de la linea de L3b-b o None si no hay linea propia: FALLA del
+    oraculo de las victimas = LINEA_L3B_B_FALLA (con A2 ya no es una FALLA
+    que el diseño espere: sustituye al literal de E15); FALLA por la muerte de
+    un servicio de Canario = su propia linea con los motivos y sin cifra de
+    coste (E17); PASA con B2 cumplido = LINEA_L3B_B_PASA (sustituye al
+    literal de E17); con SIN CONCLUSION (o con PASA sin B2, que
+    veredicto_con_validez ya rebaja) no se imprime ninguna linea propia."""
     if veredicto == "FALLA":
         if MOTIVO_MUERTE in motivos:
             return "L3b-b: FALLA (murió un servicio de Canario; NO OK); motivos: " + "; ".join(motivos)
@@ -5177,7 +5851,8 @@ def linea_l3b_b(veredicto, motivos, control_ataque):
     if veredicto == "PASA" and control_ataque is True:
         return LINEA_L3B_B_PASA
     return None
-PATRON_EVENTO_503 = re.compile(r"EVENTO (?:limitador_no_disponible|hashes_saturados|limitador_cliente_invalido)")
+
+
 # Estado de la ejecucion en curso, para el escaneo final de main (S7).
 ACTUAL = {"ej": None}
 
@@ -5471,17 +6146,13 @@ def cliente_control(ej, nombre, ip, peticiones):
     contenedor = f"{PREFIJO_EFIMEROS}cliente_{nombre}"
     plazo = len(peticiones) * PLAZO_PETICION_CONTROL_S + MARGEN_CLIENTE_S
     try:
-        # La imagen de la API lleva las etiquetas de compose (project y
-        # service=api) y el contenedor las hereda: sin anularlas, `docker
-        # compose logs api` (Registro) recogía la salida del cliente, con los
-        # cuerpos de los 201 y sus códigos de seguimiento, en log_api.txt (el
-        # anti-fuga de L5 lo detectó el 25/11/2026). Vacías, compose ya no lo
-        # trata como un servicio de la pila; la clase la sigue dando
-        # canario.estres (clase_contenedor).
+        # Etiquetas de compose vacías (SIN_ETIQUETAS_COMPOSE, B3): sin
+        # anularlas, `docker compose logs api` recogía la salida del cliente,
+        # con los cuerpos de los 201 y sus códigos de seguimiento, en
+        # log_api.txt (el anti-fuga de L5 lo detectó el 25/11/2026).
         r = ejecutar(["docker", "run", "--rm", "--name", contenedor, "--label", "canario.estres=control",
-                      "--label", "com.docker.compose.project=", "--label", "com.docker.compose.service=",
-                      "--network", RED_EDGE, "--ip", ip, "--read-only", "--cap-drop", "ALL", "--security-opt",
-                      "no-new-privileges", "--pids-limit", "64", "--memory", "64m", "--user", USUARIO_API,
+                      *SIN_ETIQUETAS_COMPOSE, "--network", RED_EDGE, "--ip", ip, "--read-only", "--cap-drop", "ALL",
+                      "--security-opt", "no-new-privileges", "--pids-limit", "64", "--memory", "64m", "--user", USUARIO_API,
                       "--cpuset-cpus", ej.cpus_k6, "--mount", f"type=bind,src={ej.datos},dst=/datos,readonly",
                       "--entrypoint", "python", ej.imagen, "-I", "-c", CODIGO_CLIENTE, f"/datos/{nombre}.json"],
                      timeout=plazo)
@@ -5495,6 +6166,517 @@ def cliente_control(ej, nombre, ip, peticiones):
     if len(resultados) != len(peticiones):
         raise Parada(f"el cliente de control {nombre} devuelve {len(resultados)} resultados de {len(peticiones)}")
     return resultados
+
+
+# --- sonda del login de B (información, solo L2; plan §4 l.188 y §5 l.202) -----
+# "Login de B: 1 cada 5 s, fuera de k6, con la empresa B real y un email
+# INEXISTENTE. Se publica la fracción de 503 frente a c/λ." Corre en un
+# contenedor efímero de la imagen de la API dentro del espacio de red de Caddy
+# (el mismo camino y el mismo reloj, el de la VM, que k6 y la API). Nombre:
+# sonda_login_b, para no confundirla con la "sonda B" del humo de L6.
+PERIODO_SONDA_LOGIN_B_S = 5
+# Tope de peticiones en vuelo (PY-14): el timeout=15 de http.client es por
+# operación de socket (conexión, saludo TLS y cada lectura), no total, así que
+# una petición puede pasar de 15 s. El tope se calcula para unos 45 s por
+# petición: ceil(45 / 5) + 1 = 10, dentro de --pids-limit 64. Una llegada con 10
+# en vuelo se publica como omitida y no se reenvía.
+EN_VUELO_MAX_SONDA_LOGIN_B = 10
+# Al parar, espera global a las que están en vuelo (PY-22): por debajo de los
+# 20 s de docker stop -t, con 5 s para escribir el cierre.
+ESPERA_AL_PARAR_SONDA_LOGIN_B_S = 15
+# Margen del tope de seguridad de la sonda (solo un tope: la sonda corre hasta
+# que la paran).
+MARGEN_SONDA_LOGIN_B_S = 60
+# Plazos de cada llamada a Docker de la sonda (PY-1, PY-11). ejecutar no captura
+# TimeoutExpired y su plazo por defecto es 900 s: un motor colgado tendría la
+# repetición parada un cuarto de hora sin decir nada.
+PLAZO_DOCKER_SONDA_S = 60
+PLAZO_WAIT_SONDA_S = 30
+PLAZO_RM_SONDA_S = 120
+TOPE_ERR_SONDA = 4000
+# Control positivo de la BASE: 120 s / 5 s = 24 llegadas, menos 1 de holgura
+# por la frontera de la fase. Literal.
+MINIMO_RESPUESTAS_FASE_SONDA = 23
+# c de docs/threat-model.md:705 (unos 66 logins/s de hash con el mamparo),
+# literal: la fracción admitida de la sonda se compara con c/λ.
+C_LOGIN_HASH = 66.0
+# Errores de red admitidos en una respuesta de la sonda (estado 0). Se compara
+# el nombre EXACTO de la clase (type(e).__name__), así que NO cubre otras
+# subclases (por ejemplo ResponseNotReady o CannotSendRequest, de
+# HTTPException, o un OSError genérico): falla del lado seguro, la sonda sale
+# SIN CONCLUSION, nunca con un dato falso. Un ValueError es un fallo de la
+# sonda, no de la red.
+CLASES_ERROR_RED_SONDA = ("TimeoutError", "ConnectionError", "ConnectionResetError", "ConnectionRefusedError",
+                          "ConnectionAbortedError", "BrokenPipeError", "SSLError", "SSLEOFError",
+                          "SSLZeroReturnError", "SSLSyscallError", "HTTPException", "RemoteDisconnected",
+                          "IncompleteRead", "BadStatusLine", "LineTooLong")
+# Los cuatro conjuntos de claves de una línea de la sonda (PY-10): respuesta,
+# respuesta con error (la clase, nunca el mensaje), llegada omitida y cierre.
+# Nunca el cuerpo de la respuesta ni el de la petición.
+CLAVES_SONDA_LOGIN_B = (frozenset({"estado", "inicio", "fin", "retry_after"}),
+                        frozenset({"estado", "inicio", "fin", "retry_after", "error"}),
+                        frozenset({"omitida"}),
+                        frozenset({"cierre", "llegadas", "omitidas", "abandonadas"}))
+
+# El programa de la sonda (como CODIGO_CLIENTE: sin comillas dobles ni acentos,
+# se pasa por lista de argumentos con -c). Todas las funciones a nivel de módulo
+# y bajo `if __name__ == '__main__'` SOLO el arranque (QA-N6): un exec con otro
+# __name__ define las funciones sin abrir conexiones ni instalar manejadores.
+# - Destino: https://localhost:8443 sin verificar el certificado, la misma
+#   decisión que fases.js (insecureSkipTLSVerify): solo localhost dentro del
+#   espacio de red de Caddy, con la CA interna de la pila local.
+# - Email aleatorio por petición (sonda-b-<16 hex>@estres.invalid) y TOTP de 6
+#   dígitos aleatorios, como cuerpo_login y l3.js.
+# - Relojes (PY-18): inicio y fin con time.time (el reloj de pared de la VM,
+#   comparable con el t0 de k6); las llegadas se programan con time.monotonic.
+# - Modelo abierto (PY-9, PY-14): una llegada cada 5 s, cada una en su hilo
+#   daemon, con como mucho 10 en vuelo; la que encuentra el tope es omitida.
+# - Cada hilo (PY-13) registra cualquier excepción como dato (estado 0 y la
+#   clase) y devuelve su hueco en un finally, bajo el cerrojo, en la MISMA
+#   sección crítica en la que escribe su línea (PY-21).
+# - SIGTERM (PY-15): el manejador solo pone una bandera (Event.set podría
+#   interbloquear al hilo principal dentro de Event.wait); el bucle duerme en
+#   tramos de 0,2 s. Python es el PID 1 y sin manejador el núcleo ignora
+#   SIGTERM (docker stop acabaría en SIGKILL).
+# - Cierre atómico (PY-21, PY-22): espera global de 15 s a las que están en
+#   vuelo y, bajo el cerrojo de las líneas, marca cerrado, toma abandonadas,
+#   escribe el cierre y sale con os._exit(0) sin soltar el cerrojo: una
+#   petición que acaba justo al vencer el plazo no se cuenta dos veces ni deja
+#   una línea después del cierre.
+CODIGO_SONDA_LOGIN_B = (
+    "import http.client, json, os, secrets, signal, ssl, sys, threading, time\n"
+    "cerrojo = threading.Lock()\n"
+    "estado = {'en_vuelo': 0, 'cerrado': False, 'parar': False, 'llegadas': 0, 'omitidas': 0}\n"
+    "\n"
+    "def nueva_conexion():\n"
+    "    return http.client.HTTPSConnection('localhost', 8443, timeout=15, context=ssl._create_unverified_context())\n"
+    "\n"
+    "def una_peticion(config, fabrica):\n"
+    "    email = 'sonda-b-' + secrets.token_hex(8) + '@estres.invalid'\n"
+    "    totp = '%06d' % secrets.randbelow(1000000)\n"
+    "    cuerpo = json.dumps({'empresa': config['empresa'], 'email': email, 'contrasena': config['contrasena'],\n"
+    "                         'codigo_totp': totp})\n"
+    "    inicio = time.time()\n"
+    "    try:\n"
+    "        c = fabrica()\n"
+    "        try:\n"
+    "            c.request('POST', '/v1/personal/sesiones', body=cuerpo.encode('utf-8'),\n"
+    "                      headers={'Content-Type': 'application/json'})\n"
+    "            r = c.getresponse()\n"
+    "            r.read()\n"
+    "            return {'estado': r.status, 'inicio': inicio, 'fin': time.time(),\n"
+    "                    'retry_after': r.getheader('Retry-After')}\n"
+    "        finally:\n"
+    "            c.close()\n"
+    "    except Exception as e:\n"
+    "        return {'estado': 0, 'inicio': inicio, 'fin': time.time(), 'retry_after': None,\n"
+    "                'error': type(e).__name__}\n"
+    "\n"
+    "def cuerpo_hilo(config, fabrica):\n"
+    "    r = None\n"
+    "    try:\n"
+    "        r = una_peticion(config, fabrica)\n"
+    "    except Exception as e:\n"
+    "        ahora = time.time()\n"
+    "        r = {'estado': 0, 'inicio': ahora, 'fin': ahora, 'retry_after': None, 'error': type(e).__name__}\n"
+    "    finally:\n"
+    "        with cerrojo:\n"
+    "            estado['en_vuelo'] -= 1\n"
+    "            if r is not None and not estado['cerrado']:\n"
+    "                if 'error' in r:\n"
+    "                    print(json.dumps({'estado': r['estado'], 'inicio': r['inicio'], 'fin': r['fin'],\n"
+    "                                      'retry_after': r['retry_after'], 'error': r['error']}), flush=True)\n"
+    "                else:\n"
+    "                    print(json.dumps({'estado': r['estado'], 'inicio': r['inicio'], 'fin': r['fin'],\n"
+    "                                      'retry_after': r['retry_after']}), flush=True)\n"
+    "\n"
+    "def llegar(config, fabrica, programada):\n"
+    "    with cerrojo:\n"
+    "        if estado['cerrado']:\n"
+    "            return None\n"
+    "        estado['llegadas'] += 1\n"
+    "        if estado['en_vuelo'] >= config['en_vuelo_max']:\n"
+    "            estado['omitidas'] += 1\n"
+    "            print(json.dumps({'omitida': programada}), flush=True)\n"
+    "            return None\n"
+    "        estado['en_vuelo'] += 1\n"
+    "    h = threading.Thread(target=cuerpo_hilo, args=(config, fabrica), daemon=True)\n"
+    "    h.start()\n"
+    "    return h\n"
+    "\n"
+    "def esperar_hilos(hilos, plazo):\n"
+    "    limite = time.monotonic() + plazo\n"
+    "    for h in hilos:\n"
+    "        h.join(max(0, limite - time.monotonic()))\n"
+    "\n"
+    "def cerrar(config, hilos, motivo):\n"
+    "    esperar_hilos(hilos, config['espera_al_parar_s'])\n"
+    "    with cerrojo:\n"
+    "        estado['cerrado'] = True\n"
+    "        print(json.dumps({'cierre': motivo, 'llegadas': estado['llegadas'], 'omitidas': estado['omitidas'],\n"
+    "                          'abandonadas': estado['en_vuelo']}), flush=True)\n"
+    "        os._exit(0)\n"
+    "\n"
+    "def al_recibir_senal(numero, marco):\n"
+    "    estado['parar'] = True\n"
+    "\n"
+    "def bucle(config, fabrica):\n"
+    "    t_inicio = time.monotonic()\n"
+    "    pared_inicio = time.time()\n"
+    "    periodo = config['periodo_s']\n"
+    "    hilos = []\n"
+    "    k = 0\n"
+    "    while True:\n"
+    "        if estado['parar']:\n"
+    "            cerrar(config, hilos, 'senal')\n"
+    "        ahora = time.monotonic()\n"
+    "        if ahora - t_inicio >= config['tope_s']:\n"
+    "            cerrar(config, hilos, 'tope')\n"
+    "        siguiente = t_inicio + periodo * k\n"
+    "        if ahora >= siguiente:\n"
+    "            h = llegar(config, fabrica, pared_inicio + periodo * k)\n"
+    "            if h is not None:\n"
+    "                hilos.append(h)\n"
+    "            hilos = [x for x in hilos if x.is_alive()]\n"
+    "            k += 1\n"
+    "            continue\n"
+    "        time.sleep(min(0.2, siguiente - ahora))\n"
+    "\n"
+    "if __name__ == '__main__':\n"
+    "    config = json.load(open(sys.argv[1], encoding='utf-8'))\n"
+    "    signal.signal(signal.SIGTERM, al_recibir_senal)\n"
+    "    bucle(config, nueva_conexion)\n"
+)
+
+
+def usa_sonda_login_b(modo, d2):
+    """True solo en L2 sin D2 (QA-M1): D2 no debe cambiar su λ (plan §2, A0) y
+    L7 usa otro arnés. Pura."""
+    return modo == "l2" and not d2
+
+
+def nombre_sonda_login_b(rep):
+    return f"{PREFIJO_EFIMEROS}sonda_login_b_r{rep}"
+
+
+class SondaLoginB:
+    """Ciclo de vida completo del contenedor de la sonda del login de B
+    (PY-1 a PY-3, PY-10 a PY-12, PY-23). Al crearla escribe su entrada en
+    /datos (nunca por argv ni por variables de entorno: lleva la contraseña
+    sintética, que el anti-fuga vigila) y lanza el contenedor; parar() lo
+    detiene de forma ordenada, recoge su salida y lo borra. Ningún fallo de la
+    sonda es PARADA: L2 se mide igual y la sonda queda "sin dato". NADA de
+    except Exception: taparía, por ejemplo, un KeyError del propio código."""
+
+    def __init__(self, ej, rep, salida_rep, tope_s):
+        self.nombre = nombre_sonda_login_b(rep)
+        self.salida_rep = salida_rep
+        self.parada = False
+        self.lanzada = False
+        self.id = None
+        self.pasos = {}
+        self.rm_tras_run = None
+        entrada = {"empresa": ej.id_b, "contrasena": ej.contrasena, "periodo_s": PERIODO_SONDA_LOGIN_B_S,
+                   "tope_s": tope_s, "en_vuelo_max": EN_VUELO_MAX_SONDA_LOGIN_B,
+                   "espera_al_parar_s": ESPERA_AL_PARAR_SONDA_LOGIN_B_S}
+        (ej.datos / "sonda_login_b.json").write_text(json.dumps(entrada), encoding="utf-8", newline="\n")
+        try:
+            # Una sola lista literal con ej.imagen dentro (la guarda B3 la ve).
+            # Clase control: su die no es muerte de Canario ni instrumento
+            # desconocido, y el prefijo canario_estres_ hace que limpiar_efimeros
+            # la borre con PARADA o Ctrl+C. SIN_ETIQUETAS_COMPOSE es obligatorio
+            # (E20): sin él, `docker compose logs api` recogería su salida en
+            # log_api.txt. Sin --rm: se lee (logs e inspect) antes de borrarlo.
+            r = ejecutar(["docker", "run", "-d", "--name", self.nombre, "--label", "canario.estres=control",
+                          *SIN_ETIQUETAS_COMPOSE, "--network", f"container:{ej.ids['caddy']}", "--read-only",
+                          "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "64",
+                          "--memory", "64m", "--user", USUARIO_API, "--cpuset-cpus", ej.cpus_k6,
+                          "--mount", f"type=bind,src={ej.datos},dst=/datos,readonly", "--entrypoint", "python",
+                          ej.imagen, "-I", "-c", CODIGO_SONDA_LOGIN_B, "/datos/sonda_login_b.json"],
+                         timeout=PLAZO_DOCKER_SONDA_S)
+        except subprocess.TimeoutExpired:
+            # Lo que muere es el cliente docker, no el demonio: el contenedor
+            # puede haber arrancado. Se borra por NOMBRE en el momento.
+            self.pasos["run"] = f"supera {PLAZO_DOCKER_SONDA_S} s"
+            try:
+                rm = ejecutar(["docker", "rm", "-f", self.nombre], timeout=PLAZO_RM_SONDA_S)
+                self.rm_tras_run = "ok" if rm.rc == 0 else f"codigo {rm.rc}"
+            except subprocess.TimeoutExpired:
+                self.rm_tras_run = f"supera {PLAZO_RM_SONDA_S} s"
+            p(f"   sonda del login de B: docker run supera {PLAZO_DOCKER_SONDA_S} s (sin dato)")
+            return
+        if r.rc != 0:
+            self.pasos["run"] = f"codigo {r.rc}"
+            p(f"   sonda del login de B: docker run falla con codigo {r.rc} (sin dato)")
+            return
+        self.pasos["run"] = "ok"
+        self.lanzada = True
+        self.id = r.out.strip()
+
+    def _paso(self, paso, args, plazo):
+        """Una llamada a Docker con su plazo y su except explícito. Anota el
+        resultado del paso y devuelve el R solo con rc 0."""
+        try:
+            r = ejecutar(args, timeout=plazo)
+        except subprocess.TimeoutExpired:
+            self.pasos[paso] = f"supera {plazo} s"
+            return None
+        if r.rc != 0:
+            self.pasos[paso] = f"codigo {r.rc}"
+            return None
+        self.pasos[paso] = "ok"
+        return r
+
+    def parar(self):
+        """stop -t 20, wait, logs, inspect y rm -f, siempre por NOMBRE (también
+        si no se lanzó: un run vencido pudo arrancarlo). Idempotente: la marca
+        se pone al ENTRAR (PY-12), así que si parar() lanza en la llamada a
+        mano, el callback de la ExitStack no lo repite y una excepción suya
+        nunca sustituye a la PARADA original de k6. El rm -f va en un finally:
+        se intenta también si falló un paso anterior."""
+        if self.parada:
+            return
+        self.parada = True
+        codigo, oom, fin = None, None, None
+        try:
+            self._paso("stop", ["docker", "stop", "-t", "20", self.nombre], PLAZO_DOCKER_SONDA_S)
+            self._paso("wait", ["docker", "wait", self.nombre], PLAZO_WAIT_SONDA_S)
+            r = self._paso("logs", ["docker", "logs", self.nombre], PLAZO_DOCKER_SONDA_S)
+            if r is not None:
+                # stdout son las líneas JSON; stderr, acotado (los dos entran en
+                # el anti-fuga, como todo lo de la salida).
+                (self.salida_rep / "sonda_login_b.jsonl").write_text(r.out, encoding="utf-8", newline="\n")
+                (self.salida_rep / "sonda_login_b.err").write_text(r.err[-TOPE_ERR_SONDA:], encoding="utf-8",
+                                                                   newline="\n")
+            r = self._paso("inspect", ["docker", "inspect", "--format", "{{json .State}}", self.nombre],
+                           PLAZO_DOCKER_SONDA_S)
+            if r is not None:
+                try:
+                    st = json.loads(r.out)
+                    codigo, oom, fin_texto = st["ExitCode"], st["OOMKilled"], st["FinishedAt"]
+                    if not isinstance(codigo, int) or not isinstance(oom, bool) or not isinstance(fin_texto, str):
+                        raise TypeError("tipos inesperados en .State")
+                    fin = a_epoch(fin_texto)
+                except (ValueError, KeyError, TypeError):
+                    # Como ejecutar_k6 con contextlib.suppress(ValueError): un
+                    # .State ilegible es un dato que falta, no una excepción.
+                    self.pasos["inspect"] = "inspect ilegible"
+                    codigo, oom, fin = None, None, None
+        finally:
+            self._paso("rm", ["docker", "rm", "-f", self.nombre], PLAZO_RM_SONDA_S)
+            # PY-23: el borrado se confirma mirando si el nombre sigue listado,
+            # no por el rc del rm (con un contenedor que nunca existió puede ser
+            # 1 según la versión del CLI y daría una falsa alarma). PY-24: la
+            # barra inicial es opcional (^/?), porque según la versión del motor
+            # el nombre se compara con o sin ella; sin esto, un contenedor que
+            # sigue listado podría no casar y darse por borrado.
+            try:
+                ps = ejecutar(["docker", "ps", "-a", "-q", "--filter", f"name=^/?{self.nombre}$"],
+                              timeout=PLAZO_DOCKER_SONDA_S)
+                rm_confirmado = ps.rc == 0 and not ps.out.strip()
+            except subprocess.TimeoutExpired:
+                rm_confirmado = False
+            estado_sonda = {"lanzada": self.lanzada, "id": self.id, "pasos": self.pasos, "codigo": codigo, "oom": oom,
+                            "fin": fin, "rm_confirmado": rm_confirmado, "rm_tras_run": self.rm_tras_run}
+            (self.salida_rep / "sonda_login_b_estado.json").write_text(json.dumps(estado_sonda), encoding="utf-8",
+                                                                       newline="\n")
+
+
+def id_sonda_login_b(salida_rep):
+    """Id del contenedor de la sonda leído de su _estado.json, o None (PY-19:
+    entra en el conjunto que evaluar_vigilancia descuenta)."""
+    try:
+        estado_sonda = json.loads((salida_rep / "sonda_login_b_estado.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    ident = estado_sonda.get("id") if isinstance(estado_sonda, dict) else None
+    return ident if isinstance(ident, str) and ident else None
+
+
+def leer_sonda_login_b(salida_rep):
+    """(lineas, estado, motivo) de la sonda: las líneas crudas del .jsonl, el
+    dict del _estado.json y None, o (None, None, "sin dato: <fichero> ausente")
+    si falta alguno (o el estado no es legible)."""
+    ruta_lineas = salida_rep / "sonda_login_b.jsonl"
+    ruta_estado = salida_rep / "sonda_login_b_estado.json"
+    for ruta in (ruta_lineas, ruta_estado):
+        if not ruta.is_file():
+            return None, None, f"sin dato: {ruta.name} ausente"
+    try:
+        lineas = ruta_lineas.read_text(encoding="utf-8", errors="replace").splitlines()
+        estado_sonda = json.loads(ruta_estado.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, None, f"sin dato: {ruta_estado.name} ilegible"
+    if not isinstance(estado_sonda, dict):
+        return None, None, f"sin dato: {ruta_estado.name} ilegible"
+    return lineas, estado_sonda, None
+
+
+def _numero(valor):
+    return isinstance(valor, (int, float)) and not isinstance(valor, bool)
+
+
+def linea_sonda_valida(dato):
+    """El dict de una línea de la sonda si sus claves son exactamente uno de los
+    cuatro conjuntos y sus valores tienen el tipo esperado; None si no (línea
+    ilegible). Pura."""
+    if not isinstance(dato, dict) or frozenset(dato) not in CLAVES_SONDA_LOGIN_B:
+        return None
+    if "estado" in dato:
+        ok = (isinstance(dato["estado"], int) and not isinstance(dato["estado"], bool) and _numero(dato["inicio"])
+              and _numero(dato["fin"]) and (dato["retry_after"] is None or isinstance(dato["retry_after"], str))
+              and ("error" not in dato or isinstance(dato["error"], str)))
+    elif "omitida" in dato:
+        ok = _numero(dato["omitida"])
+    else:
+        ok = (dato["cierre"] in ("senal", "tope")
+              and all(isinstance(dato[c], int) and not isinstance(dato[c], bool)
+                      for c in ("llegadas", "omitidas", "abandonadas")))
+    return dato if ok else None
+
+
+def fase_de_instante(t, t0, fases):
+    """Nombre de la fase de un instante, semiabierta como faseDe de fases.js
+    (desde_s <= t - t0 < hasta_s), o None fuera de todas."""
+    rel = t - t0
+    return next((f["nombre"] for f in fases if f["desde_s"] <= rel < f["hasta_s"]), None)
+
+
+def resumir_sonda_login_b(lineas, estado_sonda, t0, fases, fin_vm_k6):
+    """Resumen de la sonda del login de B en una repetición de L2. Pura.
+
+    lineas: las líneas crudas del .jsonl; estado_sonda: el _estado.json; t0: el
+    de k6 (cada respuesta se asigna a su fase por su inicio; lo que cae antes
+    de t0 no cuenta); fin_vm_k6: el fin de k6 (PY-17).
+
+    La sonda queda SIN CONCLUSION y "completa" False, con el primer motivo que
+    se cumpla: no lanzada o algún paso sin ok; codigo != 0 (137 = parada a la
+    fuerza) u oom; líneas ilegibles; sin cierre o cierre por tope; la
+    identidad de recuento (llegadas = respuestas + omitidas + abandonadas, y
+    las líneas omitida = omitidas del cierre); un error fuera de
+    CLASES_ERROR_RED_SONDA. Después, los controles de recuento de la BASE (al
+    menos 23 respuestas, todas 401) y de la INUNDACIÓN (al menos 23): NO quitan
+    "completa" (la sonda vio todo su tráfico), solo impiden publicar la
+    fracción. Devuelve {"estado" ("PASA" o "SIN CONCLUSION"), "motivo",
+    "completa", "respuestas", "z_sonda", "abandonadas", "por_fase",
+    "omitidas_por_fase", "inundacion", "tras_fin_k6", "fin", "rm_confirmado",
+    "ilegibles"}."""
+    respuestas, omitidas, cierres = [], [], []
+    ilegibles = 0
+    for cruda in lineas:
+        if not cruda.strip():
+            continue
+        try:
+            dato = linea_sonda_valida(json.loads(cruda))
+        except ValueError:
+            dato = None
+        if dato is None:
+            ilegibles += 1
+        elif "estado" in dato:
+            respuestas.append(dato)
+        elif "omitida" in dato:
+            omitidas.append(dato["omitida"])
+        else:
+            cierres.append(dato)
+    nombres = [f["nombre"] for f in fases]
+    por_fase = {n: 0 for n in nombres}
+    omitidas_por_fase = {n: 0 for n in nombres}
+    for r in respuestas:
+        fase = fase_de_instante(r["inicio"], t0, fases)
+        if fase is not None:
+            por_fase[fase] += 1
+    # PY-10: cada omitida, a su fase con su hora programada (nunca en proporción).
+    for t in omitidas:
+        fase = fase_de_instante(t, t0, fases)
+        if fase is not None:
+            omitidas_por_fase[fase] += 1
+    carga = [r for r in respuestas if fase_de_instante(r["inicio"], t0, fases) == "carga"]
+    base = [r for r in respuestas if fase_de_instante(r["inicio"], t0, fases) == "base"]
+    estados_carga = collections.Counter(r["estado"] for r in carga)
+    inundacion = {"n": len(carga), "n503": estados_carga.get(503, 0), "n401": estados_carga.get(401, 0),
+                  "n0": estados_carga.get(0, 0),
+                  "otros": {e: c for e, c in sorted(estados_carga.items()) if e not in (0, 401, 503)}}
+    cierre = cierres[0] if len(cierres) == 1 else None
+    abandonadas = cierre["abandonadas"] if cierre is not None else 0
+    pasos = estado_sonda.get("pasos") or {}
+    errores_no_previstos = sorted({r["error"] for r in respuestas
+                                   if "error" in r and r["error"] not in CLASES_ERROR_RED_SONDA})
+    motivo, completa = None, True
+    if not estado_sonda.get("lanzada"):
+        motivo = "no lanzada"
+    elif any(v != "ok" for v in pasos.values()) or set(pasos) != {"run", "stop", "wait", "logs", "inspect", "rm"}:
+        motivo = "pasos de docker: " + ", ".join(f"{k} {v}" for k, v in sorted(pasos.items()))
+    elif estado_sonda.get("codigo") != 0:
+        motivo = f"codigo {estado_sonda.get('codigo')}"
+    elif estado_sonda.get("oom"):
+        motivo = "oom"
+    elif ilegibles:
+        motivo = f"{ilegibles} lineas ilegibles"
+    elif not cierres:
+        motivo = "sin cierre"
+    elif len(cierres) > 1:
+        motivo = f"{len(cierres)} lineas de cierre"
+    elif cierre["cierre"] == "tope":
+        motivo = "cierre por tope (termino antes de que la parasen)"
+    elif (cierre["llegadas"] != len(respuestas) + cierre["omitidas"] + cierre["abandonadas"]
+          or len(omitidas) != cierre["omitidas"]):
+        motivo = (f"lineas perdidas (llegadas {cierre['llegadas']}, respuestas {len(respuestas)}, omitidas "
+                  f"{cierre['omitidas']} con {len(omitidas)} lineas, abandonadas {cierre['abandonadas']})")
+    elif errores_no_previstos:
+        motivo = "error no previsto: " + ", ".join(errores_no_previstos)
+    if motivo is not None:
+        completa = False
+    else:
+        # Controles de recuento (no quitan "completa").
+        if len(base) < MINIMO_RESPUESTAS_FASE_SONDA or any(r["estado"] != 401 for r in base):
+            motivo = (f"control de la BASE: {len(base)} respuestas (minimo {MINIMO_RESPUESTAS_FASE_SONDA}), "
+                      f"estados {dict(sorted(collections.Counter(r['estado'] for r in base).items()))}")
+        elif len(carga) < MINIMO_RESPUESTAS_FASE_SONDA:
+            motivo = f"INUNDACION con {len(carga)} respuestas (minimo {MINIMO_RESPUESTAS_FASE_SONDA})"
+    tras = (sum(1 for r in respuestas if r["inicio"] >= fin_vm_k6) if fin_vm_k6 is not None else None)
+    return {"estado": "SIN CONCLUSION" if motivo is not None else "PASA", "motivo": motivo, "completa": completa,
+            "respuestas": respuestas, "z_sonda": [r for r in respuestas if r["estado"] == 0],
+            "abandonadas": abandonadas, "por_fase": por_fase, "omitidas_por_fase": omitidas_por_fase,
+            "inundacion": inundacion, "tras_fin_k6": tras, "fin": estado_sonda.get("fin"),
+            "rm_confirmado": estado_sonda.get("rm_confirmado") is True, "ilegibles": ilegibles,
+            "omitidas": len(omitidas)}
+
+
+def texto_coma(valor, decimales):
+    """Número con coma decimal, para las líneas en castellano."""
+    return f"{valor:.{decimales}f}".replace(".", ",")
+
+
+def lineas_sonda_login_b(res, filas):
+    """Líneas de información de la sonda (4.3). filas: las de k6, para la
+    fracción de 503 del login de A en la INUNDACIÓN. Ni veredicto ni validez:
+    su control de la BASE solo califica esta línea (excepción expresa a E5)."""
+    if not res["completa"]:
+        return [f"   sonda del login de B: SIN CONCLUSION ({res['motivo']})"]
+    inu = res["inundacion"]
+    por_fase = "/".join(str(res["por_fase"].get(n, 0)) for n in ("cal", "base", "carga", "recup"))
+    omit = ", ".join(f"{n} {c}" for n, c in res["omitidas_por_fase"].items() if c) or "ninguna"
+    fin = ("sin medir" if res["fin"] is None
+           else f"{datetime.datetime.fromtimestamp(res['fin'], datetime.UTC):%H:%M:%S} UTC")
+    pct503 = f"{inu['n503'] / inu['n']:.0%}" if inu["n"] else "sin dato"
+    login_a = [f for f in filas if f["nombre"] == "login_email" and f.get("fase") == "carga"]
+    pct_a = f"{sum(1 for f in login_a if f['estado'] == 503) / len(login_a):.1%}" if login_a else "sin dato"
+    referencia = (f"c/lambda = {texto_coma(C_LOGIN_HASH, 0)}/{texto_coma(TASA_INUNDACION_CONGELADA, 2)} = "
+                  f"{texto_coma(C_LOGIN_HASH / TASA_INUNDACION_CONGELADA, 2)} (c de threat-model l.705, literal)")
+    texto = (f"   sonda del login de B (informacion, fuera de k6, 1 cada 5 s): respuestas por fase "
+             f"cal/base/carga/recup {por_fase}; INUNDACION n={inu['n']} 503={inu['n503']} ({pct503}) "
+             f"401={inu['n401']} estado 0={inu['n0']} otros={inu['otros']} omitidas={res['omitidas']} (por fase: "
+             f"{omit}) abandonadas={res['abandonadas']}; tras el fin de k6: "
+             f"{'sin medir' if res['tras_fin_k6'] is None else res['tras_fin_k6']} respuestas, fin de la sonda {fin}")
+    if res["motivo"] is not None:
+        return [texto + f"; 503 del login de A en k6: {pct_a}",
+                f"   sonda del login de B: SIN CONCLUSION ({res['motivo']}): no se publica la fraccion"]
+    texto += (f"; admitidas (401) {inu['n401']}/{inu['n']} = {texto_coma(inu['n401'] / inu['n'], 2)} frente a "
+              f"{referencia}; 503 del login de A en k6: {pct_a}")
+    salida = [texto]
+    if res["omitidas_por_fase"].get("carga"):
+        salida.append("   sonda del login de B: hay omitidas en la INUNDACION: la fraccion puede estar sesgada (PY-9)")
+    return salida
 
 
 def esperar_ventana(periodo_s, minimo_s):
@@ -5898,7 +7080,23 @@ def ejecutar_repeticion_fases(ej, modo, rep, n_reps):
             args_red = (["--network", RED_EDGE, "--ip", IP_TRAEFIK] if http_prod
                         else ["--network", f"container:{ej.ids['caddy']}"])
             script = "l3.js" if http_prod else "fases.js"
+            sonda = None
+            if usa_sonda_login_b(modo, ej.d2):
+                # La sonda del login de B se lanza justo antes de k6 y se da de
+                # alta en la pila en la línea siguiente: registrada después de
+                # registro_api, el orden inverso de la ExitStack la para antes que
+                # el log de la API, también si k6 lanza. El tope es solo de
+                # seguridad: la sonda corre hasta que la paran.
+                tope_s = (espera + duracion_total(escenarios, humos) + INICIALIZACION_S + GRACEFUL_STOP_S
+                          + MARGEN_SONDA_LOGIN_B_S)
+                sonda = SondaLoginB(ej, rep, salida_rep, tope_s)
+                pila.callback(sonda.parar)
             k6 = ejecutar_k6(contexto, nombre, script, args_red, espera + duracion_total(escenarios, humos), salida_k6)
+            if sonda is not None:
+                # Parada ordenada en cuanto vuelve k6, antes del control de setup()
+                # y del reposo, para que el reposo de la memoria quede lo más "sin
+                # tráfico" posible (no del todo: PY-17, declarado en D9).
+                sonda.parar()
             if "CONTROL_421" in k6["registro"] or "CONTROL_SETUP" in k6["registro"]:
                 # S10: el control de setup() de k6 (Host de produccion hacia la API y, en L3b, la
                 # pagina del denunciante) no se cumple: el montaje no es el de produccion.
@@ -5946,8 +7144,20 @@ def analizar_repeticion_fases(ej, modo, rep, salida_rep, salida_k6, k6, fases, f
         cpu = cpu_en_ventana([salida_k6 / "stats.txt", stats_ruta], k6["desfase"], t0, t0 + fases[-1]["hasta_s"])
     comun += validez_generador(k6, t0, datos, insuficientes, cpu, es_http=modo in MODOS_PRODUCCION)
     desde = k6["inicio_vm"] if k6["inicio_vm"] is not None else t_ini
-    vig = evaluar_vigilancia(ej, rep, ticks, t_ini, {k6["k6_id"]}, muertos_al_final, desde, fin_reposo_vm)
+    # PY-19 (hipótesis declarada): si el memory.events del cgroup padre es
+    # jerárquico, un OOM de la sonda del login de B (--memory 64m) subiría su
+    # contador; su id entra en el conjunto que se descuenta, como k6. Sigue
+    # siendo FALLA si muere Canario; solo cambia la causa publicada.
+    propios = {k6["k6_id"]}
+    id_sonda = id_sonda_login_b(salida_rep)
+    if id_sonda is not None:
+        propios.add(id_sonda)
+    vig = evaluar_vigilancia(ej, rep, ticks, t_ini, propios, muertos_al_final, desde, fin_reposo_vm)
     comun += vig["fallos"]
+    # PY-8: el Registro de la API se llama log_api; si murió (ya es un fallo de
+    # validez en evaluar_vigilancia), su log está incompleto y la conciliación
+    # con n dice "sin dato" en vez de publicar un n bajo.
+    log_api_completo = "log_api" not in muertos_al_final
     if modo == "pico" and rep == 1:
         # C5 (plan v4.2, cambio 7): la sonda de descartes corre en la repetición 1,
         # después de t_ini; su servidor tiene que morir clasificado como sonda.
@@ -5970,32 +7180,55 @@ def analizar_repeticion_fases(ej, modo, rep, salida_rep, salida_k6, k6, fases, f
         partes[nombres[0]]["validez"] = list(fallos_previos)
     elif modo == "l2":
         partes, extra = analizar_l2(filas, datos, t0, fases, insuficientes, salida_rep, vig, k6, lector_vivo, fin_reposo_vm,
-                                   arranques_redis_desde(ej, t_ini))
+                                   arranques_redis_desde(ej, t_ini), log_api_completo,
+                                   usa_sonda_login_b(modo, ej.d2))
         comun += extra
     elif modo == "pico":
         partes, extra = analizar_pico(filas, datos, t0, fases, insuficientes, vig["reinicios"])
         comun += extra
     elif modo == "l3":
         partes = analizar_l3(filas, datos, t0, frontera, fallos_previos, salida_rep, fases, ips,
-                               arranques_redis_desde(ej, t_ini))
+                               arranques_redis_desde(ej, t_ini), log_api_completo)
     elif modo == "l7":
         partes, extra = analizar_l7(filas, datos, t0, fases, insuficientes, salida_rep, k6, stats_ruta,
-                                    fallos_previos, arranques_redis_desde(ej, t_ini))
+                                    fallos_previos, arranques_redis_desde(ej, t_ini), log_api_completo)
         comun += extra
     else:
-        partes = analizar_l3b(filas, datos, t0, frontera, fases, insuficientes, fallos_previos, salida_rep, ips)
+        partes = analizar_l3b(filas, datos, t0, frontera, fases, insuficientes, fallos_previos, salida_rep, ips,
+                              arranques_redis_desde(ej, t_ini), log_api_completo)
     veredictos = {}
     for n, parte in partes.items():
         veredictos[n] = veredicto_con_validez(parte["resultado"], comun + parte["validez"], parte["control_ataque"],
                                               vig["muertes"])
         motivos = veredictos[n][1]
         p(f"   repeticion {rep}, {n}: {veredictos[n][0]}" + (f" ({'; '.join(motivos)})" if motivos else ""))
+    # H4 por repetición (B4, PY-4): con el veredicto COMPLETO de L7 de esta
+    # repetición, que ya incluye comun, la validez de la parte y las muertes.
+    if modo == "l7" and "l7" in veredictos:
+        p(linea_h4_repeticion(rep, veredictos["l7"], partes["l7"]["detalle"]))
+    # M1 por repetición (plan tanda 4, §3 y C10): solo en L2 y en L3b-b (nunca
+    # L3b-a), y nunca en D2, que tiene su propia tabla. Información: la CPU va
+    # al detalle de la parte y no toca ningún veredicto.
+    if modo in ("l2", "l3b") and not ej.d2:
+        nombre = "l2" if modo == "l2" else "l3b-b"
+        if nombre in partes and nombre in veredictos:
+            cpu_m1, huecos_m1 = cpu_api_en_carga(stats_ruta, k6["desfase"], t0, fases)
+            partes[nombre]["detalle"]["cpu_api_m1"] = cpu_m1
+            partes[nombre]["detalle"]["huecos_m1"] = huecos_m1
+            p(linea_m1_repeticion(rep, nombre, veredictos[nombre], partes[nombre]["detalle"]))
+    # t_ini (el valor final, tras la espera de medianoche) y fin_reposo_vm: el
+    # tramo en que el lanzador toca la pila, para la franja de L7 (P-L7).
     return {"modo": modo, "repeticion": rep, "muertes": vig["muertes"], "reinicios": vig["reinicios"], "comun": comun,
-            "partes": partes, "veredictos": veredictos}
+            "partes": partes, "veredictos": veredictos, "t_ini": t_ini, "fin_reposo_vm": fin_reposo_vm}
 
 
 def analizar_l2(filas, datos, t0, fases, insuficientes, salida_rep, vig, k6, lector_vivo, fin_reposo_vm,
-                arranques_redis):
+                arranques_redis, log_api_completo, sonda_aplica):
+    """L2 con, además (tanda 3), las cotas de saturación por fase, la sonda del
+    login de B y H14. log_api_completo y sonda_aplica son obligatorios, sin
+    valor por defecto (PY-8, PY-20): olvidarlos es un TypeError visible. Con
+    sonda_aplica False (D2), la sonda "no aplica", nunca un "ausente" que
+    suene a fallo."""
     victimas, f_base = analizar_victimas(filas, t0, fases, insuficientes, datos["descartes"])
     login, efectivo = analizar_login(filas, t0, fases, insuficientes, datos["descartes"], "login_email")
     veredictos = veredictos_victimas(victimas)
@@ -6016,6 +7249,23 @@ def analizar_l2(filas, datos, t0, fases, insuficientes, salida_rep, vig, k6, lec
     senales = senales_por_fase(salida_rep, fases, t0, arranques_redis)
     for f in fases:
         p(f"   senales del log en {f['nombre']}: {texto_senales(senales[f['nombre']]) or 'ninguna'}")
+    publicar_cotas_por_fase(salida_rep, fases, t0, log_api_completo)
+    # Sonda del login de B (información): no entra en ningún veredicto ni en la
+    # validez de L2; sus 401 y 503 no están en filas, así que no tocan fuera_429.
+    sonda = None
+    if sonda_aplica:
+        lineas_sonda, estado_sonda, motivo_sonda = leer_sonda_login_b(salida_rep)
+        if motivo_sonda is not None:
+            sonda = {"estado": "SIN CONCLUSION", "motivo": motivo_sonda, "completa": False, "respuestas": [],
+                     "z_sonda": [], "abandonadas": 0, "rm_confirmado": True}
+            p(f"   sonda del login de B: SIN CONCLUSION ({motivo_sonda})")
+        else:
+            sonda = resumir_sonda_login_b(lineas_sonda, estado_sonda, t0, fases, k6.get("fin_vm"))
+            for linea in lineas_sonda_login_b(sonda, filas):
+                p(linea)
+    else:
+        p("   sonda del login de B: no aplica (D2)")
+    informar_503(filas, salida_rep, log_api_completo, sonda=sonda)
     memoria_informativa(vig, k6, lector_vivo, fin_reposo_vm)
     validez = list(f_base)
     fuera_429 = [f for f in filas if f["estado"] == 429]
@@ -6029,8 +7279,13 @@ def analizar_l2(filas, datos, t0, fases, insuficientes, salida_rep, vig, k6, lec
     p(f"   reloj de fases (H15): {texto}")
     if not ok:
         comun.append(fallo("reloj de fases: " + texto))
+    detalle = {"victimas": victimas, "login": login}
+    if sonda is not None and sonda["completa"] and sonda["motivo"] is None:
+        # Solo los recuentos de la INUNDACIÓN, para la suma de agregar_fases.
+        detalle["sonda_login_b"] = {"n": sonda["inundacion"]["n"], "n401": sonda["inundacion"]["n401"],
+                                    "n503": sonda["inundacion"]["n503"]}
     return {"l2": {"resultado": resultado, "validez": validez, "control_ataque": efectivo,
-                   "detalle": {"victimas": victimas, "login": login}}}, comun
+                   "detalle": detalle}}, comun
 
 
 def descartes_de_rutas(descartes_csv, t0):
@@ -6162,18 +7417,74 @@ def analizar_carga_por_ip(filas, datos, escenario, aceptado, limite, ventana_s, 
     return veredicto, texto, pares
 
 
-def informar_503(filas, salida_rep):
-    """H14 (informativo): los 503 de k6 conciliados uno a uno, por hora, con las
-    líneas EVENTO del log de la API."""
-    marcas = [m for m, msg in leer_log(salida_rep / "log_api.txt") if PATRON_EVENTO_503.search(msg)]
-    intervalos = [(f["inicio"], f["fin"]) for f in filas if f["estado"] == 503]
-    c = conciliar_503(intervalos, marcas)
-    p(f"   informacion (H14): {len(intervalos)} respuestas 503 en k6 y {len(marcas)} lineas EVENTO en el log de la "
-      f"API: {c['emparejados']} emparejadas por hora (2 s de tolerancia), {c['sin_evento']} 503 sin linea, "
-      f"{c['eventos_sin_503']} lineas sin 503")
+def informar_503(filas, salida_rep, log_api_completo, sonda=None):
+    """H14 (información, no cambia ningún veredicto ni la validez): dos líneas.
+
+    1. El uno a uno en dos pasos (conciliar_uno_a_uno) de los 503 de k6 y de la
+       sonda del login de B con las líneas "una por 503" del log de la API.
+    2. La conciliación de los 503 de hash que quedan sin línea con el n de las
+       ventanas de saturación (conciliar_n).
+
+    log_api_completo: obligatorio, sin valor por defecto (como PY-6): olvidarlo
+    debe ser un TypeError visible; con False (el streamer del log murió) se
+    publica "incompleto: sin dato", nunca un n bajo. sonda: None fuera de L2 y
+    en D2; en L2, el resultado de resumir_sonda_login_b. Si la sonda no está
+    completa, la línea de hash dice "sin dato" (su tráfico pudo sumar a n sin
+    estar en el registro); la del uno a uno se publica igual."""
+    if not log_api_completo:
+        p("   informacion (H14): log_api.txt incompleto: sin dato")
+        return
+    leido = leer_log_api(salida_rep / "log_api.txt")
+    if leido is None:
+        p("   informacion (H14): log_api.txt ausente: sin dato")
+        return
+    lineas = [(m, clase_503(msg)) for m, msg in leido["lineas"]]
+    lineas = [(m, clase) for m, clase in lineas if clase is not None]
+    k6_503 = [f for f in filas if f["estado"] == 503]
+    sin_hash = [(f["inicio"], f["fin"], "k6") for f in k6_503 if f["nombre"] not in RUTAS_HASH]
+    con_hash = [(f["inicio"], f["fin"], "k6") for f in k6_503 if f["nombre"] in RUTAS_HASH]
+    respuestas_sonda = sonda["respuestas"] if sonda is not None else []
+    # PY-4: los 503 de la sonda pasan por el uno a uno (paso 2), no directos a la de hash.
+    con_hash += [(r["inicio"], r["fin"], "sonda") for r in respuestas_sonda if r["estado"] == 503]
+    n_sonda = sum(1 for r in respuestas_sonda if r["estado"] == 503)
+    u1 = conciliar_uno_a_uno(sin_hash, con_hash, lineas)
+    origen = f"k6 {len(k6_503)}" + (f", sonda {n_sonda}" if sonda is not None else "")
+    p(f"   informacion (H14, uno a uno): {len(k6_503) + n_sonda} respuestas 503 ({origen}) y {len(lineas)} lineas uno "
+      f"a uno en el log de la API: {u1['e1']} emparejadas con rutas sin hash, {u1['k']} con rutas de hash (k), "
+      f"{u1['sin_linea']} 503 sin linea, {u1['u']} lineas sin 503 (u)"
+      + (f"; {leido['sin_marca']} lineas del log sin marca" if leido["sin_marca"] else ""))
+    vs = ventanas_saturacion(leido["lineas"])
+    n_total = sum(d["n"] for d in vs["ventanas"].values())
+    hay_rutas_hash = any(f["nombre"] in RUTAS_HASH for f in filas) or sonda is not None
+    if not hay_rutas_hash:
+        p(f"   informacion (H14, hash): sin rutas de hash en esta prueba; n {n_total}")
+        return
+    if sonda is not None and not sonda["rm_confirmado"]:
+        p("   informacion (H14, hash): sin dato (posible trafico de la sonda fuera de registro)")
+        return
+    if sonda is not None and not sonda["completa"]:
+        p(f"   informacion (H14, hash): sin dato (sonda del login de B incompleta: {sonda['motivo']})")
+        return
+    libres = [con_hash[i] for i in u1["hash_libres"]]
+    estados_0 = {"k6": [f for f in filas if f["estado"] == 0 and f["nombre"] in RUTAS_HASH],
+                 "sonda": sonda["z_sonda"] if sonda is not None else None,
+                 "abandonadas": sonda["abandonadas"] if sonda is not None else None}
+    inicios = [f["inicio"] for f in filas] + [r["inicio"] for r in respuestas_sonda]
+    fines = [f["fin"] for f in filas] + [r["fin"] for r in respuestas_sonda]
+    rango = (min(inicios), max(fines)) if inicios else None
+    c = conciliar_n(libres, estados_0, vs["ventanas"], u1["k"], u1["u"], rango)
+    cotas = sum(1 for d in vs["ventanas"].values() if d["cota_inferior"])
+    no_cuadran = "; ".join(f"{datetime.datetime.fromtimestamp(w, datetime.UTC):%H:%M} seguros {s} ambiguos {a} "
+                           f"n {n}{' o mas' if cota else ''}" for w, s, a, n, cota in c["ventanas_no_cuadran"][:5])
+    p(f"   informacion (H14, hash): seguros {c['seguros']}, ambiguos {c['ambiguos']}, n {c['n']} (admisiones "
+      f"{vs['admisiones']}, resumenes {vs['resumenes']}, perdidos {vs['perdidos']}, caidos {vs['caidos']}, anomalas "
+      f"{len(vs['anomalas'])}, internos {vs['internos']}; n es cota inferior en {cotas} ventanas): "
+      f"{c['seguros']} <= {c['n']} <= {c['seguros'] + c['ambiguos']} {c['resultado']}; ventanas que no cuadran: "
+      f"{no_cuadran or 'ninguna'}; {c['rapidos']} 503 de hash en menos de 2,0 s; n fuera de la carga {c['fuera']}"
+      + (f"; anomalas: {vs['anomalas'][:5]}" if vs["anomalas"] else ""))
 
 
-def analizar_l3(filas, datos, t0, frontera, fallos_previos, salida_rep, fases, ips, arranques_redis):
+def analizar_l3(filas, datos, t0, frontera, fallos_previos, salida_rep, fases, ips, arranques_redis, log_api_completo):
     validez = list(fallos_previos)
     veredicto, texto, pares = analizar_carga_por_ip(filas, datos, "seguimiento_ips", 404, LIMITE_SEGUIMIENTO,
                                                     VENTANA_SEGUIMIENTO_S, frontera, ips["carga"], validez)
@@ -6197,7 +7508,8 @@ def analizar_l3(filas, datos, t0, frontera, fallos_previos, salida_rep, fases, i
       f"{maximo} (se espera como mucho 120; IP {ip_max})")
     senales = senales_por_fase(salida_rep, fases, t0, arranques_redis)["carga"]
     p(f"   informacion (H-R): senales del log: {texto_senales(senales) or 'ninguna'}")
-    informar_503(filas, salida_rep)
+    publicar_cotas_por_fase(salida_rep, fases, t0, log_api_completo)
+    informar_503(filas, salida_rep, log_api_completo)
     sonda = [f for f in filas if f["nombre"] == "sonda_salud"]
     con_503 = {int(f["inicio"] // 10) for f in propias if f["estado"] == 503}
     p("   informacion (contencion del GIL): p95 de sonda_salud "
@@ -6207,7 +7519,13 @@ def analizar_l3(filas, datos, t0, frontera, fallos_previos, salida_rep, fases, i
                    "detalle": {"texto": texto, "n_pares": len(pares)}}}
 
 
-def analizar_l3b(filas, datos, t0, frontera, fases, insuficientes, fallos_previos, salida_rep, ips):
+def analizar_l3b(filas, datos, t0, frontera, fases, insuficientes, fallos_previos, salida_rep, ips, arranques_redis,
+                 log_api_completo):
+    """L3b-a (oráculo por IP y ventana) y L3b-b (víctimas). Desde la tanda 3
+    publica también las señales y las cotas de saturación por fase (QA-M6): la
+    RECUPERACIÓN sigue al ataque y puede recibir sus saturaciones, que es el
+    caso del anexo A. arranques_redis y log_api_completo, sin valor por
+    defecto (como L3 y L7)."""
     # L3b-a: el oraculo por IP y ventana. Validez propia: J2, D3, J5 y strict (en
     # fallos_previos), la alineacion y el conjunto de IPs.
     validez_a = list(fallos_previos)
@@ -6231,14 +7549,19 @@ def analizar_l3b(filas, datos, t0, frontera, fases, insuficientes, fallos_previo
     fuera_429 = [f for f in filas if f["estado"] == 429 and f["escenario"] != "login_ataque"]
     if fuera_429:
         validez_b.append(fallo(f"{len(fuera_429)} respuestas 429 donde no toca (victimas o sonda)"))
-    informar_503(filas, salida_rep)
+    senales = senales_por_fase(salida_rep, fases, t0, arranques_redis)
+    for f in fases:
+        p(f"   senales del log en {f['nombre']}: {texto_senales(senales[f['nombre']]) or 'ninguna'}")
+    publicar_cotas_por_fase(salida_rep, fases, t0, log_api_completo)
+    informar_503(filas, salida_rep, log_api_completo)
     return {"l3b-a": {"resultado": veredicto_a, "validez": validez_a, "control_ataque": None,
                       "detalle": {"texto": texto_a, "n_pares": len(pares)}},
             "l3b-b": {"resultado": veredicto_b, "validez": validez_b, "control_ataque": efectivo,
                       "detalle": {"victimas": victimas, "login": login}}}
 
 
-def analizar_l7(filas, datos, t0, fases, insuficientes, salida_rep, k6, stats_ruta, fallos_previos, arranques_redis):
+def analizar_l7(filas, datos, t0, fases, insuficientes, salida_rep, k6, stats_ruta, fallos_previos, arranques_redis,
+                log_api_completo):
     """L7 (plan v3.2, §4): las víctimas de L2 con B1, el control de que la
     inundación de GET /salud existe (solo rebaja un PASA) y H4 como
     información, con la CPU media de la API en la INUNDACIÓN. Validez propia:
@@ -6260,20 +7583,19 @@ def analizar_l7(filas, datos, t0, fases, insuficientes, salida_rep, k6, stats_ru
     ok_inundacion = control_inundacion(n200)
     p("   inundacion de GET /salud: " + lineas_fase("INUNDACION", resumen_filas(inundacion, 200))
       + f"; control de que la inundacion existe (al menos {UMBRAL_INUNDACION_L7} respuestas 200): {ok_inundacion}")
-    cpu_api = None
-    if k6["desfase"] is not None:
-        cpu = cpu_en_ventana([stats_ruta], k6["desfase"], t0 + carga["desde_s"], t0 + carga["hasta_s"])
-        cpu_api = cpu.get("api", {}).get("media")
-    h4 = evaluar_h4(resultado == "FALLA", cpu_api)
-    p(f"   h4 de esta repeticion (informacion): {h4} (CPU media de la API en la INUNDACION "
-      f"{'sin medir' if cpu_api is None else f'{cpu_api:.0f} %'}; umbral {UMBRAL_H4_CPU:.0f} %; "
-      f"victimas {resultado})")
+    # O1: H4 usa la regla de cobertura de M1 (HUECO_MAXIMO_M1_S): una media de
+    # pocas muestras no se da por la de la INUNDACION.
+    cpu_api, huecos_h4 = cpu_api_en_carga(stats_ruta, k6["desfase"], t0, fases)
+    # H4 de la repetición ya no se imprime aquí (B4, PY-4): aquí no se ven
+    # comun ni las muertes. La imprime analizar_repeticion_fases con el
+    # veredicto completo; esta función solo guarda cpu_api en el detalle.
     sonda = {f["nombre"]: resumen_filas([x for x in filas if x["nombre"] == "sonda_salud" and x["fase"] == f["nombre"]], 405)
              for f in fases}
     p("   sonda_salud p95 por fase: " + ", ".join(f"{n} {ms(s['p95_ms'])} ms" for n, s in sonda.items()))
     senales = senales_por_fase(salida_rep, fases, t0, arranques_redis)
     for f in fases:
         p(f"   senales del log en {f['nombre']}: {texto_senales(senales[f['nombre']]) or 'ninguna'}")
+    publicar_cotas_por_fase(salida_rep, fases, t0, log_api_completo)
     fuera_429 = [f for f in filas if f["estado"] == 429]
     if fuera_429:
         validez.append(fallo(f"{len(fuera_429)} respuestas 429 donde no toca (las victimas tienen IPs de sobra)"))
@@ -6286,7 +7608,7 @@ def analizar_l7(filas, datos, t0, fases, insuficientes, salida_rep, k6, stats_ru
         comun.append(fallo("reloj de fases: " + texto))
     return {"l7": {"resultado": resultado, "validez": validez, "control_ataque": ok_inundacion,
                    "detalle": {"victimas": victimas, "inundacion_200": n200, "inundacion_ok": ok_inundacion,
-                               "cpu_api": cpu_api}}}, comun
+                               "cpu_api": cpu_api, "huecos_h4": huecos_h4}}}, comun
 
 
 def agregar_fases(modo, repeticiones, tamano_pedido, fallos_globales=(), controles=None):
@@ -6321,11 +7643,29 @@ def agregar_fases(modo, repeticiones, tamano_pedido, fallos_globales=(), control
             cpus = [r["partes"]["l7"]["detalle"].get("cpu_api") if "l7" in r["partes"] else None
                     for r in repeticiones]
             cpu = statistics.median(cpus) if cpus and None not in cpus else None
-            h4 = evaluar_h4(resultados_oraculo.get("l7") == "FALLA", cpu)
+            # B4: con el veredicto FINAL de L7 (validez y muertes incluidas),
+            # no con el resultado del oráculo solo. PARTES["l7"] = ("l7", "h4"):
+            # finales["l7"] ya está calculado.
+            final_l7 = finales.get("l7", ("SIN CONCLUSION", []))
+            por_muerte = MOTIVO_MUERTE in final_l7[1]
+            h4 = evaluar_h4(final_l7[0], cpu, por_muerte)
             p(f"   h4 (informacion): {h4} (mediana de la CPU media de la API en la INUNDACION "
-              f"{'sin medir en alguna repeticion' if cpu is None else f'{cpu:.0f} %'}; victimas "
-              f"{resultados_oraculo.get('l7')})")
+              f"{'sin medir en alguna repeticion' if cpu is None else f'{cpu:.0f} %'}; l7 {final_l7[0]}"
+              + (f"; {TEXTO_H4_MUERTE})" if por_muerte else ")"))
             continue
+        if nombre == "l2":
+            sondas = [d["sonda_login_b"] for d in detalles if "sonda_login_b" in d]
+            if sondas:
+                # Información: la suma de las repeticiones con la sonda completa
+                # (con 24 respuestas por repetición, unos 10 puntos de error
+                # binomial; con 72, unos 6). No entra en ningún veredicto.
+                n = sum(s["n"] for s in sondas)
+                n401 = sum(s["n401"] for s in sondas)
+                p(f"   sonda del login de B (informacion, suma de {len(sondas)} repeticiones con la sonda completa): "
+                  f"INUNDACION n={n} 503={sum(s['n503'] for s in sondas)} admitidas (401) {n401}/{n}"
+                  + (f" = {texto_coma(n401 / n, 2)}" if n else "")
+                  + f" frente a c/lambda = {texto_coma(C_LOGIN_HASH / TASA_INUNDACION_CONGELADA, 2)}; con 24 "
+                  "respuestas por repeticion el error binomial es de unos 10 puntos y con 72, de unos 6")
         if nombre in ("l2", "l3b-b", "l7"):
             if detalles and all("victimas" in d for d in detalles):
                 medianas = victimas_medianas([d["victimas"] for d in detalles])
@@ -6361,6 +7701,21 @@ def agregar_fases(modo, repeticiones, tamano_pedido, fallos_globales=(), control
         finales[nombre] = veredicto_con_validez(resultado, validez, control, muertes)
         if controles is not None:
             controles[nombre] = control
+        if nombre in FASE_M1:
+            # M1 (información, plan tanda 4, §3): con la mediana de la CPU de la
+            # API de las repeticiones, solo si ninguna falta (como H4), y el
+            # veredicto FINAL de la parte. No entra en finales, PARTES,
+            # controles ni emitir: no puede cambiar el RESULTADO GLOBAL.
+            cpus = [r["partes"][nombre]["detalle"].get("cpu_api_m1") if nombre in r["partes"] else None
+                    for r in repeticiones]
+            cpu = statistics.median(cpus) if cpus and None not in cpus else None
+            con_hueco = [r["repeticion"] for r in repeticiones
+                         if nombre in r["partes"] and r["partes"][nombre]["detalle"].get("huecos_m1")]
+            m1 = evaluar_m1(finales[nombre][0], cpu, MOTIVO_MUERTE in finales[nombre][1])
+            medida = (f"{cpu:.0f} %" if cpu is not None else "sin medir en alguna repeticion"
+                      + (f" ({MOTIVO_HUECO_M1} en {con_hueco})" if con_hueco else ""))
+            p(f"   M1: {m1} (informacion; mediana de la CPU media de la API en {FASE_M1[nombre]} {medida}, umbral "
+              f"{UMBRAL_M1_CPU:.0f} %; {nombre} {finales[nombre][0]}; no cambia ningun veredicto ni la regla de parada)")
         # E15 y E17: sin cota de coste si la FALLA es de una muerte.
         if nombre == "l3b-b" and MOTIVO_MUERTE not in finales[nombre][1]:
             cota = texto_cota_ataque(finales[nombre][0], control, N_IPS_ATAQUE_CONGELADO)
@@ -6806,8 +8161,11 @@ def analizar_l6(ej, rep, salida_rep, f1, f2, fallos_previos, ticks, t_ini, muert
         if paradas:
             p("HUMO: no es evidencia")
             raise Parada("humo de L6: " + "; ".join(paradas))
+    # inicio_vm de la fase 1 y fin_vm del último k6: la ventana UTC de la
+    # repetición que publica emitir_l6 (información).
     return {"modo": "l6", "repeticion": rep, "humo": humo, "ev": ev, "conciliacion": conciliacion["texto"],
-            "muertes": vig["muertes"], "reinicios": vig["reinicios"]}
+            "muertes": vig["muertes"], "reinicios": vig["reinicios"], "inicio_vm": k1["inicio_vm"],
+            "fin_vm": fin_ultimo}
 
 
 def informar_humo_l6(ej, f1, f2, agg, datos1, legitimo, oom, m1, m2, resumen1, cpu_maximas, conciliacion):
@@ -6904,28 +8262,46 @@ def informar_humo_l6(ej, f1, f2, agg, datos1, legitimo, oom, m1, m2, resumen1, c
     return paradas
 
 
-def emitir_l6(r, globales, humo):
-    """Publica L6 (§3.8): la línea l6 con el sufijo de las repeticiones, la
-    línea salud_l6 y h5 (información). Nunca hay OK global con una sola
-    repetición (J1): se marca NO OK aunque l6 sea PASA. En el humo, todo es
-    información y termina con "HUMO: no es evidencia"."""
-    ev = r["ev"]
-    v, motivos = veredicto_l6(ev, globales)
-    p("   salud_l6 (informacion, no cambia l6): " + ev["salud_l6"])
-    p(f"   h5 (informacion): {ev['h5'][0]}: {ev['h5'][1]}")
+def ventana_utc(inicio, fin):
+    """La ventana de una repetición en UTC, como hh:mm:ss a hh:mm:ss, o "sin
+    medir" si falta un extremo."""
+    if inicio is None or fin is None:
+        return "sin medir"
+    return (f"{datetime.datetime.fromtimestamp(inicio, datetime.UTC):%H:%M:%S} a "
+            f"{datetime.datetime.fromtimestamp(fin, datetime.UTC):%H:%M:%S}")
+
+
+def emitir_l6(hechas, globales, humo):
+    """Publica L6 (§3.8, P-L6). Por repetición, en orden y como información: su
+    l6, salud_l6, h5 y su ventana UTC. Después la línea final con combinar_l6 y
+    el sufijo de las repeticiones. Con menos de 3 repeticiones no hay OK global
+    (J1): NO OK aunque l6 sea PASA. NO_SE_LLENO impide el OK sin ser FALLA ni
+    SIN CONCLUSION. En el humo, todo es información y termina con "HUMO: no es
+    evidencia"."""
+    for k, r in enumerate(hechas, 1):
+        ev = r["ev"]
+        v_k, motivos_k = veredicto_l6(ev, ())
+        p(f"   repeticion {k}, l6: {v_k}" + (f" ({'; '.join(motivos_k)})" if motivos_k else ""))
+        p(f"   repeticion {k}, salud_l6 (informacion, no cambia l6): {ev['salud_l6']}")
+        p(f"   repeticion {k}, h5 (informacion): {ev['h5'][0]}: {ev['h5'][1]}")
+        p(f"   repeticion {k}, ventana UTC: {ventana_utc(r.get('inicio_vm'), r.get('fin_vm'))}")
+    v, motivos = combinar_l6([r["ev"] for r in hechas], globales)
+    n = len(hechas)
+    texto = linea_l6(v, motivos, n)
     if humo:
-        p("   humo (informacion): " + linea_l6(v, motivos))
+        p("   humo (informacion): " + texto)
         p("HUMO: no es evidencia")
         estado["sin_conclusion"] = True
         return v, motivos
-    texto = linea_l6(v, motivos)
     if v == NO_SE_LLENO:
         p(texto)
+        estado["sin_conclusion"] = True
     else:
         emitir(v, texto)
-    # J1 exige 3 repeticiones: L6 no da OK global aunque pase (D-L6-2).
-    p("NO OK GLOBAL: l6 se mide con 1 de 3 repeticiones; J1 exige 3")
-    estado["sin_conclusion"] = True
+    if n < REPETICIONES_L6:
+        # J1 exige 3 repeticiones: con menos, L6 no da OK global aunque pase.
+        p(f"NO OK GLOBAL: l6 se mide con {n} de 3 repeticiones; J1 exige 3")
+        estado["sin_conclusion"] = True
     return v, motivos
 
 
@@ -7006,10 +8382,228 @@ def guardar_resultados(salida, hechas):
     (salida / "resultados.json").write_text(json.dumps(hechas, indent=1, default=str), encoding="utf-8", newline="\n")
 
 
-def ejecutar_modo(modo, t, datos, salida, cpus_canario, cpus_k6, repeticiones, humo=False):
+# ---------------------------------------------------------------------------
+# --d2: dónde espera el login (plan del bloque 1, v4, §2, A0)
+# ---------------------------------------------------------------------------
+# La pila y la carga son las de L2 (una repetición, la INUNDACIÓN de fases.js
+# con LIMITES_ESTRES); lo único distinto es el proceso de la API, que pasa a
+# ser tests/estres/diag_hilos.py. La evaluación (tabla de decisión) es la
+# función pura diag_hilos.evaluar_d2; aquí solo se reúnen sus entradas.
+DIAG_HILOS = DIR_ESTRES / "diag_hilos.py"
+DIAG_HILOS_DENTRO = "/diag/diag_hilos.py"
+# Solo en el compose temporal: el entrypoint de la imagen pasa a ser python y
+# la command, el programa montado de solo lectura. -I: sin el directorio del
+# script en sys.path ni variables PYTHON* (el programa añade /srv a mano, como
+# diag_memoria_contenedor.py); -B: sin .pyc, que la imagen ya evita con
+# PYTHONDONTWRITEBYTECODE pero -I lo ignora; -u: cada muestra sale en el momento.
+ENTRYPOINT_D2 = ["python"]
+COMMAND_D2 = ["-I", "-B", "-u", DIAG_HILOS_DENTRO]
+CLAVES_OVERRIDE_D2 = ("entrypoint", "command", "volumes")
+
+
+def repeticiones_l6(humo, pedidas):
+    """(n, motivo_parada) de L6 (P-L6, P3). Pura. pedidas es el valor CRUDO de
+    --repeticiones (None si no se dio): main la llama antes de poner el valor
+    por defecto, porque si no un --l6 normal llegaría como 1 y daría PARADA.
+    Sin humo: 3 (por defecto o pedidas); otro número es PARADA. Con humo: 1 por
+    defecto, o 1 o 3 (el ensayo del paso de una repetición a otra); otro número
+    es PARADA."""
+    if not humo:
+        if pedidas is None or pedidas == REPETICIONES_L6:
+            return REPETICIONES_L6, None
+        return pedidas, "L6 se mide con 3 repeticiones (P-L6): --repeticiones 3"
+    if pedidas is None:
+        return 1, None
+    if pedidas in (1, REPETICIONES_L6):
+        return pedidas, None
+    return pedidas, "el humo de L6 admite 1 o 3 repeticiones"
+
+
+def motivo_modo_d2(modo, repeticiones):
+    """None si --d2 puede seguir; si no, el motivo de la PARADA. D2 es una
+    INUNDACIÓN de L2, una sola vez (plan v4, §2, A0)."""
+    if modo != "l2":
+        return f"--d2 solo mide la carga de L2 (modo {modo})"
+    if repeticiones != 1:
+        return f"--d2 se mide con una sola repeticion (--repeticiones {repeticiones})"
+    return None
+
+
+def yaml_override_d2(fuente):
+    """Override de compose de D2 para la API: entrypoint, command y el
+    programa montado de solo lectura (sintaxis larga, el equivalente de
+    --mount). Cada valor como cadena JSON, que también es YAML, con $
+    duplicado para que compose no lo interpole."""
+    def cadena(valor):
+        return json.dumps(str(valor).replace("$", "$$"))
+    lineas = ["services:", "  api:",
+              "    entrypoint: [" + ", ".join(cadena(a) for a in ENTRYPOINT_D2) + "]",
+              "    command: [" + ", ".join(cadena(a) for a in COMMAND_D2) + "]",
+              "    volumes:",
+              "      - type: bind",
+              f"        source: {cadena(fuente)}",
+              f"        target: {cadena(DIAG_HILOS_DENTRO)}",
+              "        read_only: true"]
+    return "\n".join(lineas) + "\n"
+
+
+def diferencias_override_d2(antes, despues, fuente):
+    """Lo que cambia en el servicio api resuelto por compose, además de lo que
+    D2 debe cambiar. Vacía si el override solo pone el entrypoint y la
+    command de D2 y añade el montaje de solo lectura del programa."""
+    dif = [f"{clave} cambia" for clave in sorted(set(antes) | set(despues))
+           if clave not in CLAVES_OVERRIDE_D2 and antes.get(clave) != despues.get(clave)]
+    if despues.get("entrypoint") != ENTRYPOINT_D2:
+        dif.append(f"entrypoint {despues.get('entrypoint')!r}, se esperaba {ENTRYPOINT_D2!r}")
+    if despues.get("command") != COMMAND_D2:
+        dif.append(f"command {despues.get('command')!r}, se esperaba {COMMAND_D2!r}")
+    previos = antes.get("volumes") or []
+    actuales = despues.get("volumes") or []
+    if any(v not in actuales for v in previos):
+        dif.append("se pierde un volumen del servicio")
+    nuevos = [v for v in actuales if v not in previos]
+    nuevo = nuevos[0] if len(nuevos) == 1 and isinstance(nuevos[0], dict) else {}
+    montaje_ok = (nuevo.get("type") == "bind" and nuevo.get("target") == DIAG_HILOS_DENTRO
+                  and nuevo.get("read_only") is True and isinstance(nuevo.get("source"), str)
+                  and pathlib.Path(nuevo["source"]) == pathlib.Path(fuente))
+    if not montaje_ok:
+        dif.append(f"el montaje del programa no es el esperado (bind de solo lectura en {DIAG_HILOS_DENTRO}): "
+                   f"{nuevos!r}")
+    return dif
+
+
+def servicio_resuelto(servicio):
+    """El servicio entero tal como lo resuelve docker compose con los ficheros de BASE."""
+    r = dc("config", "--format", "json", timeout=120)
+    try:
+        resuelto = json.loads(r.out)["services"][servicio]
+    except (ValueError, KeyError, TypeError):
+        raise Parada(f"docker compose config --format json no da el servicio {servicio} (codigo {r.rc}): "
+                     f"{r.err.strip()[-300:]!r}") from None
+    if not isinstance(resuelto, dict):
+        raise Parada(f"el servicio {servicio} resuelto no es un objeto: {resuelto!r}")
+    return resuelto
+
+
+def preparar_override_d2(temporal):
+    """Como preparar_override_redis: escribe el override en el directorio
+    temporal y, antes de arrancar, compara el servicio api resuelto antes y
+    después. Si cambia algo más que el entrypoint, la command y el montaje del
+    programa, PARADA. Nada cambia en la imagen, en docker-compose.yml ni en
+    compose.produccion.yaml."""
+    if not DIAG_HILOS.is_file():
+        raise Parada(f"no existe {DIAG_HILOS}")
+    antes = servicio_resuelto("api")
+    fichero = temporal / "d2_api.yml"
+    fichero.write_text(yaml_override_d2(DIAG_HILOS), encoding="utf-8", newline="\n")
+    BASE.extend(["-f", str(fichero)])
+    dif = diferencias_override_d2(antes, servicio_resuelto("api"), DIAG_HILOS)
+    if dif:
+        raise Parada(f"el override de D2 cambia mas de lo previsto en la API: {dif}")
+    p(f"   API con python {' '.join(COMMAND_D2)} (solo en el override de D2; la imagen no cambia)")
+
+
+def registros_d2(lineas):
+    """(registros, ilegibles) de las líneas DIAG2 de leer_log(log_api.txt).
+    El resto del log (la API, uvicorn) se ignora."""
+    import diag_hilos
+    registros, ilegibles = [], 0
+    for _, mensaje in lineas:
+        if not mensaje.startswith(diag_hilos.PREFIJO_LINEA):
+            continue
+        try:
+            registro = json.loads(mensaje[len(diag_hilos.PREFIJO_LINEA):])
+        except ValueError:
+            ilegibles += 1
+            continue
+        if isinstance(registro, dict):
+            registros.append(registro)
+        else:
+            ilegibles += 1
+    return registros, ilegibles
+
+
+def inicios_k6_d2(filas):
+    """Inicios de las peticiones de k6 que entran en el limitador por defecto:
+    todas menos la sonda POST /salud (405 sin hilos, fases.js:228), que el
+    middleware del diagnóstico tampoco cuenta."""
+    return sorted(f["inicio"] for f in filas if f["nombre"] != "sonda_salud")
+
+
+def reunir_d2(salida_rep, salida_k6, hecha, globales):
+    """Las entradas de diag_hilos.evaluar_d2 a partir de lo que dejó la
+    repetición de L2 (k6_salida.txt, k6.csv y log_api.txt) y su análisis.
+    Devuelve el resultado de la evaluación con "reproduccion" y "lineas"."""
+    import diag_hilos
+    try:
+        registro_k6 = (salida_k6 / "k6_salida.txt").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        registro_k6 = ""
+    t0 = leer_t0(registro_k6)
+    carga = fase_por_nombre(fases_de("l2"), "carga")
+    ventana = None if t0 is None else diag_hilos.ventana_valida(t0 + carga["desde_s"], t0 + carga["hasta_s"])
+    csv_k6 = salida_k6 / "k6.csv"
+    filas = [f for f in leer_csv_fases(csv_k6)["filas"] if not f["nombre"].startswith("humo")] \
+        if csv_k6.is_file() else []
+    registros, ilegibles = registros_d2(leer_log(salida_rep / "log_api.txt"))
+    parte = hecha["partes"]["l2"]
+    victimas = parte["detalle"].get("victimas", {})
+    reproduccion = {"p95_ms": {r: victimas.get(r, {}).get("carga", {}).get("p95_ms") for r in SLO_VICTIMAS_MS},
+                    "slo_ms": dict(SLO_VICTIMAS_MS), "n429": sum(1 for f in filas if f["estado"] == 429)}
+    # La validez de la carga de L2 (k6, vigilancia, BASE, anti-fuga, muertes) es
+    # un control más de D2: si L2 no es válida, D2 no concluye.
+    veredicto_l2, motivos_l2 = veredicto_con_validez(parte["resultado"], hecha["comun"] + parte["validez"] + globales,
+                                                     parte["control_ataque"], hecha["muertes"])
+    fallos_carga = (motivos_l2 or [veredicto_l2]) if veredicto_l2 == "SIN CONCLUSION" or hecha["muertes"] else []
+    resultado = diag_hilos.evaluar_d2(registros, ventana, inicios_k6_d2(filas), reproduccion, fallos_carga, ilegibles)
+    resultado["reproduccion"] = reproduccion
+    resultado["lineas"] = len(registros)
+    resultado["ilegibles"] = ilegibles
+    return resultado
+
+
+def emitir_d2(ej, hecha, globales):
+    """Imprime el veredicto de D2 (SIN CONCLUSION, PARADA, PARADA (M1), A2 o
+    A2 con nota), su fila de la tabla, las cifras y el control de
+    reproducción. SIN CONCLUSION deja el RESULTADO GLOBAL en NO OK; el resto
+    es un diagnóstico válido y no lo cambia."""
+    import diag_hilos
+    rep = hecha["repeticion"]
+    r = reunir_d2(ej.salida / f"rep{rep}", ej.salida / f"rep{rep}" / f"l2_rep{rep}", hecha, globales)
+    cifras = r["cifras"]
+    p("=== D2: donde espera el login (tabla de decision del plan v4; docs/informe-pruebas.md, seccion 3)")
+    p(f"   lineas DIAG2: {r['lineas']} ({r['ilegibles']} ilegibles); controles: {cifras.get('controles')}")
+    if "ventana" in cifras:
+        desde, hasta = cifras["ventana"]
+        p(f"   ventana valida: {datetime.datetime.fromtimestamp(desde, datetime.UTC):%H:%M:%S} a "
+          f"{datetime.datetime.fromtimestamp(hasta, datetime.UTC):%H:%M:%S} UTC; muestras "
+          f"{cifras['muestras_validas']} de {cifras['muestras_esperadas']} esperadas")
+    caddy = cifras.get("cliente_caddy")
+    p("   control de reproduccion: p95 de las victimas en la INUNDACION "
+      + ", ".join(f"{v} {ms(r['reproduccion']['p95_ms'][v])} ms (SLO {s} ms)" for v, s in SLO_VICTIMAS_MS.items())
+      + f"; 429: {r['reproduccion']['n429']}; booleano de proxy: "
+      + ("sin dato" if caddy is None else str(caddy != 0)))
+    p("   cifras: " + ", ".join(f"{k}={v}" for k, v in cifras.items() if k not in ("controles", "ventana")))
+    for motivo in r["motivos"]:
+        p(f"   fila {r['fila']}: {motivo}")
+    texto = f"D2: {r['decision']} (fila {r['fila']} de la tabla)"
+    if r["decision"] == diag_hilos.SIN_CONCLUSION:
+        sinc(texto)
+    else:
+        p(texto)
+    return r
+
+
+def ejecutar_modo(modo, t, datos, salida, cpus_canario, cpus_k6, repeticiones, humo=False, d2=False):
     """--l2, --pico, --l3, --l3b, --l5, --l6 o --l7: comprobaciones, controles en
     sándwich, las repeticiones, el escáner anti-fuga, el veredicto agregado y su
-    emisión. L5 y L6 no usan t (no derivan ninguna tasa de ella)."""
+    emisión. L5 y L6 no usan t (no derivan ninguna tasa de ella). d2: la
+    repetición única de L2 con el proceso de diagnóstico de D2 en la API; en
+    lugar del veredicto de L2 se emite el de D2."""
+    if d2:
+        motivo = motivo_modo_d2(modo, repeticiones)
+        if motivo is not None:
+            raise Parada(motivo)
     if modo in ("l5", "l6"):
         tasas, n_ataque = None, None
     else:
@@ -7024,8 +8618,20 @@ def ejecutar_modo(modo, t, datos, salida, cpus_canario, cpus_k6, repeticiones, h
         if modo == "l7" and tasas["inundacion"] != TASA_SALUD_CONGELADA:
             raise Parada(f"la tasa de la inundacion de /salud ({tasas['inundacion']}) no es la congelada "
                          f"({TASA_SALUD_CONGELADA})")
-    if modo == "l6" and repeticiones != 1:
-        raise Parada("L6 se mide con una sola repeticion (D-L6-2): --repeticiones 1")
+        if modo == "l7":
+            # P-L7, comprobación PREVIA (D10): ahorra una ejecución inútil. El
+            # inicio previsto lleva el margen literal de 300 s; la que decide es
+            # la de después de medir.
+            ahora = hora_motor_ahora()
+            ok_franja, texto_franja = evaluar_franja_l7(ahora + MARGEN_PREVIO_FRANJA_L7_S,
+                                                        ahora + estimar_total_s("l7", repeticiones))
+            if not ok_franja:
+                raise Parada(f"L7 fuera de su franja (P-L7): {texto_franja}")
+    if modo == "l6":
+        # P-L6: la misma función que main (invariante, como motivo_modo_d2).
+        _, motivo_l6 = repeticiones_l6(humo, repeticiones)
+        if motivo_l6 is not None:
+            raise Parada(motivo_l6)
     plan = plan_ips(modo, repeticiones, n_ataque) if modo in MODOS_PRODUCCION else {}
     if modo != "l5":
         p(f"=== {modo}: tasas {tasas}; tiempo estimado (peor caso) {estimar_repeticion_s(modo) / 60:.1f} min la "
@@ -7038,6 +8644,8 @@ def ejecutar_modo(modo, t, datos, salida, cpus_canario, cpus_k6, repeticiones, h
     ej = Ejecucion(t, datos, salida, cpus_canario, cpus_k6, None,
                    LINEA_LIMITES_PRODUCCION if modo in MODOS_PRODUCCION else LINEA_LIMITES)
     ej.modo, ej.tasas, ej.plan_ips = modo, tasas, plan
+    # PY-6: la sonda del login de B lo lee (usa_sonda_login_b); D2 no la lanza.
+    ej.d2 = d2
     ej.literales = literales_siembra()
     ej.contrasena, ej.texto_humo = ej.literales["contrasena"], ej.literales["texto_humo"]
     ej.id_a = ej.id_b = None
@@ -7090,8 +8698,19 @@ def ejecutar_modo(modo, t, datos, salida, cpus_canario, cpus_k6, repeticiones, h
                 globales.append(fallo("anti-fuga: " + t_fuga))
         ej.escaneado = True
         if modo == "l6":
-            emitir_l6(hechas[0], globales, humo)
+            emitir_l6(hechas, globales, humo)
             return
+        if d2:
+            emitir_d2(ej, hechas[0], globales)
+            return
+        if modo == "l7":
+            # P-L7, la comprobación que decide: del t_ini de la repetición 1 (tras
+            # la espera de medianoche) al fin del reposo de la última. Es global:
+            # las líneas por repetición no la ven (D12).
+            ok_franja, texto_franja = evaluar_franja_l7(hechas[0]["t_ini"], hechas[-1]["fin_reposo_vm"])
+            p(f"   franja de L7 (P-L7): {texto_franja}")
+            if not ok_franja:
+                globales.append(fallo(f"franja de L7 (P-L7): {texto_franja}"))
         controles = {}
         finales = agregar_fases(modo, hechas, repeticiones, globales, controles)
         for nombre, (veredicto, motivos) in finales.items():
@@ -7117,6 +8736,101 @@ def ejecutar_modo(modo, t, datos, salida, cpus_canario, cpus_k6, repeticiones, h
                 sinc(f"anti-fuga no completado: {type(e).__name__}: {e}")
 
 
+# --- origen de lo medido: el commit y su árbol (tanda 4b, (a) y (b)) ---------
+# Todos los modos construyen la imagen desde el árbol de trabajo (--build y
+# COPY app/ en el Dockerfile): si el árbol tiene cambios, lo medido no es el
+# commit que se publica. Por eso, antes de tocar Docker, se exige un árbol
+# limpio y se imprime el HEAD; al terminar se vuelve a leer el HEAD.
+# El repo es sha1; el mismo literal que tests/produccion/lanzar.py
+# (CopiasIgualesQueEstres vigila que sean iguales).
+PATRON_HEAD = re.compile(r"[0-9a-f]{40}")
+
+
+def head_repo():
+    """git rev-parse HEAD, o None si git no está disponible o falla."""
+    try:
+        r = ejecutar(["git", "-C", str(RAIZ), "rev-parse", "HEAD"], timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.rc != 0:
+        return None
+    return r.out.strip()
+
+
+def ignorados_git():
+    """Ficheros ignorados por git en lo que copia la imagen (app/ y
+    requirements.txt), o None si git falla. git status --porcelain no los
+    enseña, pero COPY app/ sí los mete en la imagen (H-a)."""
+    try:
+        r = ejecutar(["git", "-C", str(RAIZ), "ls-files", "--others", "--ignored", "--exclude-standard", "--",
+                      "app", "requirements.txt"], timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.rc != 0:
+        return None
+    return [linea.rstrip() for linea in r.out.splitlines() if linea.strip()]
+
+
+def etiquetas_git():
+    """Líneas de git ls-files -v, o None si git falla. Con assume-unchanged o
+    skip-worktree, git status no ve los cambios de un fichero (H-b)."""
+    try:
+        r = ejecutar(["git", "-C", str(RAIZ), "ls-files", "-v"], timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.rc != 0:
+        return None
+    return [linea.rstrip() for linea in r.out.splitlines() if linea.strip()]
+
+
+def ignorados_que_entran(lineas):
+    """Las rutas ignoradas que entrarían en la imagen. Solo se eximen las que
+    .dockerignore excluye y Python genera solo: un componente exactamente
+    __pycache__ o el sufijo .pyc. Pura."""
+    return [ruta for ruta in lineas if "__pycache__" not in ruta.split("/") and not ruta.endswith(".pyc")]
+
+
+def etiquetas_ocultas(lineas):
+    """Las líneas de git ls-files -v con la etiqueta en minúscula
+    (assume-unchanged) o "S" (skip-worktree). Pura."""
+    return [linea for linea in lineas if linea[:1].islower() or linea[:1] == "S"]
+
+
+def motivo_origen_git(head, lineas, ignorados, etiquetas):
+    """Motivo de PARADA si lo que se va a medir no es exactamente el commit
+    HEAD, o None. Pura: recibe lo leído de git (None si la lectura falló). El
+    orden importa: sin commit no se sabe que se mide; sin porcelana, no se sabe
+    si el árbol está limpio."""
+    if head is None or not PATRON_HEAD.fullmatch(head):
+        return "git rev-parse HEAD no da un commit: no se sabe que se mide"
+    if lineas is None:
+        return "git status --porcelain falla: no se sabe si el arbol esta limpio"
+    if lineas:
+        return (f"git status --porcelain no esta vacio: el arbol tiene que estar limpio para medir el commit {head} "
+                f"({len(lineas)} rutas: {', '.join(lineas[:10])})")
+    if ignorados is None or etiquetas is None:
+        return "git ls-files falla: no se sabe si la imagen sale del commit"
+    entran = ignorados_que_entran(ignorados)
+    if entran:
+        return (f"hay ficheros ignorados por git en lo que copia la imagen (app/, requirements.txt): "
+                f"{', '.join(entran[:10])}: entrarian en la imagen sin estar en el commit")
+    ocultas = etiquetas_ocultas(etiquetas)
+    if ocultas:
+        return (f"git ls-files -v marca ficheros con assume-unchanged o skip-worktree: {', '.join(ocultas[:10])}: "
+                f"git status no veria sus cambios")
+    return None
+
+
+def comparar_head(arranque, final):
+    """(veredicto, texto) de si el commit cambió durante la prueba. Pura. Un
+    HEAD que cambia y vuelve no se ve (H-c, declarado en la congelación)."""
+    if final is None:
+        return "SIN CONCLUSION", "no se pudo leer el commit al terminar"
+    if final == arranque:
+        return "PASA", f"el commit no cambia durante la prueba ({arranque})"
+    return "FALLA", f"el commit cambia durante la prueba: {arranque} -> {final}"
+
+
 def main():
     analizador = argparse.ArgumentParser(description="Prueba de estres L1 de Canario")
     modo = analizador.add_mutually_exclusive_group(required=True)
@@ -7127,24 +8841,44 @@ def main():
     modo.add_argument("--l3", action="store_true", help="200 IPs con los limites de produccion")
     modo.add_argument("--l3b", action="store_true", help="el coste del ataque de L2 con los limites de produccion")
     modo.add_argument("--l5", action="store_true", help="IP compartida: 11 denuncias desde una IP (produccion)")
-    modo.add_argument("--l6", action="store_true", help="agotar el limitador llenando Redis (produccion, 1 repeticion)")
+    modo.add_argument("--l6", action="store_true",
+                      help="agotar el limitador llenando Redis (produccion, 3 repeticiones)")
     modo.add_argument("--l7", action="store_true", help="inundacion de GET /salud con las victimas de L2 (produccion)")
+    modo.add_argument("--d2", action="store_true",
+                      help="D2: donde espera el login (una repeticion de L2 con diag_hilos.py como proceso de la API)")
     analizador.add_argument("--t", type=float, help="t en segundos de la primera congelacion (obligatorio con --l1, "
-                                                    "--l2, --pico, --l3, --l3b y --l7; salvo en --l1 debe ser 0.0196)")
+                                                    "--l2, --pico, --l3, --l3b, --l7 y --d2; salvo en --l1 debe ser "
+                                                    "0.0196)")
     analizador.add_argument("--repeticiones", type=int, default=None,
-                            help="repeticiones independientes (3 por defecto; 1 en --l6)")
+                            help="repeticiones independientes (3 por defecto, tambien en --l6; 1 en --d2 y en el "
+                                 "humo de --l6, que admite 1 o 3)")
     analizador.add_argument("--humo", action="store_true",
                             help="solo con --l6: la sonda B (Redis pequeno, relleno de 600 s y fase 2 de 30 s)")
     analizador.add_argument("--conservar", action="store_true",
                             help="no borra la pila ni los temporales (solo para desarrollar)")
     argumentos = analizador.parse_args()
-    con_t = argumentos.l1 or argumentos.l2 or argumentos.pico or argumentos.l3 or argumentos.l3b or argumentos.l7
-    modo_nuevo = "l2" if argumentos.l2 else "pico" if argumentos.pico else "l3" if argumentos.l3 else \
+    con_t = (argumentos.l1 or argumentos.l2 or argumentos.pico or argumentos.l3 or argumentos.l3b or argumentos.l7
+             or argumentos.d2)
+    # D2 mide la carga de L2: su modo es "l2" y lo distingue el indicador d2.
+    modo_nuevo = "l2" if argumentos.l2 or argumentos.d2 else "pico" if argumentos.pico else "l3" if argumentos.l3 else \
         "l3b" if argumentos.l3b else "l5" if argumentos.l5 else "l6" if argumentos.l6 else \
         "l7" if argumentos.l7 else None
+    if argumentos.l6:
+        # P-L6 (QA-N9): con el valor CRUDO de --repeticiones y ANTES de poner el
+        # valor por defecto (si fuera después, un --l6 normal llegaría como 1 y
+        # daría PARADA), y antes de git y de las precondiciones, como D2.
+        n_l6, motivo_l6 = repeticiones_l6(argumentos.humo, argumentos.repeticiones)
+        if motivo_l6 is not None:
+            p(f"PARADA: {motivo_l6}")
+            terminar_con_parada()
+        argumentos.repeticiones = n_l6
     if argumentos.repeticiones is None:
-        # L6 se mide una vez (D-L6-2); el resto, con las 3 de A1.
-        argumentos.repeticiones = 1 if argumentos.l6 else REPETICIONES_POR_DEFECTO
+        # D2 se mide una vez (plan v4, A0); el resto, con las 3 de A1. L6 ya
+        # trae aquí su número (repeticiones_l6).
+        argumentos.repeticiones = 1 if argumentos.d2 else REPETICIONES_POR_DEFECTO
+    if argumentos.d2 and argumentos.repeticiones != 1:
+        p(f"PARADA: {motivo_modo_d2('l2', argumentos.repeticiones)}")
+        terminar_con_parada()
     if argumentos.humo and not argumentos.l6:
         p("PARADA: --humo solo vale con --l6")
         terminar_con_parada()
@@ -7161,6 +8895,17 @@ def main():
         terminar_con_parada()
 
     git_arranque = estado_git()
+    # (a) y (b), antes de tocar Docker: se imprime el commit y se exige que la
+    # imagen salga solo de él (árbol limpio, sin ignorados que copie la imagen
+    # y sin ficheros ocultos a git status). Si no, PARADA: la medida no sería
+    # la del commit publicado por construcción, y no se escribe nada en el repo.
+    head_arranque = head_repo()
+    p(f"=== commit: {head_arranque or 'sin leer'}")
+    motivo_git = motivo_origen_git(head_arranque, git_arranque, ignorados_git(), etiquetas_git())
+    if motivo_git is not None:
+        p(f"PARADA: {motivo_git}")
+        terminar_con_parada()
+    p("   git status --porcelain vacio al arrancar; sin ignorados en app/ ni ficheros ocultos a git status")
     # Precondiciones: si fallan, no se limpia nada (podrían ser recursos ajenos).
     comprobaciones_previas()
     try:
@@ -7197,12 +8942,14 @@ def main():
             preparar_override_postgres(temporal)
         if argumentos.humo:
             preparar_override_redis(temporal)
+        if argumentos.d2:
+            preparar_override_d2(temporal)
         if argumentos.hash:
             arrancar(("api",), canario)
             medir_hash(salida)
         elif modo_nuevo is not None:
             ejecutar_modo(modo_nuevo, argumentos.t, datos, salida, canario, k6, argumentos.repeticiones,
-                          humo=argumentos.humo)
+                          humo=argumentos.humo, d2=argumentos.d2)
         else:
             ejecutar_l1(argumentos.t, datos, salida, canario, k6, argumentos.repeticiones)
     except Parada as e:
@@ -7246,6 +8993,9 @@ def main():
             if not iguales:
                 p(f"   al arrancar: {git_arranque}")
                 p(f"   al terminar: {git_final}")
+        # El mismo commit al terminar: un checkout o un commit a mitad de prueba
+        # mezclaría dos versiones en una sola medida.
+        emitir(*comparar_head(head_arranque, head_repo()))
         p(f"Salida (CSV y panel de k6, logs, docker stats, resultados): {salida}")
         if ACTUAL["ej"] is not None:
             # S7: el texto que acaba de salir por pantalla (PARADA, traceback,

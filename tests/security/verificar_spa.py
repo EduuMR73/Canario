@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Batería de pruebas de seguridad de la SPA del personal servida por Caddy en
 el 8445 (spa/, proxy/Dockerfile y proxy/Caddyfile, docs/threat-model.md, 6.11).
 
@@ -330,13 +329,16 @@ import base64
 import hashlib
 import hmac
 import http.client
+import importlib.util
 import json
+import os
 import pathlib
 import re
 import secrets
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -345,6 +347,27 @@ import traceback
 import urllib.parse
 
 RAIZ = pathlib.Path.cwd()
+
+# C1: fija y comprueba con stat los modos de lo que se monta en los
+# contenedores (tests/security/modos_montaje.py). Se carga desde la ruta de
+# este mismo fichero, y no con un import normal, para que funcione también con
+# python -I (que no añade el directorio del script a sys.path) y no dependa del
+# directorio actual. Se enlaza por atributo, no por import. Si la ruta es un
+# enlace simbólico o no es un fichero normal, se para: se ejecutaría código de
+# otro sitio.
+_RUTA_MODOS = pathlib.Path(__file__).resolve().parent / "modos_montaje.py"
+try:
+    _MODO_RUTA_MODOS = os.lstat(_RUTA_MODOS).st_mode
+except OSError:
+    _MODO_RUTA_MODOS = 0
+if not stat.S_ISREG(_MODO_RUTA_MODOS):
+    # Aún no existe p(): SystemExit escribe el mensaje en stderr, que
+    # ejecutar_ci.py junta con stdout, y sale con 1 (K5c).
+    raise SystemExit("PARADA: modos_montaje.py no existe o no es un fichero normal")
+_espec = importlib.util.spec_from_file_location("modos_montaje", _RUTA_MODOS)
+_modulo = importlib.util.module_from_spec(_espec)
+_espec.loader.exec_module(_modulo)
+fijar_modos = _modulo.fijar_modos
 PROYECTO = "canario_spa"
 SALIDA = pathlib.Path(tempfile.gettempdir()) / "verificacion_spa.txt"
 # Con los perfiles gestion (alta de la empresa y del admin) y desarrollo
@@ -3166,6 +3189,9 @@ class Parada(Exception):
 
 
 def p(texto=""):
+    # Un salto de línea o un retorno de carro dentro de texto no puede crear
+    # otra línea en el log: el filtro del CI publica línea a línea (K5c).
+    texto = texto.replace("\r", "\\r").replace("\n", "\\n")
     print(texto, flush=True)
     lineas_salida.append(texto)
 
@@ -3194,7 +3220,12 @@ def sinc(texto):
 def negativo(nombre, cond, control_ok, detalle=""):
     """Prueba negativa con control: si el control falla, SIN CONCLUSION."""
     if not control_ok:
-        sinc(f"{nombre}: el control positivo fallo {detalle}".rstrip())
+        # El detalle va en una línea sangrada aparte, como en pasa(): el
+        # filtro del CI publica la línea SIN CONCLUSION y el detalle puede
+        # arrastrar la salida de una orden (tests/security/ejecutar_ci.py).
+        sinc(f"{nombre}: el control positivo fallo")
+        if detalle:
+            p(f"   {detalle}")
         return
     pasa(cond, nombre)
     if not cond and detalle:
@@ -3310,7 +3341,9 @@ def compilacion(contexto_spa, etiqueta):
     r = ejecutar(["docker", "build", "-q", "--target", "compilacion", "--build-context", f"spa={contexto_spa}",
                   "-f", str(RAIZ / "proxy" / "Dockerfile"), "-t", etiqueta, str(RAIZ / "proxy")], timeout=1800)
     if r.rc != 0:
-        raise Parada(f"no se pudo construir la etapa de compilacion ({etiqueta}): {r.err.strip()[-500:]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-500:]!r}")
+        raise Parada(f"no se pudo construir la etapa de compilacion ({etiqueta})")
 
 
 def certificados_correo(destino):
@@ -3380,6 +3413,9 @@ def navegador(nombre, script, argumentos, ficheros=None):
     for nombre_fichero, contenido in (ficheros or {}).items():
         (directorio / nombre_fichero).write_bytes(contenido)
     caddy = dc("ps", "-q", "caddy").out.strip()
+    # C1: modos del directorio del script de Playwright, recién escrito y
+    # montado de solo lectura en /prueba.
+    fijar_modos([directorio])
     r = ejecutar(["docker", "run", "--rm", "--network", f"container:{caddy}", "--user", USUARIO_PLAYWRIGHT,
                   "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--shm-size", "512m",
                   "--tmpfs", "/tmp:size=600m,exec", "-e", "HOME=/tmp", *montaje(directorio, "/prueba"),
@@ -3442,7 +3478,9 @@ def buzon():
     try:
         return json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        raise Parada(f"no se pudo leer el buzon de Mailpit: {r.err.strip()[-400:]!r}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        raise Parada("no se pudo leer el buzon de Mailpit") from None
 
 
 # ---------------------------------------------------------------------------
@@ -3471,7 +3509,9 @@ def seccion_a():
         definidos = json.loads(r.out)["secrets"]
         rutas = {nombre: definidos[nombre]["file"] for nombre in SECRETOS_GOOGLE}
     except (ValueError, KeyError, TypeError):
-        raise Parada(f"docker compose config no da los secretos de Google: {r.err.strip()[-300:]!r}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-300:]!r}")
+        raise Parada("docker compose config no da los secretos de Google") from None
     temporales = all(pathlib.Path(ruta).resolve() == (TEMPORAL / "secretos_google" / nombre).resolve()
                       for nombre, ruta in rutas.items())
     if not temporales:
@@ -3479,10 +3519,14 @@ def seccion_a():
     pasa(True, f"a) el broker monta los marcadores de Google del directorio temporal ({sorted(rutas)})")
     # El broker también: sin él, la API responde 503 a la lista de
     # proveedores, y la pila no sería la de producción (r).
+    # C1: modos de db/ (postgres), de los secretos de compose y de los del temporal
+    # (Google, correo y la CA del cartero); secrets/ solo se comprueba.
+    fijar_modos([RAIZ / "db", RAIZ / "secrets", TEMPORAL / "secretos_google", TEMPORAL / "correo"],
+                excluir=("secrets",))
     r = dc("up", "-d", "--build", "--wait", "api", "caddy", "mailpit", "cartero", "broker", timeout=1800)
     p(f"up -d --build --wait api caddy mailpit cartero broker -> codigo {r.rc}")
     if r.rc != 0:
-        p(r.todo.strip()[-1500:])
+        p(f"   {r.todo.strip()[-1500:]!r}")
         raise Parada("no arranca la pila")
     IMAGEN_PROXY, IMAGEN_API = imagen_de("caddy"), imagen_de("api")
     p(f"imagen del proxy: {IMAGEN_PROXY}")
@@ -3492,16 +3536,22 @@ def seccion_a():
     CA_LOCAL = TEMPORAL / "root.crt"
     r = dc("cp", f"caddy:{RAIZ_CA}", str(CA_LOCAL))
     if r.rc != 0 or not CA_LOCAL.is_file():
-        raise Parada(f"no se pudo copiar el certificado raiz del CA de Caddy: {r.err.strip()[:200]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:200]!r}")
+        raise Parada("no se pudo copiar el certificado raiz del CA de Caddy")
     r = dc("run", "--rm", "-T", "gestion", "alta-empresa", "--nombre", "Empresa SPA", "--zona", "Europe/Madrid")
     alta = PATRON_ALTA.search(r.out)
     if r.rc != 0 or alta is None:
-        raise Parada(f"no se pudo dar de alta la empresa de prueba: {r.err.strip()[-300:]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-300:]!r}")
+        raise Parada("no se pudo dar de alta la empresa de prueba")
     IDENTIFICADOR = alta.group(2)
     r = dc("run", "--rm", "-T", "gestion", "alta-admin", "--identificador", IDENTIFICADOR, "--email", EMAIL_ADMIN)
     invitacion = PATRON_INVITACION.search(r.out)
     if r.rc != 0 or invitacion is None:
-        raise Parada(f"no se pudo emitir la invitacion del admin: {r.err.strip()[-300:]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-300:]!r}")
+        raise Parada("no se pudo emitir la invitacion del admin")
     INVITACION = invitacion.group(1)
     p(f"   empresa de prueba: {IDENTIFICADOR}")
 
@@ -3567,7 +3617,9 @@ def seccion_c_e():
     r = ejecutar(["docker", "build", "-q", "--target", "compilacion", "--build-context", f"spa={copia}",
                   "-f", str(RAIZ / "proxy" / "Dockerfile"), "-t", IMAGEN_MUTANTE, str(RAIZ / "proxy")], timeout=1800)
     if r.rc != 0:
-        raise Parada(f"no se pudo construir la etapa de compilacion del mutante: {r.err.strip()[-500:]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-500:]!r}")
+        raise Parada("no se pudo construir la etapa de compilacion del mutante")
     mutante = en_imagen(IMAGEN_MUTANTE, "cat /spa/dist/canario-spa/browser/index.html").out.encode("utf-8")
     real = en_linea(INDICE)
     control = en_linea(mutante)
@@ -3577,16 +3629,21 @@ def seccion_c_e():
 
     r = en_imagen(IMAGEN_MUTANTE, "find /spa -name 'centinela*'; test -f /spa/package.json && echo PACKAGE_JSON")
     hallados = [linea for linea in r.out.splitlines() if "centinela" in linea]
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.todo.strip()[-200:]!r}")
     negativo(f"e) ningun centinela de la copia de spa/ llega a la compilacion {hallados}", not hallados,
-             r.rc == 0 and "PACKAGE_JSON" in r.out, f"control: {r.todo.strip()[-200:]!r}")
+             r.rc == 0 and "PACKAGE_JSON" in r.out, "control")
 
 
 def seccion_d():
     p("=== d) la imagen final: sin Node y /srv/spa solo con el build, de root")
     orden = "command -v node npm npx corepack; true"
     final, control = en_imagen(IMAGEN_PROXY, orden), en_imagen(IMG_NODE, orden)
-    negativo(f"d) sin node, npm, npx ni corepack en la imagen final ({final.out.split()})", not final.out.split(),
-             "/usr/local/bin/node" in control.out, f"control: {control.out.split()}")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {final.out.split()!r}")
+    p(f"   {control.out.split()!r}")
+    negativo("d) sin node, npm, npx ni corepack en la imagen final", not final.out.split(),
+             "/usr/local/bin/node" in control.out, "control")
 
     # /srv/spa con un nivel más (media/ y su fuente); de /data/caddy, solo él.
     r = en_imagen(IMAGEN_PROXY, "find /srv/spa -maxdepth 2 -exec stat -c '%u:%g %a %n' {} + ; "
@@ -3596,10 +3653,12 @@ def seccion_d():
     control = datos.get("/data/caddy", ("", 0))[0] == "10002:10002" and "/srv/spa/index.html" in datos
     spa = {nombre: v for nombre, v in datos.items() if nombre.startswith("/srv/spa/")}
     nombres = sorted(n.removeprefix("/srv/spa/") for n in spa)
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.todo.strip()[-300:]!r}")
     negativo(f"d) /srv/spa solo contiene index.html, un main-*.js, un styles-*.css y media/ con la fuente "
              f"({nombres})",
              len(nombres) == FICHEROS_SPA and all(PATRON_FICHERO_SPA.fullmatch(n) for n in nombres), control,
-             f"control: {r.todo.strip()[-300:]!r}")
+             "control")
     de_otro = sorted(n for n, (dueno, modo) in {**spa, "/srv/spa": datos.get("/srv/spa", ("", 0))}.items()
                      if dueno != "0:0" or modo & 0o022)
     negativo(f"d) /srv/spa y sus ficheros son de root y solo root escribe {de_otro}", not de_otro, control,
@@ -3687,15 +3746,19 @@ def seccion_h():
                  "--entrypoint", "node", IMAGEN_PRUEBAS, "-e", PRUEBA_RED]
     sin_red = ejecutar(orden_red[:3] + ["--network", "none"] + orden_red[3:], timeout=60)
     con_red = ejecutar(orden_red, timeout=60)
-    negativo(f"h) el contenedor de las pruebas no tiene red ({sin_red.out.strip()!r})",
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {sin_red.out.strip()!r}")
+    p(f"   {con_red.todo.strip()[-200:]!r}")
+    negativo("h) el contenedor de las pruebas no tiene red",
              sin_red.out.startswith("SIN_RED"), con_red.out.strip() == "CONECTA",
-             f"control con red: {con_red.todo.strip()[-200:]!r}")
+             "control con red")
 
     r = pruebas_unitarias(IMAGEN_PRUEBAS)
     salida = r.todo
     pasa(r.rc == 0, f"h) Vitest termina sin fallos (codigo {r.rc})")
     if r.rc != 0:
-        p(salida.strip()[-2000:])
+        # Con !r y sangrado: la salida no puede formar una línea publicable (K5d).
+        p(f"   {salida.strip()[-2000:]!r}")
     faltan = [nombre for nombre in PRUEBAS_UNITARIAS if nombre not in salida]
     pasa(not faltan, f"h) se ejecutan las {len(PRUEBAS_UNITARIAS)} pruebas unitarias esperadas {faltan if faltan else ''}"
          .rstrip())
@@ -3714,7 +3777,7 @@ def seccion_h():
         pasa(m.rc != 0 and falla_la_prueba(m.todo, vigilante),
              f"h) mutante {que}: Vitest falla en \"{vigilante}\" (codigo {m.rc})")
         if not falla_la_prueba(m.todo, vigilante):
-            p(m.todo.strip()[-1200:])
+            p(f"   {m.todo.strip()[-1200:]!r}")
 
 
 def seccion_i():
@@ -3797,8 +3860,12 @@ def seccion_i():
     pasa(all(sesion.get(nombre) == atributos for nombre in (COOKIE_ACCESO, COOKIE_RENOVACION, COOKIE_DISPOSITIVO))
          and sorted(sesion) == sorted([COOKIE_ACCESO, COOKIE_RENOVACION, COOKIE_DISPOSITIVO]),
          f"i) las tres cookies de la sesion son __Host- con HttpOnly, Secure y SameSite=Strict ({sesion})")
-    negativo(f"i) ningun script ve las cookies: document.cookie vacio ({res.get('document_cookie')!r})",
-             res.get("document_cookie") == "", bool(sesion))
+    # document.cookie traería el valor de las cookies que un script pudiera
+    # ver, y el filtro del CI publica esta línea: solo se dice su longitud.
+    visto = res.get("document_cookie")
+    longitud = len(visto) if isinstance(visto, str) else type(visto).__name__
+    negativo(f"i) ningun script ve las cookies: document.cookie vacio (longitud {longitud})",
+             visto == "", bool(sesion))
     pasa(res.get("almacen_sesion") == [0, 0], f"i) nada en localStorage ni sessionStorage ({res.get('almacen_sesion')})")
 
     # Dos pestañas frente a dos renovaciones a la vez (su control).
@@ -4308,7 +4375,9 @@ def main_de_mutante(seccion, fichero_relativo, mutacion, imagen):
     compilacion(copia, imagen)
     r = en_imagen(imagen, "cat /spa/dist/canario-spa/browser/main-*.js")
     if r.rc != 0 or len(r.out) < 1000:
-        raise Parada(f"{seccion}) no se pudo leer el main-*.js del mutante {imagen}: {r.err.strip()[-300:]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-300:]!r}")
+        raise Parada(f"{seccion}) no se pudo leer el main-*.js del mutante {imagen}")
     return r.out.encode("utf-8")
 
 
@@ -5334,7 +5403,9 @@ def main():
         terminar_con_parada()
     r = dc("config", "--quiet")
     if r.rc != 0:
-        p(f"PARADA: docker compose config falla (genere los secretos con scripts/generar_secretos.py): {r.err.strip()[:300]}")
+        p("PARADA: docker compose config falla (genere los secretos con scripts/generar_secretos.py)")
+        # La salida de la orden va aparte, sangrada y con !r: el filtro del CI no la publica (K5).
+        p(f"   {r.err.strip()[:300]!r}")
         terminar_con_parada()
     TEMPORAL = pathlib.Path(tempfile.mkdtemp(prefix="canario_spa_"))
     # Los límites de prueba, solo para la API de este proyecto temporal: el
@@ -5401,7 +5472,10 @@ def main():
         p(f"PARADA: {parada}")
     except Exception:  # noqa: BLE001 - error inesperado del propio test: se informa y se limpia
         parada = "error inesperado en el test"
-        p("ERROR INESPERADO:\n" + traceback.format_exc())
+        # La cabecera sola, para que el filtro la publique; la traza, con !r
+        # y sangrada en otra línea que no se publica (K5c).
+        p("ERROR INESPERADO:")
+        p(f"   {traceback.format_exc()!r}")
     finally:
         if parada is not None:
             limpiar()

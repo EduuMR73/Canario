@@ -1,0 +1,1779 @@
+"""Ejecutor del CI de Canario en GitHub Actions.
+
+Cada job de .github/workflows/ci.yml llama a UNA suborden de este script, y
+ninguna batería ni lanzador se ejecuta de otra forma (lo vigila
+tests/security/verificar_ci.py). El log de GitHub es público, así que la
+salida completa de cada batería va a un fichero de RUNNER_TEMP, que nunca sale
+del runner (no hay artefactos), y al log solo pasa lo que supera el filtro.
+
+Subórdenes:
+    bateria <nombre>    una de las 16 baterías de tests/security
+    funcionales         tests/funcionales/lanzar.py
+    ruff                ruff en su imagen fijada, sin red
+    vitest              las pruebas unitarias de la SPA, sin red
+    c5                  C5: los modos de los COPY del contexto en las imágenes
+                        de la API y del proxy, con su control temporal
+    auditoria pip|npm   tests/security/auditar_dependencias.py: pip-audit o
+                        npm audit (C5 de dependencias, commit 1), con la
+                        salida a un fichero y el log filtrado, como una
+                        batería, en modo hostil y sin pila ni secretos
+    diagnostico         solo las precondiciones del runner
+    comprobar <fichero> <codigo> [--vitest]
+                        el comprobador de resultado sobre una salida guardada
+    autoprueba          los casos del filtro, los detectores, los
+                        comprobadores (también el stat de C5), el precontrol
+                        y C1, sin Docker ni red
+
+Orden de una suborden con pila (plan del CI, v6 §3 y v7 §3):
+    1. comprueba que corre en la VM efímera de GitHub (protege contra un
+       despiste en el PC; no es una frontera, se puede falsificar);
+    2. diagnóstico y precondiciones, antes de tocar nada;
+    3. modo hostil: os.umask(0o077) y el checkout sin permisos para grupo ni
+       otros, con un precontrol literal (si no cuadra: PARADA precontrol, que
+       es SIN CONCLUSION). Así un modo que solo funciona con umask 022 se ve
+       como fallo y no queda oculto por el entorno;
+    4. secrets/ solo puede contener sus dos ficheros versionados (.gitkeep y
+       README.md), normales y sin cambios respecto a HEAD: cualquier otra
+       entrada es PARADA (en el PC siempre hay secretos, así que en el PC la
+       suborden siempre para);
+    5. scripts/generar_secretos.py, lanzado por esta misma suborden;
+    6. los valores de secrets/*.txt se leen solo para el detector exacto y
+       nunca se imprimen (excepción acotada de CLAUDE.md);
+    7. la batería, con su salida a un fichero y el log filtrado.
+
+Filtro del log (lista blanca de prefijos exactos): PASA, FALLA,
+SIN CONCLUSION, PARADA, RESULTADO GLOBAL, MEDIDA y las cabeceras de sección
+"=== " (con la hora UTC, para medir la duración de cada sección). De ERROR
+INESPERADO solo pasa la cabecera, nunca la traza. Las líneas sangradas
+(detalles, salidas de órdenes) no pasan nunca. Sobre lo que pasa actúan dos
+detectores: el exacto (los secretos efímeros del runner en claro, en hex y en
+base64) y el de forma (otpauth://, secret=, token_invitacion=, -----BEGIN,
+base64url de 43 o más, base32 de 32 o más y hex de 64 fuera de sha256:). Una
+línea MEDIDA (plan v3.1, §3.1, C2a) pasa por los dos detectores y además
+tiene forma cerrada: la línea entera es "MEDIDA <nombre>" seguido de uno o
+más " <clave>=<número>", con el nombre de NOMBRES_MEDIDA, cada clave de
+CLAVES_MEDIDA y el número decimal con signo opcional, de hasta 7 cifras
+enteras y 3 decimales. Límite declarado: un secreto numérico corto (un TOTP
+de 6 cifras, por ejemplo) tiene esa forma y pasaría si una batería lo
+publicara en una MEDIDA; solo lo pararía el detector exacto, y solo si es un
+secreto del runner. Si salta cualquiera de
+las tres comprobaciones, no se publica ninguna línea de la batería, solo
+"SIN CONCLUSION filtro: posible secreto en la salida de <nombre>
+(<detector>: <motivo>, linea <n>)", y el job sale en rojo. detector es exacto
+o forma (también para una MEDIDA fuera de su forma cerrada), motivo es uno
+del conjunto cerrado MOTIVOS_FILTRO (o "fuera del conjunto") y n el índice
+entre las líneas publicables: nunca texto de la línea. No es una garantía
+contra todo formato de secreto: los secretos que nacen durante la prueba solo
+los cubre la regla de forma.
+"""
+
+import base64
+import contextlib
+import datetime
+import importlib.util
+import io
+import math
+import os
+import pathlib
+import re
+import secrets
+import stat
+import statistics
+import subprocess
+import sys
+import tempfile
+
+RAIZ = pathlib.Path(__file__).resolve().parent.parent.parent
+
+BATERIAS = ("arranque", "copias", "denuncia", "despliegue", "escaneos", "esqueleto", "esquema", "externo",
+            "inyeccion", "login_externo", "personal", "registro", "sesion", "spa", "unitarios", "web")
+# Las que importan cryptography en el anfitrión (verificar_spa.py y
+# tests/funcionales/lanzar.py): se ejecutan con un venv instalado con hashes.
+CON_VENV = ("spa", "funcionales")
+
+# Filtro: prefijos exactos de la lista blanca. "MEDIDA " entra por la misma
+# lista (y así K5 de verificar_ci.py también vigila lo que llega a esas
+# líneas), pero publicar_bateria solo la deja salir con su forma cerrada.
+PREFIJOS_PUBLICABLES = ("PASA  ", "FALLA ", "SIN CONCLUSION", "PARADA: ", "RESULTADO GLOBAL: ", "MEDIDA ")
+CABECERA_SECCION = "=== "
+# Forma cerrada de las líneas MEDIDA (plan v3.1, §3.1, S3). Por qué cerrada:
+# una MEDIDA lleva números de tiempo al log público, y un prefijo libre sería
+# una vía para publicar cualquier texto (una salida de orden, un token) con
+# solo empezar por "MEDIDA ". Con nombres y claves de listas literales y
+# valores que solo pueden ser números decimales acotados, no cabe texto
+# libre. Los detectores siguen actuando por si un número coincidiera con un
+# secreto del runner (el exacto). Límite declarado: un secreto numérico corto
+# (un código TOTP de 6 cifras, por ejemplo) tiene la forma de un número y
+# pasaría la forma cerrada si una batería lo publicara; ni la forma ni el
+# detector de forma lo distinguen de un tiempo, solo el exacto si es un
+# secreto del runner. Por eso las baterías solo publican MEDIDA con
+# publicar_medida y valores calculados de tiempos y recuentos.
+# Listas escritas a mano: cada nombre y cada clave que publica una batería
+# tiene que estar aquí, o su línea sale como la del filtro (y verificar_ci.py
+# lo comprueba antes, por AST, en cada llamada a publicar_medida).
+PREFIJO_MEDIDA = "MEDIDA "
+NOMBRES_MEDIDA = (
+    # verificar_registro.py, d) tiempos: cada camino y las diferencias.
+    "registro_d_inexistente", "registro_d_cuenta", "registro_d_nuevo", "registro_d_sin_bd",
+    "registro_d_verificacion", "registro_d_diferencias",
+    # Brazo de diagnóstico (C2a, condición C de QA): el 422 enviado en dos
+    # partes con CONTROL_TIEMPO_MS entre las cabeceras y el cuerpo.
+    "registro_d_espera", "registro_d_espera_validez",
+    # Diferencias pareadas por bloque (condición B de QA).
+    "registro_d_par_inexistente_sin_bd", "registro_d_par_cuenta_sin_bd", "registro_d_par_nuevo_sin_bd",
+    "registro_d_par_inexistente_cuenta", "registro_d_par_inexistente_nuevo", "registro_d_par_cuenta_nuevo",
+    "registro_d_par_verificacion_sin_bd", "registro_d_par_espera_sin_bd",
+    # Peticiones de la batería a la regla registro del limitador, y su límite.
+    "registro_cupo",
+    # verificar_personal.py, d) tiempos: cada camino y las diferencias.
+    "personal_d_inexistente", "personal_d_erronea", "personal_d_en_espera", "personal_d_sin_hash",
+    "personal_d_inexistente_2", "personal_d_diferencias",
+    "personal_d_par_inexistente_erronea", "personal_d_par_inexistente_sin_hash",
+    "personal_d_par_inexistente_2_en_espera",
+    # verificar_personal.py, n) mamparo: los ms de los ocupantes y de las pruebas.
+    "personal_n_ocupantes", "personal_n_pruebas",
+)
+CLAVES_MEDIDA = (
+    "mediana", "riq", "n", "ic_inf", "ic_sup",
+    "peticiones", "limite", "respuestas_422", "excluidas",
+    "inexistente_sin_bd", "cuenta_sin_bd", "nuevo_sin_bd", "verificacion_sin_bd",
+    "inexistente_cuenta", "inexistente_nuevo", "cuenta_nuevo",
+    "inexistente_sin_hash", "inexistente_erronea", "inexistente_2_en_espera",
+    "ocupante_1", "ocupante_2", "ocupante_3", "ocupante_4",
+    "prueba_1", "prueba_2", "prueba_3", "prueba_4",
+)
+# Decimal con signo opcional, acotado a lo que de verdad se publica (S1 de
+# seguridad): hasta 7 cifras enteras y hasta 3 decimales. Caben los ms con 3
+# decimales (hasta casi 10 000 s), n y los recuentos de peticiones; una semilla
+# de C2b tendrá que caber también o cambiar este literal con su porqué. Ni
+# exponente, ni nan, ni inf, ni ".5". La cota quita sitio a un valor largo con
+# forma de secreto aunque sea solo de cifras.
+NUMERO_MEDIDA = r"[+-]?[0-9]{1,7}(?:\.[0-9]{1,3})?"
+PATRON_MEDIDA = re.compile(
+    "MEDIDA (?:" + "|".join(re.escape(nombre) for nombre in NOMBRES_MEDIDA) + ")"
+    + "(?: (?:" + "|".join(re.escape(clave) for clave in CLAVES_MEDIDA) + ")=" + NUMERO_MEDIDA + ")+")
+CABECERA_ERROR = "ERROR INESPERADO:"
+# La línea fija del filtro. "linea {n}" es el índice entre las líneas
+# publicables y cuenta desde 0 (el enumerate de publicar_bateria): la primera
+# línea publicable es la linea 0.
+LINEA_FILTRO ="SIN CONCLUSION filtro: posible secreto en la salida de {nombre} ({detector}: {motivo}, linea {n})"
+
+# Detector de forma.
+SUBCADENAS_SECRETO = ("otpauth://", "secret=", "token_invitacion=", "-----BEGIN")
+PATRON_URLSAFE = re.compile(r"[A-Za-z0-9_-]{43,}")
+PATRON_HEX = re.compile(r"[0-9a-fA-F]{64,}")
+PATRON_BASE32 = re.compile(r"[A-Z2-7]{32,}")
+PATRON_DIGEST = re.compile(r"[0-9a-f]{64}")
+PREFIJO_DIGEST = "sha256:"
+# Diagnóstico sin fuga (plan de la oleada 1, §4): la línea del filtro dice qué
+# detector saltó, con un motivo de este conjunto cerrado (las 4 subcadenas y
+# los 3 literales de detector_forma, escritos a mano) y el índice de la línea.
+# Cualquier otro motivo se publica como MOTIVO_FUERA: así un motivo que lleve
+# texto de la línea (un cambio en detector_forma) nunca llega al log. El
+# detector exacto no tiene motivo propio y sale siempre como MOTIVO_FUERA: su
+# valor es un secreto del runner y no se dice nada de él. El último motivo es
+# el de una MEDIDA fuera de su forma cerrada (C2a): dice qué comprobación
+# saltó y nada de la línea.
+MOTIVOS_FILTRO = ("otpauth://", "secret=", "token_invitacion=", "-----BEGIN", "hex de 64 fuera de sha256:",
+                  "base64url de 43 o mas", "base32 de 32 o mas", "MEDIDA fuera de la forma cerrada")
+MOTIVO_FUERA = "fuera del conjunto"
+MOTIVO_MEDIDA = "MEDIDA fuera de la forma cerrada"
+
+# Resultado de una batería: código 0 y esta última línea, exacta.
+ULTIMA_LINEA_OK = b"RESULTADO GLOBAL: OK"
+
+# Vitest (S3, sin verificar): el literal se fija con el run de lectura R0.
+RESUMEN_VITEST = "Tests  79 passed (79)"
+# Para fijar el literal S3 en R0 se publica cada línea de resumen ("Tests ...")
+# que solo tenga letras, cifras, espacios, barras y paréntesis y que además
+# pase el detector de forma.
+PATRON_RESUMEN_VITEST = re.compile(r"[A-Za-z0-9 ()|]+")
+ORDEN_VITEST = "npx ng test --watch=false --reporters=verbose"
+IMAGEN_VITEST = "canario_ci_vitest"
+
+# ruff: la imagen y la orden de docs/pruebas.md, con la salida en formato
+# concise para leer el código de cada hallazgo línea a línea.
+IMAGEN_RUFF = ("ghcr.io/astral-sh/ruff:0.16.9"
+               "@sha256:fd4a00e8f586c07495822a1c93702737b9a98d826b76d460caa514df7794f259")
+FICHERO_F401 = "tests/unit/test_cripto.py"
+PATRON_F401 = re.compile(r"tests/unit/test_cripto\.py:[0-9]+:[0-9]+: F401 ")
+# Códigos de los hallazgos (plan de la oleada 1, §4): de cada línea concise
+# (<ruta>:<fila>:<columna>: <código> ...) solo se publica el código y la
+# cuenta, nunca la ruta ni el texto. Un código que no casa con la forma de los
+# de ruff se publica como FORMA_DESCONOCIDA_RUFF.
+PATRON_HALLAZGO_RUFF = re.compile(r"([^\s:][^:]*):([0-9]+):([0-9]+): (\S+)")
+PATRON_CODIGO_RUFF = re.compile(r"[A-Z]{1,4}[0-9]{3,4}")
+FORMA_DESCONOCIDA_RUFF = "hallazgo con forma desconocida"
+# Deuda de ruff (oleada 1c, enmienda B de P3): tests/estres y tests/produccion
+# son instrumentos ya medidos del bloque 1 y no se tocan hasta su tanda única
+# (FECHA_SALIDA_DEUDA). Por eso ruff se lanza dos veces: la primera sobre app,
+# tests y scripts SIN esas dos rutas (exige "All checks passed!") y la segunda
+# solo sobre ellas, con la misma imagen, los mismos montajes y el mismo
+# ruff.toml, contra la lista literal de abajo. Las rutas van literales en las
+# dos llamadas de suborden_ruff, donde verificar_ci las lee por AST, y solo en
+# este fichero: verificar_ci da motivo si el workflow nombra tests/estres o
+# tests/produccion.
+# Caducidad (como MAX_DIAS_VEX de verificar_escaneos.py): el 14/12/2026 es el
+# último día válido; desde el 15/12 (UTC) la deuda da FALLA aunque cuadre.
+FECHA_SALIDA_DEUDA = "2026-12-14"
+# (fichero, código) -> cuenta, sin números de línea: escrita a mano desde la
+# salida de ruff 0.16.9 del 08/12/2026 (R-a) más los 6 EXE001, y comprobada
+# par a par por QA. 163 hallazgos en 45 pares. Solo vale en el runner: en
+# Windows no salen los 6 EXE001 (ruff.toml, EXE002 y el montaje desde Windows),
+# así que en el PC la comparación da FALLA en esos 6 pares.
+DEUDA_RUFF = {
+    ("tests/estres/test_lanzar.py", "B023"): 2,
+    ("tests/estres/test_lanzar.py", "C408"): 12,
+    ("tests/estres/test_lanzar.py", "F401"): 1,
+    ("tests/estres/test_lanzar.py", "F811"): 1,
+    ("tests/estres/test_lanzar.py", "ISC004"): 14,
+    ("tests/estres/test_lanzar.py", "PIE807"): 8,
+    ("tests/estres/test_lanzar.py", "PIE808"): 1,
+    ("tests/estres/test_lanzar.py", "RUF012"): 14,
+    ("tests/estres/test_lanzar.py", "RUF015"): 1,
+    ("tests/estres/test_lanzar.py", "RUF046"): 2,
+    ("tests/estres/test_lanzar.py", "RUF059"): 1,
+    ("tests/estres/test_lanzar.py", "RUF100"): 19,
+    ("tests/estres/test_lanzar.py", "S110"): 1,
+    ("tests/estres/test_lanzar.py", "SIM115"): 1,
+    ("tests/estres/test_lanzar.py", "SIM117"): 16,
+    ("tests/estres/diagnosticar_memoria.py", "EXE001"): 1,
+    ("tests/estres/diagnosticar_memoria.py", "F401"): 1,
+    ("tests/estres/diagnosticar_memoria.py", "FURB167"): 8,
+    ("tests/estres/diagnosticar_memoria.py", "ISC004"): 4,
+    ("tests/estres/diagnosticar_memoria.py", "RUF007"): 1,
+    ("tests/estres/lanzar.py", "EXE001"): 1,
+    ("tests/estres/lanzar.py", "FURB167"): 6,
+    ("tests/estres/lanzar.py", "ISC004"): 4,
+    ("tests/estres/lanzar.py", "RUF046"): 1,
+    ("tests/estres/lanzar.py", "RUF059"): 2,
+    ("tests/estres/diag_hilos.py", "EXE001"): 1,
+    ("tests/estres/diag_hilos.py", "I001"): 3,
+    ("tests/estres/diag_hilos.py", "ISC004"): 3,
+    ("tests/estres/diag_hilos.py", "SIM103"): 1,
+    ("tests/estres/diag_memoria_contenedor.py", "EXE001"): 1,
+    ("tests/estres/test_diag_hilos.py", "RUF100"): 2,
+    ("tests/estres/sonda_descartes.py", "RUF007"): 1,
+    ("tests/produccion/test_lanzar.py", "C408"): 12,
+    ("tests/produccion/test_lanzar.py", "ISC004"): 3,
+    ("tests/produccion/test_lanzar.py", "RUF012"): 2,
+    ("tests/produccion/test_lanzar.py", "RUF059"): 2,
+    ("tests/produccion/test_lanzar.py", "RUF100"): 1,
+    ("tests/produccion/test_lanzar.py", "SIM117"): 1,
+    ("tests/produccion/lanzar.py", "EXE001"): 1,
+    ("tests/produccion/lanzar.py", "FURB188"): 1,
+    ("tests/produccion/lanzar.py", "PERF101"): 1,
+    ("tests/produccion/lanzar.py", "RUF100"): 1,
+    ("tests/produccion/lanzar.py", "SIM102"): 1,
+    ("tests/produccion/b1_causa_p6.py", "EXE001"): 1,
+    ("tests/produccion/test_b1_causa_p6.py", "RUF100"): 1,
+}
+# Las líneas de resumen que ruff añade al final de la salida concise. Cualquier
+# otra línea que no sea un hallazgo da FALLA: una salida que no se entiende no
+# puede confirmar la deuda.
+PATRONES_RESUMEN_RUFF = (
+    re.compile(r"Found [0-9]+ errors?\."),
+    re.compile(r"\[\*\] [0-9]+ fixable with the `--fix` option"
+               r"( \([0-9]+ hidden fix(es)? can be enabled with the `--unsafe-fixes` option\))?\."),
+    re.compile(r"No fixes available \([0-9]+ hidden fix(es)? can be enabled with the `--unsafe-fixes` option\)\."),
+)
+
+# Modo hostil y precontrol (v6 §3): literales, no derivados de lo medido.
+ESPERADO_PRECONTROL = {"umask": "0077", "checkout": "700", "app/cripto.py": "600", "fichero_nuevo": "600"}
+
+# C1 (v7 §3, S2): la línea obligatoria y la de la rama de Windows, que en el
+# runner no puede aparecer.
+PATRON_LINEA_C1 = re.compile(r"C1: ([0-9]+) entradas comprobadas")
+LINEA_C1_WINDOWS = "C1: Windows, los modos los fija Docker Desktop (sin comprobar)"
+# Auditoría de dependencias (C5, commit 1): una suborden por lenguaje, que
+# lanza tests/security/auditar_dependencias.py con ese modo. Monta lo que
+# audita en contenedores de nobody, así que también exige la línea C1.
+MODOS_AUDITORIA = ("pip", "npm")
+OBLIGADOS_C1 = (*BATERIAS, "funcionales", "ruff", *(f"auditoria {modo}" for modo in MODOS_AUDITORIA))
+
+# C8a (v7 §3, W1): marcador literal por batería del motivo de permisos. Se
+# fijan con la lectura de la rama de C8a, con la batería ya verde con C1; hasta
+# entonces no hay ninguno. Un marcador no lleva nunca un secreto. En C8a cada
+# llamada a fijar_modos se desactiva con la misma transformación que el
+# mutante "menos" de verificar_ci.py (pass  # delante y el resto comentado),
+# y el marcador tiene que salir de un fallo de LECTURA (un uid del contenedor
+# que no puede leer lo montado), no de otra causa (plan v8, enmienda E).
+MARCADORES_C8A = {}
+
+# C5 (plan de la oleada 1b, §2): tras cada COPY del contexto de las dos
+# imágenes va un RUN, como root y antes de USER, con esta orden sobre su
+# destino (DESTINO), así que en la imagen los ficheros son 644 y los
+# directorios 755, de root, sea cual sea el modo con que llegue el contexto
+# (600 y 700 en el modo hostil del runner, 755 en Windows). Si el modo del
+# anfitrión pasara a la imagen, el usuario sin privilegios de la API (10001) o
+# de Caddy (10002) no podría leer un 600 de root y la pila no arrancaría. Sin
+# X: con COPY --chmod=a=r,u+w,a+X, un fichero en 755 salió 755 en el run 2.
+# verificar_ci.py exige que esta orden sea la misma de los Dockerfile.
+# Literales escritos a mano, nunca derivados de lo medido.
+ORDEN_CHMOD_C5 = "find DESTINO -type d -exec chmod 0755 {} + && find DESTINO -type f -exec chmod 0644 {} +"
+UID_C5 = "0"
+ESPERADO_C5 = {
+    "api": (("755", "/srv/app"), ("755", "/srv/app/plantillas"), ("644", "/srv/app/principal.py"),
+            ("644", "/srv/app/plantillas/base.html")),
+    # Límite declarado (Q3): estatico/ no tiene subdirectorios, así que este
+    # literal no discrimina los directorios del proxy (/srv/estatico lo crea el
+    # builder). Eso lo prueban el control temporal y plantillas en la API.
+    "proxy": (("644", "/etc/caddy/Caddyfile"), ("644", "/etc/caddy/comun.caddy"), ("755", "/srv/estatico"),
+              ("644", "/srv/estatico/canario.css")),
+}
+IMAGENES_C5 = {"api": "canario_ci_c5_api", "proxy": "canario_ci_c5_proxy"}
+# Control temporal de C5 (S1 y Q2): un Dockerfile propio, con el contexto en
+# modo hostil, sobre cada una de las dos bases finales (la de la API trae el
+# stat y el find de coreutils y findutils; la del proxy, los de busybox). Un
+# fichero en 600 y otro en 755 (el caso de Windows) tienen que salir 644, un
+# subdirectorio en 700 tiene que salir 755 (el directorio destino lo crea el
+# builder y no discrimina: por eso se mira un subdirectorio del origen) y el
+# fichero en 600 de ese subdirectorio, 644. Si falla, C5 es SIN CONCLUSION,
+# nunca PASA. verificar_ci.py exige que cada base sea el FROM de la última
+# etapa de su Dockerfile.
+BASES_CONTROL_C5 = {
+    "api": "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016",
+    "proxy": "caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0",
+}
+IMAGEN_CONTROL_C5 = "canario_ci_c5_control"
+ESPERADO_CONTROL_C5 = (("644", "/c/f600"), ("644", "/c/f755"), ("755", "/c/sub"), ("644", "/c/sub/g"))
+
+# Precondiciones del diagnóstico.
+PUERTOS_PILA = ("8443", "8444", "8445")
+PREFIJO_SUBREDES = "10.88."
+
+
+class Parada(Exception):
+    pass
+
+
+def p(texto=""):
+    # Un salto de línea o un retorno de carro dentro de texto no puede crear
+    # otra línea en el log: el filtro del CI publica línea a línea (K5c).
+    texto = texto.replace("\r", "\\r").replace("\n", "\\n")
+    print(texto, flush=True)
+
+
+def ejecutar(args, cwd=None, timeout=600):
+    """Orden con argumentos en lista, sin shell. Devuelve (código, salida)."""
+    r = subprocess.run(args, cwd=cwd, capture_output=True, timeout=timeout, check=False)
+    return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
+
+
+def hora_utc():
+    return datetime.datetime.now(datetime.UTC).strftime("%H:%M:%S")
+
+
+# ---------------------------------------------------------------------------
+# Filtro y detectores
+# ---------------------------------------------------------------------------
+
+def imprimible(linea):
+    """Sin caracteres de control: un ESC o un retorno de carro en el log
+    podrían disfrazar una línea."""
+    return "".join("?" if (ord(c) < 32 or ord(c) == 127) else c for c in linea)
+
+
+def filtrar(datos, marcas=None):
+    """Las líneas de la salida completa que pasan la lista blanca, ya
+    publicables. marcas: {índice de línea: hora UTC} de las cabeceras."""
+    marcas = marcas or {}
+    publicables = []
+    for indice, cruda in enumerate(datos.split(b"\n")):
+        linea = cruda.decode("utf-8", "replace")
+        linea = linea.removesuffix("\r")
+        if linea.startswith(CABECERA_SECCION):
+            hora = marcas.get(indice)
+            publicables.append(imprimible(linea) + (f" [UTC {hora}]" if hora else ""))
+        elif linea.startswith(PREFIJOS_PUBLICABLES):
+            publicables.append(imprimible(linea))
+        elif linea.rstrip() == CABECERA_ERROR:
+            # Solo la cabecera: la traza va en las líneas siguientes y puede
+            # llevar valores locales o salidas de órdenes.
+            publicables.append(CABECERA_ERROR)
+    return publicables
+
+
+def formas_de(valor):
+    """Las formas en que un secreto puede salir en una línea: en claro, en
+    hex y en base64 (estándar y urlsafe, con y sin relleno). Si el valor es
+    hex, también el base64 de sus bytes."""
+    formas = set()
+    if len(valor) < 8:
+        return formas
+    crudo = valor.encode("utf-8")
+    candidatos = [crudo]
+    if re.fullmatch(r"(?:[0-9a-fA-F]{2})+", valor):
+        candidatos.append(bytes.fromhex(valor))
+    formas.add(valor)
+    formas.add(crudo.hex())
+    formas.add(crudo.hex().upper())
+    for bloque in candidatos:
+        for codificado in (base64.b64encode(bloque), base64.urlsafe_b64encode(bloque)):
+            texto = codificado.decode("ascii")
+            formas.add(texto)
+            formas.add(texto.rstrip("="))
+    return formas
+
+
+def leer_secretos(directorio):
+    """Lee los valores de <directorio>/*.txt para el detector exacto. Nunca
+    imprime ni devuelve un valor suelto, solo el conjunto de sus formas."""
+    formas = set()
+    for ruta in sorted(pathlib.Path(directorio).glob("*.txt")):
+        if ruta.is_symlink() or not ruta.is_file():
+            raise Parada(f"secrets/{ruta.name} no es un fichero normal")
+        formas |= formas_de(ruta.read_bytes().decode("utf-8", "replace").strip())
+    if not formas:
+        raise Parada("el detector exacto no tiene ningun valor: secrets/*.txt vacio")
+    return frozenset(formas)
+
+
+def detector_exacto(linea, formas):
+    return any(forma in linea for forma in formas)
+
+
+def _tras_digest(linea, inicio, texto):
+    """Un hex de 64 justo detrás de "sha256:" es un digest, no un secreto."""
+    return linea[max(0, inicio - len(PREFIJO_DIGEST)):inicio] == PREFIJO_DIGEST and PATRON_DIGEST.fullmatch(texto)
+
+
+def detector_forma(linea):
+    """Devuelve el motivo si la línea tiene forma de secreto, o None."""
+    for subcadena in SUBCADENAS_SECRETO:
+        if subcadena in linea:
+            return subcadena
+    for m in PATRON_HEX.finditer(linea):
+        if not _tras_digest(linea, m.start(), m.group()):
+            return "hex de 64 fuera de sha256:"
+    for m in PATRON_URLSAFE.finditer(linea):
+        if not _tras_digest(linea, m.start(), m.group()):
+            return "base64url de 43 o mas"
+    if PATRON_BASE32.search(linea):
+        return "base32 de 32 o mas"
+    return None
+
+
+def linea_filtro(nombre, detector, motivo, indice):
+    """La línea fija del filtro. Guarda: un motivo que no es del conjunto
+    cerrado se publica como MOTIVO_FUERA, nunca tal cual."""
+    publicable = motivo if motivo in MOTIVOS_FILTRO else MOTIVO_FUERA
+    return LINEA_FILTRO.format(nombre=nombre, detector=detector, motivo=publicable, n=indice)
+
+
+# ---------------------------------------------------------------------------
+# Funciones MEDIDA de las baterías (C2a). Esta es la copia de referencia: la
+# prueba la autoprueba de este fichero (sin Docker) y verificar_ci.py exige
+# que la copia de cada batería sea igual por AST. Las baterías no pueden
+# importarla (corren con -I y solo usan la biblioteca estándar), por eso se
+# copia y se vigila la copia en vez de compartir un módulo.
+# ---------------------------------------------------------------------------
+
+def publicar_medida(nombre, valores):
+    """Una línea MEDIDA (plan v3.1, §3.1, C2a) con los datos de tiempo que
+    solo iban en líneas sangradas. El filtro solo la publica con su forma
+    cerrada: nombre y cada clave de NOMBRES_MEDIDA y CLAVES_MEDIDA, y cada
+    valor un número (enteros tal cual, reales con 3 decimales). Un valor que
+    falta (None) o no es finito (inf, nan) se salta (S2 de seguridad): con él
+    la línea no casaría con la forma y el filtro taparía la batería entera.
+    La clave saltada se anota en una línea sangrada, que no se publica, para
+    que no pase en silencio. Sin ningún par no hay línea MEDIDA: la forma
+    exige al menos uno. No decide nada: ningún oráculo la lee."""
+    pares = []
+    for clave, valor in valores.items():
+        if valor is None:
+            p(f"   MEDIDA {nombre}: sin {clave} (sin valor)")
+        elif isinstance(valor, float) and not math.isfinite(valor):
+            p(f"   MEDIDA {nombre}: sin {clave} (valor no finito)")
+        elif isinstance(valor, int):
+            pares.append(f"{clave}={valor}")
+        else:
+            pares.append(f"{clave}={valor:.3f}")
+    if pares:
+        p(f"MEDIDA {nombre} " + " ".join(pares))
+
+
+def resumen_muestras(muestras):
+    """Mediana, rango intercuartílico y n de unas muestras en ms. Cuartiles
+    de statistics.quantiles con method="inclusive" y riq = Q3 - Q1. La
+    mediana necesita una muestra y el rango dos: sin ellas, el valor es None
+    y publicar_medida lo anota sin publicarlo."""
+    resumen = {"mediana": None, "riq": None, "n": len(muestras)}
+    if muestras:
+        resumen["mediana"] = statistics.median(muestras)
+    if len(muestras) >= 2:
+        cuartiles = statistics.quantiles(muestras, n=4, method="inclusive")
+        resumen["riq"] = cuartiles[2] - cuartiles[0]
+    return resumen
+
+
+def intervalo_mediana(muestras):
+    """Intervalo de confianza de la mediana, al 95 % o más, por estadísticos
+    de orden y sin supuesto de distribución (binomial): con las muestras
+    ordenadas x(1) <= ... <= x(n), es [x(k), x(n-k+1)] con el k mayor tal que
+    P(B <= k-1) <= 0,025, B ~ Binomial(n, 1/2). La cuenta es exacta, en
+    enteros: P(B <= i) <= 1/40 equivale a 40 * suma(comb(n, j), j <= i) <=
+    2**n. Con menos de 6 muestras no existe (P(B <= 0) = 1/2**n pasa de
+    0,025) y devuelve None. Supone muestras independientes."""
+    ordenadas = sorted(muestras)
+    n = len(ordenadas)
+    k = 0
+    acumulada = 0
+    for i in range(n + 1):
+        acumulada += math.comb(n, i)
+        if acumulada * 40 > 2 ** n:
+            break
+        k = i + 1
+    if k == 0:
+        return None
+    return ordenadas[k - 1], ordenadas[n - k]
+
+
+def resumen_pareado(diferencias):
+    """Resumen de unas diferencias pareadas (condición B de QA): el de
+    resumen_muestras y los dos extremos del intervalo de la mediana (None si
+    no hay muestras suficientes)."""
+    resumen = resumen_muestras(diferencias)
+    intervalo = intervalo_mediana(diferencias)
+    resumen["ic_inf"] = intervalo[0] if intervalo else None
+    resumen["ic_sup"] = intervalo[1] if intervalo else None
+    return resumen
+
+
+def medida_cerrada(linea):
+    """La línea MEDIDA entera casa con PATRON_MEDIDA. fullmatch y no match:
+    con match bastaría un comienzo válido y detrás podría ir cualquier
+    texto."""
+    return PATRON_MEDIDA.fullmatch(linea) is not None
+
+
+def publicar_bateria(nombre, publicables, formas):
+    """Lo que se imprime de una batería. Si un detector salta en cualquier
+    línea, o una MEDIDA no tiene su forma cerrada, nada de la batería: solo
+    la línea fija del filtro, con el detector, el motivo cerrado y el índice
+    de la primera línea que lo hizo saltar. Una MEDIDA pasa por los dos
+    detectores igual que las demás líneas, antes que por su forma."""
+    for indice, linea in enumerate(publicables):
+        if detector_exacto(linea, formas):
+            return [linea_filtro(nombre, "exacto", None, indice)], True
+        motivo = detector_forma(linea)
+        if motivo is not None:
+            return [linea_filtro(nombre, "forma", motivo, indice)], True
+        if linea.startswith(PREFIJO_MEDIDA) and not medida_cerrada(linea):
+            return [linea_filtro(nombre, "forma", MOTIVO_MEDIDA, indice)], True
+    return list(publicables), False
+
+
+# ---------------------------------------------------------------------------
+# Comprobadores
+# ---------------------------------------------------------------------------
+
+def comprobar_salida(datos, codigo):
+    """Motivos por los que una salida de batería no es OK (lista vacía = OK).
+    Exige código 0 y que la última línea sea exactamente RESULTADO GLOBAL: OK
+    (sin espacio final, sin \\r y sin nada detrás)."""
+    motivos = []
+    if codigo != 0:
+        motivos.append(f"codigo de salida {codigo}")
+    if not datos:
+        motivos.append("salida vacia")
+        return motivos
+    cuerpo = datos[:-1] if datos.endswith(b"\n") else datos
+    if cuerpo.split(b"\n")[-1] != ULTIMA_LINEA_OK:
+        motivos.append("la ultima linea no es RESULTADO GLOBAL: OK")
+    return motivos
+
+
+def comprobar_vitest(texto, codigo):
+    """Motivos por los que una salida de Vitest no es OK: código distinto de
+    0, o la línea de resumen distinta del literal (79 pasadas, ninguna
+    saltada)."""
+    motivos = []
+    if codigo != 0:
+        motivos.append(f"codigo de salida {codigo}")
+    resumenes = [linea.strip() for linea in texto.splitlines() if linea.strip() == RESUMEN_VITEST]
+    if len(resumenes) != 1:
+        motivos.append(f"la linea de resumen no es la literal ({RESUMEN_VITEST})")
+    return motivos
+
+
+def resumenes_vitest(texto):
+    """Las líneas de resumen de Vitest que se pueden publicar (para fijar el
+    literal S3 con el run de lectura): empiezan por "Tests", solo tienen
+    [A-Za-z0-9 ()|] y pasan el detector de forma."""
+    return [linea.strip() for linea in texto.splitlines()
+            if linea.strip().startswith("Tests") and PATRON_RESUMEN_VITEST.fullmatch(linea.strip())
+            and detector_forma(linea.strip()) is None]
+
+
+def comprobar_c1(nombre, texto):
+    """S2: la línea C1 con n > 0 tiene que estar, y la de Windows no."""
+    lineas = [linea.strip() for linea in texto.splitlines()]
+    cuentas = [int(m.group(1)) for m in (PATRON_LINEA_C1.fullmatch(linea) for linea in lineas) if m]
+    windows = LINEA_C1_WINDOWS in lineas
+    if windows or not cuentas or min(cuentas) <= 0:
+        return [f"FALLA C1 no aplicado en {nombre}"]
+    return []
+
+
+def lineas_c8a(nombre, texto, marcadores):
+    """W1: la línea fija de C8a si el marcador literal de la batería está en
+    la salida completa (en sus líneas sangradas, que el filtro no publica)."""
+    marcador = marcadores.get(nombre)
+    if marcador and marcador in texto:
+        return [f"PASA  C8a {nombre}: motivo de permisos {marcador}"]
+    return []
+
+
+def lineas_ruff(texto, codigo):
+    lineas = []
+    if codigo == 0 and "All checks passed!" in texto.splitlines():
+        lineas.append("PASA  ruff: All checks passed!")
+    else:
+        lineas.append("FALLA ruff: All checks passed! no aparece")
+    if any(PATRON_F401.match(linea) for linea in texto.splitlines()):
+        lineas.append(f"FALLA ruff: F401 en {FICHERO_F401}")
+    cuentas = {}
+    for linea in texto.splitlines():
+        m = PATRON_HALLAZGO_RUFF.match(linea)
+        if m:
+            clave = m.group(4) if PATRON_CODIGO_RUFF.fullmatch(m.group(4)) else FORMA_DESCONOCIDA_RUFF
+            cuentas[clave] = cuentas.get(clave, 0) + 1
+    for clave in sorted(cuentas, key=lambda c: (c == FORMA_DESCONOCIDA_RUFF, c)):
+        lineas.append(f"FALLA ruff: {clave} x{cuentas[clave]}")
+    return lineas
+
+
+def lineas_deuda(texto, codigo, hoy):
+    """La segunda invocación de ruff contra DEUDA_RUFF, par a par (fichero,
+    código). Lo publicado no lleva rutas (como lineas_ruff): la comparación por
+    par es interna. Una diferencia en cualquier par, al alza o a la baja, da
+    FALLA aunque el total del código cuadre (+1 en un fichero y -1 en otro), y
+    entonces no sale ninguna línea de total: la deuda solo se salda en su tanda.
+    hoy (datetime.date, UTC) se inyecta para que la autoprueba controle la
+    caducidad: pasada FECHA_SALIDA_DEUDA, FALLA aunque la deuda cuadre."""
+    cuentas = {}
+    desconocidas = 0
+    for linea in texto.splitlines():
+        if not linea.strip() or any(patron.fullmatch(linea) for patron in PATRONES_RESUMEN_RUFF):
+            continue
+        m = PATRON_HALLAZGO_RUFF.match(linea)
+        if not m or not PATRON_CODIGO_RUFF.fullmatch(m.group(4)):
+            desconocidas += 1
+            continue
+        par = (m.group(1), m.group(4))
+        cuentas[par] = cuentas.get(par, 0) + 1
+    fallos = []
+    # Una deuda declarada no puede quedarse para siempre: el último día válido
+    # es FECHA_SALIDA_DEUDA.
+    if hoy > datetime.date.fromisoformat(FECHA_SALIDA_DEUDA):
+        fallos.append(f"FALLA ruff deuda: caducada el {FECHA_SALIDA_DEUDA}")
+    # ruff sale con 1 cuando hay hallazgos; con 0 no los hay y con 2 no llegó
+    # a analizar.
+    if codigo != 1:
+        fallos.append(f"FALLA ruff deuda: codigo de salida {codigo}, se espera 1")
+    if desconocidas:
+        fallos.append(f"FALLA ruff deuda: {FORMA_DESCONOCIDA_RUFF} x{desconocidas}")
+    for fichero, codigo_ruff in sorted(set(DEUDA_RUFF) | set(cuentas), key=lambda par: (par[1], par[0])):
+        esperado = DEUDA_RUFF.get((fichero, codigo_ruff), 0)
+        hay = cuentas.get((fichero, codigo_ruff), 0)
+        if esperado != hay:
+            fallos.append(f"FALLA ruff deuda: {codigo_ruff}: esperado {esperado}, hay {hay}")
+    if fallos:
+        return fallos
+    por_codigo = {}
+    for (_, codigo_ruff), cuenta in cuentas.items():
+        por_codigo[codigo_ruff] = por_codigo.get(codigo_ruff, 0) + cuenta
+    lineas = [f"DEUDA ruff: {c} x{por_codigo[c]} (declarada hasta {FECHA_SALIDA_DEUDA})" for c in sorted(por_codigo)]
+    lineas.append(f"DEUDA ruff: {sum(cuentas.values())} hallazgos en {len(cuentas)} pares, iguales a la lista")
+    return lineas
+
+
+# ---------------------------------------------------------------------------
+# Runner, modo hostil y secretos
+# ---------------------------------------------------------------------------
+
+def comprobar_runner(entorno):
+    """Protege contra un despiste (lanzarlo en el PC), no es una frontera:
+    estas variables se pueden falsificar. La garantía real es guarda_secrets."""
+    if entorno.get("GITHUB_ACTIONS") != "true" or entorno.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        raise Parada("no es la VM efimera de GitHub Actions (GITHUB_ACTIONS y RUNNER_ENVIRONMENT)")
+
+
+def cerrar_checkout(raiz):
+    """chmod -R go-rwx del checkout, en Python. No sigue enlaces: chmod
+    cambiaría el modo del destino, que puede estar fuera del checkout."""
+    for actual, subdirectorios, nombres in os.walk(raiz, topdown=True, followlinks=False):
+        for ruta in [actual] + [os.path.join(actual, n) for n in subdirectorios + nombres]:
+            if os.path.islink(ruta):
+                continue
+            modo = stat.S_IMODE(os.lstat(ruta).st_mode)
+            os.chmod(ruta, modo & ~0o077)
+
+
+def umask_actual():
+    actual = os.umask(0o077)
+    os.umask(actual)
+    return f"{actual:04o}"
+
+
+def medir_precontrol(raiz, temporal):
+    nuevo_dir = tempfile.mkdtemp(dir=temporal)
+    nuevo = pathlib.Path(nuevo_dir) / "nuevo.txt"
+    nuevo.write_bytes(b"precontrol")
+    return {
+        "umask": umask_actual(),
+        "checkout": f"{stat.S_IMODE(os.stat(raiz).st_mode):o}",
+        "app/cripto.py": f"{stat.S_IMODE(os.stat(raiz / 'app' / 'cripto.py').st_mode):o}",
+        "fichero_nuevo": f"{stat.S_IMODE(os.stat(nuevo).st_mode):o}",
+    }
+
+
+def evaluar_precontrol(medidas):
+    return [f"PARADA precontrol: {clave} {medidas.get(clave)}, se esperaba {literal}"
+            for clave, literal in ESPERADO_PRECONTROL.items() if medidas.get(clave) != literal]
+
+
+def modo_hostil(raiz, temporal):
+    p(f"   umask natural: {umask_actual()}")
+    os.umask(0o077)
+    cerrar_checkout(raiz)
+    errores = evaluar_precontrol(medir_precontrol(raiz, temporal))
+    if errores:
+        for linea in errores:
+            p(linea)
+        raise Parada("precontrol del modo hostil (SIN CONCLUSION)")
+    codigo, salida = ejecutar(["git", "status", "--porcelain"], cwd=raiz)
+    p(f"   git status --porcelain: codigo {codigo}, {len(salida.splitlines())} lineas (solo diagnostico)")
+
+
+VERSIONADOS_SECRETS = (".gitkeep", "README.md")
+
+
+def git_en(raiz):
+    """Orden git en raiz, con argumentos en lista. Devuelve (código, salida)."""
+    def orden(*args):
+        return ejecutar(["git", *args], cwd=raiz, timeout=60)
+    return orden
+
+
+def guarda_secrets(raiz, git):
+    """La garantía de que el detector solo lee secretos efímeros de esta VM:
+    antes de generarlos, secrets/ solo puede tener sus dos ficheros versionados,
+    normales (lstat, sin enlaces), en git ls-files y con el mismo blob que en
+    HEAD. Cualquier otra cosa (un secreto de antes, un enlace, un cambio) es
+    PARADA. Solo se miran nombres, modos y git, nunca el contenido."""
+    destino = raiz / "secrets"
+    if destino.is_symlink() or not destino.is_dir():
+        raise Parada("secrets/ no es el directorio versionado")
+    nombres = sorted(os.listdir(destino))
+    if nombres != sorted(VERSIONADOS_SECRETS):
+        raise Parada(f"secrets/ contiene {len(nombres)} entradas, se esperaban solo .gitkeep y README.md")
+    for nombre in VERSIONADOS_SECRETS:
+        if not stat.S_ISREG(os.lstat(destino / nombre).st_mode):
+            raise Parada(f"secrets/{nombre} no es un fichero normal")
+    codigo, salida = git("ls-files", "--", "secrets/")
+    if codigo != 0 or sorted(salida.split()) != sorted(f"secrets/{n}" for n in VERSIONADOS_SECRETS):
+        raise Parada("git ls-files secrets/ no da exactamente .gitkeep y README.md")
+    codigo, _ = git("diff", "--quiet", "HEAD", "--", "secrets/")
+    if codigo != 0:
+        raise Parada("secrets/ difiere de HEAD")
+
+
+def generar_secretos(raiz, temporal):
+    with open(temporal / "generar_secretos.log", "wb") as salida:
+        r = subprocess.run([sys.executable, "-I", str(raiz / "scripts" / "generar_secretos.py")], cwd=raiz,
+                           stdout=salida, stderr=subprocess.STDOUT, timeout=120, check=False)
+    if r.returncode != 0:
+        raise Parada(f"generar_secretos.py salio con {r.returncode}")
+
+
+# ---------------------------------------------------------------------------
+# Diagnóstico
+# ---------------------------------------------------------------------------
+
+def _mostrar(titulo, codigo, salida):
+    p(f"   {titulo}: codigo {codigo}")
+    for linea in salida.splitlines():
+        p(f"      {imprimible(linea)}")
+
+
+def diagnostico(raiz):
+    """Precondiciones con literal, antes de tocar nada. Si una falla, PARADA
+    y el job en rojo. Lo demás es solo diagnóstico, sin puerta."""
+    p(f"=== diagnostico [UTC {hora_utc()}]")
+    p(f"   ImageOS={os.environ.get('ImageOS', '')} ImageVersion={os.environ.get('ImageVersion', '')}")
+    for titulo, orden in (("id -u", ["id", "-u"]), ("id", ["id"])):
+        _mostrar(titulo, *ejecutar(orden))
+    p(f"   umask: {umask_actual()}")
+    temporal = tempfile.mkdtemp()
+    _mostrar("stat", *ejecutar(["stat", "-c", "%a %U %n", str(raiz), str(raiz / "tests" / "unit"), temporal]))
+    for titulo, orden in (("docker version", ["docker", "version"]),
+                          ("docker compose version", ["docker", "compose", "version"])):
+        codigo, salida = ejecutar(orden)
+        _mostrar(titulo, codigo, salida)
+        if codigo != 0:
+            raise Parada(f"{titulo} sale con {codigo}")
+    codigo, rutas = ejecutar(["ip", "-4", "route"])
+    _mostrar("ip -4 route", codigo, rutas)
+    if codigo != 0 or PREFIJO_SUBREDES in rutas:
+        raise Parada("hay una ruta en 10.88.0.0/16 o ip -4 route fallo")
+    codigo, redes = ejecutar(["docker", "network", "ls", "-q"])
+    if codigo != 0:
+        raise Parada("docker network ls fallo")
+    if redes.split():
+        codigo, subredes = ejecutar(["docker", "network", "inspect", "--format",
+                                     "{{.Name}} {{range .IPAM.Config}}{{.Subnet}} {{end}}", *redes.split()])
+        _mostrar("redes de docker", codigo, subredes)
+        if codigo != 0 or PREFIJO_SUBREDES in subredes:
+            raise Parada("hay una red de docker en 10.88.0.0/16 o no se pudo inspeccionar")
+    codigo, sockets = ejecutar(["ss", "-ltn"])
+    _mostrar("ss -ltn", codigo, sockets)
+    ocupados = [puerto for puerto in PUERTOS_PILA
+                if any(campo.endswith(":" + puerto) for linea in sockets.splitlines() for campo in linea.split())]
+    if codigo != 0 or ocupados:
+        raise Parada(f"puertos de la pila ocupados o ss fallo: {ocupados}")
+    disco_y_memoria()
+    # S25: el método de lectura de ratelimit-remaining no está verificado.
+    p("   ratelimit-remaining: sin medir (S25)")
+
+
+def disco_y_memoria():
+    _mostrar("df -B1 /", *ejecutar(["df", "-B1", "/"]))
+    _mostrar("free -m", *ejecutar(["free", "-m"]))
+
+
+# ---------------------------------------------------------------------------
+# Ejecución con la salida a un fichero
+# ---------------------------------------------------------------------------
+
+def ejecutar_a_fichero(args, fichero, cwd):
+    """Lanza la orden con stdout y stderr juntos a un fichero, sin pasar nada
+    al log. Anota la hora UTC de cada cabecera de sección al llegar.
+    Devuelve (código, bytes de la salida, {índice de línea: hora})."""
+    marcas = {}
+    with open(fichero, "wb") as destino:
+        proceso = subprocess.Popen(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        for indice, linea in enumerate(iter(proceso.stdout.readline, b"")):
+            destino.write(linea)
+            if linea.startswith(CABECERA_SECCION.encode()):
+                marcas[indice] = hora_utc()
+        proceso.stdout.close()
+        codigo = proceso.wait()
+    return codigo, pathlib.Path(fichero).read_bytes(), marcas
+
+
+def preparar_venv(temporal):
+    """N5: venv con cryptography (y el resto de requirements.txt) instalado
+    solo desde ruedas y con los hashes del fichero."""
+    venv = temporal / "venv"
+    with open(temporal / "venv.log", "wb") as salida:
+        for orden in ([sys.executable, "-m", "venv", str(venv)],
+                      [str(venv / "bin" / "python"), "-m", "pip", "install", "--require-hashes", "--only-binary",
+                       ":all:", "-r", str(RAIZ / "requirements.txt")]):
+            r = subprocess.run(orden, cwd=RAIZ, stdout=salida, stderr=subprocess.STDOUT, timeout=900, check=False)
+            if r.returncode != 0:
+                raise Parada(f"no se pudo preparar el venv (codigo {r.returncode})")
+    return str(venv / "bin" / "python")
+
+
+def temporal_del_runner(nombre):
+    base = pathlib.Path(os.environ["RUNNER_TEMP"])
+    destino = base / f"ejecutar_ci_{nombre}"
+    destino.mkdir(mode=0o700, exist_ok=False)
+    return destino
+
+
+def publicar_y_comprobar(nombre, codigo, datos, marcas, formas):
+    """Publica lo filtrado y las comprobaciones propias. Devuelve True si OK."""
+    lineas, filtrado = publicar_bateria(nombre, filtrar(datos, marcas), formas)
+    for linea in lineas:
+        p(linea)
+    if filtrado:
+        return False
+    texto = datos.decode("utf-8", "replace")
+    propias = [f"FALLA {nombre}: {motivo}" for motivo in comprobar_salida(datos, codigo)]
+    if nombre in OBLIGADOS_C1:
+        propias += comprobar_c1(nombre, texto)
+    propias += lineas_c8a(nombre, texto, MARCADORES_C8A)
+    for linea in propias:
+        p(linea)
+    return not any(linea.startswith("FALLA ") for linea in propias)
+
+
+def suborden_pila(nombre, guion):
+    """bateria <nombre> y funcionales: el orden completo del docstring."""
+    comprobar_runner(os.environ)
+    diagnostico(RAIZ)
+    temporal = temporal_del_runner(nombre)
+    modo_hostil(RAIZ, temporal)
+    guarda_secrets(RAIZ, git_en(RAIZ))
+    generar_secretos(RAIZ, temporal)
+    formas = leer_secretos(RAIZ / "secrets")
+    python = preparar_venv(temporal) if nombre in CON_VENV else sys.executable
+    disco_y_memoria()
+    p(f"=== {nombre} [UTC {hora_utc()}]")
+    # -I: sin PYTHONPATH ni el site del usuario; las baterías solo importan la
+    # biblioteca estándar en el anfitrión (y cryptography desde el venv).
+    codigo, datos, marcas = ejecutar_a_fichero([python, "-I", str(guion)], temporal / f"{nombre}.salida", RAIZ)
+    p(f"=== fin de {nombre} [UTC {hora_utc()}]")
+    disco_y_memoria()
+    return publicar_y_comprobar(nombre, codigo, datos, marcas, formas)
+
+
+def suborden_auditoria(modo):
+    """auditoria pip|npm: tests/security/auditar_dependencias.py con la salida
+    a un fichero y el log filtrado, igual que una batería: al log solo pasan
+    las líneas de la lista blanca, así que los identificadores de los avisos y
+    los paquetes, que la auditoría escribe sangrados, no se publican. Sin pila
+    ni secretos: no los necesita, así que no se generan y el detector exacto va
+    vacío, como en ruff. En modo hostil, por lo mismo que las baterías: lo que
+    se monta lo lee nobody y C1 tiene que fijarlo."""
+    comprobar_runner(os.environ)
+    diagnostico(RAIZ)
+    nombre = f"auditoria {modo}"
+    temporal = temporal_del_runner(f"auditoria_{modo}")
+    modo_hostil(RAIZ, temporal)
+    p(f"=== {nombre} [UTC {hora_utc()}]")
+    codigo, datos, marcas = ejecutar_a_fichero(
+        [sys.executable, "-I", str(RAIZ / "tests" / "security" / "auditar_dependencias.py"), modo],
+        temporal / f"auditoria_{modo}.salida", RAIZ)
+    p(f"=== fin de {nombre} [UTC {hora_utc()}]")
+    return publicar_y_comprobar(nombre, codigo, datos, marcas, frozenset())
+
+
+def suborden_ruff():
+    comprobar_runner(os.environ)
+    diagnostico(RAIZ)
+    temporal = temporal_del_runner("ruff")
+    modo_hostil(RAIZ, temporal)
+    # C1 de ruff (v6 §4): lo que se monta en el contenedor de ruff (uid 10001)
+    # con modos explícitos. La salida se captura para exigir la línea C1 y se
+    # publica igual, también si hay una PARADA.
+    modulo = cargar_modos_montaje()
+    salida_c1 = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(salida_c1):
+            modulo.fijar_modos([RAIZ / "app", RAIZ / "tests", RAIZ / "scripts", RAIZ / "ruff.toml"])
+    finally:
+        for linea in salida_c1.getvalue().splitlines():
+            p(linea)
+    texto_c1 = salida_c1.getvalue()
+    montajes = ["docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
+                "--security-opt", "no-new-privileges", "--user", "10001:10001"]
+    for origen, destino in (("app", "/io/app"), ("tests", "/io/tests"), ("scripts", "/io/scripts"),
+                            ("ruff.toml", "/io/ruff.toml")):
+        montajes += ["--mount", f"type=bind,src={RAIZ / origen},dst={destino},readonly"]
+    # Las dos invocaciones, con sus rutas literales en la propia llamada (la
+    # regla de verificar_ci las lee por AST): la unión cubre app, tests y
+    # scripts sin huecos ni solapes. --force-exclude aplica las exclusiones
+    # también a una ruta pasada de forma explícita.
+    codigo, salida = ejecutar([*montajes, "-w", "/io", IMAGEN_RUFF, "check", "--no-cache", "--output-format", "concise",
+                               "--extend-exclude", "tests/estres", "--extend-exclude", "tests/produccion",
+                               "--force-exclude", "app", "tests", "scripts"], timeout=600)
+    (temporal / "ruff.salida").write_text(salida, encoding="utf-8")
+    codigo_deuda, salida_deuda = ejecutar([*montajes, "-w", "/io", IMAGEN_RUFF, "check", "--no-cache",
+                                           "--output-format", "concise", "tests/estres", "tests/produccion"],
+                                          timeout=600)
+    (temporal / "ruff_deuda.salida").write_text(salida_deuda, encoding="utf-8")
+    # Las líneas de la deuda pasan por los detectores del filtro antes de
+    # publicarse, como las de una batería.
+    deuda, filtrada = publicar_bateria("ruff deuda", lineas_deuda(salida_deuda, codigo_deuda,
+                                                                     datetime.datetime.now(datetime.UTC).date()),
+                                       frozenset())
+    lineas = lineas_ruff(salida, codigo) + deuda + comprobar_c1("ruff", texto_c1)
+    for linea in lineas:
+        p(linea)
+    return not filtrada and not any(linea.startswith("FALLA ") for linea in lineas)
+
+
+def suborden_vitest():
+    comprobar_runner(os.environ)
+    diagnostico(RAIZ)
+    temporal = temporal_del_runner("vitest")
+    modo_hostil(RAIZ, temporal)
+    codigo, salida = ejecutar(["docker", "build", "-q", "--target", "compilacion", "--build-context",
+                               f"spa={RAIZ / 'spa'}", "-f", str(RAIZ / "proxy" / "Dockerfile"), "-t", IMAGEN_VITEST,
+                               str(RAIZ / "proxy")], timeout=1800)
+    (temporal / "build.salida").write_text(salida, encoding="utf-8")
+    if codigo != 0:
+        raise Parada(f"no se pudo construir la etapa de compilacion (codigo {codigo})")
+    # Sin red: un paquete de pruebas malicioso no puede sacar nada (igual que
+    # verificar_spa.py, sección h).
+    codigo, salida = ejecutar(["docker", "run", "--rm", "--network", "none", "--cap-drop", "ALL", "--security-opt",
+                               "no-new-privileges", "-e", "NO_COLOR=1", "--entrypoint", "sh", IMAGEN_VITEST, "-c",
+                               ORDEN_VITEST], timeout=900)
+    (temporal / "vitest.salida").write_text(salida, encoding="utf-8")
+    ejecutar(["docker", "image", "rm", "-f", IMAGEN_VITEST])
+    for resumen in resumenes_vitest(salida):
+        p(f"   resumen de Vitest: {resumen}")
+    motivos = comprobar_vitest(salida, codigo)
+    if motivos:
+        for motivo in motivos:
+            p(f"FALLA vitest: {motivo}")
+        return False
+    p(f"PASA  vitest: {RESUMEN_VITEST}")
+    return True
+
+
+def faltas_stat(salida, esperado):
+    """Lo que no cuadra de una salida de stat -c "%a %u %n" con el literal:
+    [(ruta, motivo)], con la ruta y el modo tomados del literal, nunca de la
+    salida. Una ruta que falta en la salida no es su modo."""
+    medidos = {}
+    for linea in salida.splitlines():
+        partes = linea.split(" ", 2)
+        if len(partes) == 3:
+            medidos[partes[2]] = (partes[0], partes[1])
+    faltas = []
+    for modo, ruta in esperado:
+        modo_medido, uid_medido = medidos.get(ruta, (None, None))
+        if modo_medido != modo:
+            faltas.append((ruta, f"no es {modo}"))
+        elif uid_medido != UID_C5:
+            # De root: el usuario de la imagen puede leerlo, no modificarlo.
+            faltas.append((ruta, f"no es de uid {UID_C5}"))
+    return faltas
+
+
+def informar_c5(imagen, codigo, salida):
+    """Las líneas de resultado de C5 de una imagen. Devuelve True si PASA."""
+    faltas = faltas_stat(salida, ESPERADO_C5[imagen])
+    for ruta, motivo in faltas:
+        p(f"FALLA C5 {imagen}: {ruta} {motivo}")
+    if codigo != 0:
+        p(f"FALLA C5 {imagen}: stat salio con {codigo}")
+    if faltas or codigo != 0:
+        return False
+    p(f"PASA  C5 {imagen}: modos literales")
+    return True
+
+
+def stat_en_imagen(etiqueta, rutas):
+    """stat dentro de la imagen, sin red y sin capacidades. --entrypoint: la
+    orden es solo stat, no el servicio de la imagen."""
+    return ejecutar(["docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
+                     "--security-opt", "no-new-privileges", "--entrypoint", "stat", etiqueta, "-c", "%a %u %n",
+                     *rutas], timeout=300)
+
+
+def dockerfile_control_c5(base):
+    """El Dockerfile del control de C5 sobre una base: el mismo COPY y el mismo
+    RUN que los Dockerfile de las imágenes, con /c de destino."""
+    return f"FROM {base}\nCOPY arbol/ /c/\nRUN {ORDEN_CHMOD_C5.replace('DESTINO', '/c')}\n"
+
+
+def control_c5(temporal):
+    """El control temporal de C5 (S1 y Q2), en las dos bases. Devuelve True si
+    los cuatro casos cuadran en las dos; si no, imprime SIN CONCLUSION y
+    devuelve False."""
+    contexto = temporal / "contexto_c5"
+    arbol = contexto / "arbol"
+    (arbol / "sub").mkdir(parents=True)
+    (arbol / "f600").write_bytes(b"control")
+    (arbol / "f755").write_bytes(b"control")
+    (arbol / "sub" / "g").write_bytes(b"control")
+    # Modos explícitos, no los de la umask: son los casos que se prueban.
+    os.chmod(arbol / "f600", 0o600)
+    os.chmod(arbol / "f755", 0o755)
+    os.chmod(arbol / "sub" / "g", 0o600)
+    os.chmod(arbol / "sub", 0o700)
+    ok = True
+    for base, imagen_base in BASES_CONTROL_C5.items():
+        dockerfile = temporal / f"Dockerfile.control_c5_{base}"
+        dockerfile.write_text(dockerfile_control_c5(imagen_base), encoding="utf-8")
+        etiqueta = f"{IMAGEN_CONTROL_C5}_{base}"
+        codigo, salida = ejecutar(["docker", "build", "-q", "-f", str(dockerfile), "-t", etiqueta, str(contexto)],
+                                  timeout=1800)
+        (temporal / f"control_c5_{base}_build.salida").write_text(salida, encoding="utf-8")
+        if codigo != 0:
+            p(f"SIN CONCLUSION C5 control {base}: no se pudo construir la imagen de control (codigo {codigo})")
+            ok = False
+            continue
+        codigo, salida = stat_en_imagen(etiqueta, [ruta for _, ruta in ESPERADO_CONTROL_C5])
+        (temporal / f"control_c5_{base}_stat.salida").write_text(salida, encoding="utf-8")
+        ejecutar(["docker", "image", "rm", "-f", etiqueta])
+        faltas = dict(faltas_stat(salida, ESPERADO_CONTROL_C5))
+        for modo, ruta in ESPERADO_CONTROL_C5:
+            if ruta in faltas:
+                p(f"SIN CONCLUSION C5 control {base}: {ruta} {faltas[ruta]}")
+            else:
+                p(f"PASA  C5 control {base}: {ruta} es {modo}")
+        if codigo != 0:
+            p(f"SIN CONCLUSION C5 control {base}: stat salio con {codigo}")
+        ok = ok and not faltas and codigo == 0
+    return ok
+
+
+def suborden_c5():
+    """C5 en modo hostil: el control temporal y, si cuadra, las dos imágenes
+    construidas desde el checkout con el stat literal de ESPERADO_C5."""
+    comprobar_runner(os.environ)
+    diagnostico(RAIZ)
+    temporal = temporal_del_runner("c5")
+    modo_hostil(RAIZ, temporal)
+    if not control_c5(temporal):
+        p("SIN CONCLUSION C5 api: el control positivo fallo")
+        p("SIN CONCLUSION C5 proxy: el control positivo fallo")
+        return False
+    construir = {
+        "api": ["docker", "build", "-q", "-f", str(RAIZ / "Dockerfile"), "-t", IMAGENES_C5["api"], str(RAIZ)],
+        "proxy": ["docker", "build", "-q", "--build-context", f"spa={RAIZ / 'spa'}", "-f",
+                  str(RAIZ / "proxy" / "Dockerfile"), "-t", IMAGENES_C5["proxy"], str(RAIZ / "proxy")],
+    }
+    ok = True
+    for imagen, orden in construir.items():
+        codigo, salida = ejecutar(orden, timeout=1800)
+        (temporal / f"{imagen}_build.salida").write_text(salida, encoding="utf-8")
+        if codigo != 0:
+            raise Parada(f"no se pudo construir la imagen {imagen} de C5 (codigo {codigo})")
+        codigo, salida = stat_en_imagen(IMAGENES_C5[imagen], [ruta for _, ruta in ESPERADO_C5[imagen]])
+        (temporal / f"{imagen}_stat.salida").write_text(salida, encoding="utf-8")
+        ejecutar(["docker", "image", "rm", "-f", IMAGENES_C5[imagen]])
+        ok = informar_c5(imagen, codigo, salida) and ok
+    return ok
+
+
+def suborden_comprobar(fichero, codigo, vitest):
+    datos = pathlib.Path(fichero).read_bytes()
+    if vitest:
+        motivos = comprobar_vitest(datos.decode("utf-8", "replace"), codigo)
+    else:
+        motivos = comprobar_salida(datos, codigo)
+    for motivo in motivos:
+        p(f"FALLA comprobar: {motivo}")
+    return not motivos
+
+
+def cargar_modos_montaje():
+    """Carga tests/security/modos_montaje.py desde la ruta de este fichero
+    (v7 §4, S1), nunca desde el directorio actual."""
+    ruta = pathlib.Path(__file__).resolve().parent / "modos_montaje.py"
+    if ruta.is_symlink() or not stat.S_ISREG(os.lstat(ruta).st_mode):
+        raise Parada(f"{ruta.name} no existe o no es un fichero normal")
+    especificacion = importlib.util.spec_from_file_location("modos_montaje", ruta)
+    modulo = importlib.util.module_from_spec(especificacion)
+    especificacion.loader.exec_module(modulo)
+    return modulo
+
+
+# ---------------------------------------------------------------------------
+# Autoprueba
+# ---------------------------------------------------------------------------
+
+def autoprueba():
+    """Todos los casos de los planes (v4 §4.1, v5 §4, v6 §3 y §9, v7 §3 y §7),
+    con oráculos literales. Sin Docker ni red. Cada negativo con su control:
+    si el control falla, SIN CONCLUSION."""
+    estado = {"mal": False}
+    en_runner = os.environ.get("GITHUB_ACTIONS") == "true"
+
+    def no_ejecutado(texto):
+        # K4: en el runner todo caso tiene que ejecutarse; un NO EJECUTADO ahí
+        # es SIN CONCLUSION, no una línea informativa.
+        if en_runner:
+            p(f"SIN CONCLUSION {texto}: no ejecutado en el runner")
+            estado["mal"] = True
+        else:
+            p(f"   NO EJECUTADO {texto}")
+
+    def caso(cond, texto):
+        p(("PASA  " if cond else "FALLA ") + texto)
+        if not cond:
+            estado["mal"] = True
+
+    def negativo(cond, control, texto):
+        if not control:
+            p(f"SIN CONCLUSION {texto}: el control positivo fallo")
+            estado["mal"] = True
+            return
+        caso(cond, texto)
+
+    # -- Filtro: lista blanca, cabeceras y trazas --------------------------
+    limpia = (b"=== a) seccion\n"
+              b"PASA  a) uno\n"
+              b"   detalle sangrado con la salida de una orden\n"
+              b"FALLA b) dos\n"
+              b"SIN CONCLUSION c) tres\n"
+              b"PARADA: motivo\n"
+              b"ERROR INESPERADO:\n"
+              b"Traceback (most recent call last):\n"
+              b'  File "x.py", line 1, in <module>\n'
+              b"RESULTADO GLOBAL: OK\n")
+    esperado_limpia = ["=== a) seccion [UTC 10:00:00]", "PASA  a) uno", "FALLA b) dos", "SIN CONCLUSION c) tres",
+                       "PARADA: motivo", "ERROR INESPERADO:", "RESULTADO GLOBAL: OK"]
+    publicadas = filtrar(limpia, {0: "10:00:00"})
+    control_filtro = publicadas == esperado_limpia
+    caso(control_filtro, "filtro: el fichero limpio se publica entero (sus lineas de la lista blanca)")
+    con_token = limpia.replace(b"FALLA b) dos\n", b"FALLA b) dos\ntoken_invitacion=0123abcd.zz\n")
+    negativo(filtrar(con_token, {0: "10:00:00"}) == esperado_limpia, control_filtro,
+             "filtro: una linea token_invitacion=... no sale")
+    negativo("Traceback (most recent call last):" not in publicadas
+             and '  File "x.py", line 1, in <module>' not in publicadas, control_filtro,
+             "filtro: de ERROR INESPERADO solo sale la cabecera, nunca la traza")
+    negativo(filtrar(b"PASA  a) uno\x1b[31m\n") == ["PASA  a) uno?[31m"], control_filtro,
+             "filtro: un caracter de control no llega al log")
+
+    # -- N6: un secreto en una línea PASA ----------------------------------
+    sin_formas = frozenset()
+    control_n6 = publicar_bateria("prueba", filtrar(limpia), sin_formas) == (filtrar(limpia), False)
+    con_secreto = limpia.replace(b"PASA  a) uno\n", b"PASA  a) uno otpauth://totp/x\n")
+    negativo(publicar_bateria("prueba", filtrar(con_secreto), sin_formas)
+             == (["SIN CONCLUSION filtro: posible secreto en la salida de prueba (forma: otpauth://, linea 1)"], True),
+             control_n6, "N6: un secreto en una linea PASA no imprime nada mas y da SIN CONCLUSION")
+
+    # -- Diagnóstico sin fuga: detector, motivo cerrado e índice (oleada 1) --
+    control_limpia = publicar_bateria("prueba", ["PASA  x", "PASA  y"], sin_formas) == (["PASA  x", "PASA  y"], False)
+    caso(control_limpia, "filtro: una bateria limpia sale intacta")
+    # Token sintético generado aquí, nunca leído del PC ni impreso.
+    token = secrets.token_urlsafe(32)
+    lineas_token, filtrada = publicar_bateria("prueba", ["PASA  x", f"PASA  y {token}"], sin_formas)
+    negativo(filtrada and lineas_token == [("SIN CONCLUSION filtro: posible secreto en la salida de prueba "
+                                            "(forma: base64url de 43 o mas, linea 1)")], control_limpia,
+             "filtro: un token sintetico da la linea literal (forma: base64url de 43 o mas, linea 1)")
+    negativo(filtrada and not any(token in linea for linea in lineas_token), control_limpia,
+             "filtro: el token sintetico no sale en la linea del filtro")
+    negativo(linea_filtro("prueba", "forma", f"PASA  y {token}", 1)
+             == "SIN CONCLUSION filtro: posible secreto en la salida de prueba (forma: fuera del conjunto, linea 1)",
+             control_limpia, "filtro: un motivo fuera del conjunto se publica como fuera del conjunto")
+    # Cada motivo de detector_forma está en el conjunto cerrado y sale tal cual.
+    hex_forma = "a" * 32 + "0123456789abcdef" * 2
+    for linea_forma, motivo in (("PASA  a) otpauth://x", "otpauth://"), ("PASA  a) secret=x", "secret="),
+                                ("PASA  a) token_invitacion=x", "token_invitacion="),
+                                ("PASA  a) -----BEGIN x", "-----BEGIN"),
+                                (f"PASA  a) {hex_forma}", "hex de 64 fuera de sha256:"),
+                                (f"PASA  a) {token}", "base64url de 43 o mas"),
+                                ("PASA  a) ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", "base32 de 32 o mas")):
+        negativo(publicar_bateria("prueba", [linea_forma], sin_formas)
+                 == ([f"SIN CONCLUSION filtro: posible secreto en la salida de prueba (forma: {motivo}, linea 0)"],
+                     True), control_limpia, f"filtro: el motivo {motivo} se publica tal cual")
+
+    # -- MEDIDA con forma cerrada (plan v3.1, §3.1, C2a) --------------------
+    # Control positivo: una MEDIDA válida (con un número negativo y un entero)
+    # pasa por filtrar y por publicar_bateria y sale intacta, sin su línea
+    # sangrada. Si el control falla, cada negativo de abajo es SIN CONCLUSION:
+    # una forma que lo rechazara todo los daría por buenos sin probar nada.
+    valida = "MEDIDA registro_d_diferencias inexistente_sin_bd=-0.250 cuenta_nuevo=0.125"
+    valida_n = "MEDIDA registro_d_inexistente mediana=12.345 riq=0.500 n=40"
+    control_medida = (filtrar(f"PASA  x\n{valida}\n   medianas en ms: x=1.00\n{valida_n}\n".encode())
+                      == ["PASA  x", valida, valida_n]
+                      and publicar_bateria("prueba", ["PASA  x", valida, valida_n], sin_formas)
+                      == (["PASA  x", valida, valida_n], False))
+    caso(control_medida, "medida: una MEDIDA valida se publica intacta y su linea sangrada no")
+    linea_medida = ("SIN CONCLUSION filtro: posible secreto en la salida de prueba "
+                    "(forma: MEDIDA fuera de la forma cerrada, linea 1)")
+    for linea_mala, texto in (
+            ("MEDIDA el registro tarda poco", "una MEDIDA con texto libre da la linea del filtro"),
+            ("MEDIDA registro_z mediana=1.0", "una MEDIDA con un nombre fuera de la lista da la linea del filtro"),
+            ("MEDIDA registro_d_inexistente media=1.0",
+             "una MEDIDA con una clave fuera de la lista da la linea del filtro"),
+            ("MEDIDA registro_d_inexistente mediana=1.0 y mas texto",
+             "una MEDIDA valida seguida de texto libre da la linea del filtro (fullmatch)"),
+            ("MEDIDA registro_d_inexistente", "una MEDIDA sin ningun par da la linea del filtro"),
+            ("MEDIDA registro_d_inexistente mediana=nan", "una MEDIDA con nan da la linea del filtro"),
+            ("MEDIDA registro_d_inexistente mediana=1e3", "una MEDIDA con exponente da la linea del filtro"),
+            ("MEDIDA registro_d_inexistente mediana=1.0 ", "una MEDIDA con un espacio final da la linea del filtro"),
+            # S1: la cota del número. 7 cifras enteras y 3 decimales caben
+            # (el control valido_cota de abajo); 8 cifras o 4 decimales no.
+            ("MEDIDA registro_d_inexistente n=12345678", "una MEDIDA con 8 cifras enteras da la linea del filtro"),
+            ("MEDIDA registro_d_inexistente mediana=1.2345",
+             "una MEDIDA con 4 decimales da la linea del filtro")):
+        negativo(publicar_bateria("prueba", ["PASA  x", linea_mala], sin_formas) == ([linea_medida], True),
+                 control_medida, f"medida: {texto}")
+    valido_cota = "MEDIDA registro_d_inexistente mediana=-1234567.891 n=1234567"
+    caso(publicar_bateria("prueba", [valido_cota], sin_formas) == ([valido_cota], False),
+         "medida: 7 cifras enteras y 3 decimales caben en la forma cerrada")
+    # Un token de 43 caracteres generado aquí, nunca leído del PC ni impreso:
+    # como texto libre lo para el detector de forma antes que la forma cerrada.
+    token_medida = secrets.token_urlsafe(32)
+    lineas_tm, _ = publicar_bateria("prueba", ["PASA  x", f"MEDIDA registro_d_inexistente {token_medida}"],
+                                    sin_formas)
+    negativo(lineas_tm == [("SIN CONCLUSION filtro: posible secreto en la salida de prueba "
+                            "(forma: base64url de 43 o mas, linea 1)")]
+             and not any(token_medida in linea for linea in lineas_tm), control_medida,
+             "medida: una MEDIDA con un token de 43 caracteres da la linea del filtro, sin el token")
+    # Un número de 43 cifras: con la cota ya no tiene la forma cerrada, pero
+    # lo para antes el detector de forma, que actúa primero.
+    negativo(publicar_bateria("prueba", ["PASA  x", "MEDIDA registro_d_inexistente n=" + "1234567890" * 4 + "123"],
+                              sin_formas)
+             == ([("SIN CONCLUSION filtro: posible secreto en la salida de prueba "
+                   "(forma: base64url de 43 o mas, linea 1)")], True), control_medida,
+             "medida: una MEDIDA con un numero de 43 cifras la para el detector de forma")
+    # El detector exacto sobre una MEDIDA con forma cerrada: un secreto
+    # sintético con forma de número (7 cifras, punto y 3 cifras: 11
+    # caracteres, porque el exacto ignora los valores de menos de 8), que el de
+    # forma no ve. Es el caso que demuestra que la MEDIDA pasa por los
+    # detectores (lo rompe el mutante "MEDIDA sin detectores"). Su control: la
+    # línea tiene la forma cerrada y la misma MEDIDA con otro número sale
+    # intacta con las mismas formas.
+    with tempfile.TemporaryDirectory() as temporal:
+        directorio = pathlib.Path(temporal) / "secrets"
+        directorio.mkdir()
+        cifras = ("".join(secrets.choice("0123456789") for _ in range(7)) + "."
+                  + "".join(secrets.choice("0123456789") for _ in range(3)))
+        (directorio / "sintetico.txt").write_text(cifras, encoding="ascii")
+        formas_cifras = leer_secretos(directorio)
+        otra = "MEDIDA registro_d_inexistente n=7"
+        control_cifras = (control_medida and detector_forma(f"MEDIDA registro_d_inexistente n={cifras}") is None
+                          and medida_cerrada(f"MEDIDA registro_d_inexistente n={cifras}")
+                          and publicar_bateria("prueba", ["PASA  x", otra], formas_cifras)
+                          == (["PASA  x", otra], False))
+        negativo(publicar_bateria("prueba", ["PASA  x", f"MEDIDA registro_d_inexistente n={cifras}"], formas_cifras)
+                 == ([("SIN CONCLUSION filtro: posible secreto en la salida de prueba "
+                       "(exacto: fuera del conjunto, linea 1)")], True), control_cifras,
+                 "medida: una MEDIDA con forma cerrada y un secreto con forma de numero la para el detector exacto")
+
+    # -- Funciones MEDIDA de las baterías: copia de referencia (C2a) --------
+    # publicar_medida (S2): un valor no finito o que falta no llega a la línea
+    # MEDIDA y queda anotado en una sangrada. Control: con valores finitos sale
+    # la línea literal y pasa el filtro.
+    def salida_de(valores):
+        capturada = io.StringIO()
+        with contextlib.redirect_stdout(capturada):
+            publicar_medida("registro_d_inexistente", valores)
+        return capturada.getvalue().splitlines()
+
+    control_publicar = salida_de({"mediana": 1.5, "n": 3}) == ["MEDIDA registro_d_inexistente mediana=1.500 n=3"]
+    caso(control_publicar and publicar_bateria("prueba", salida_de({"mediana": 1.5, "n": 3}), sin_formas)[1] is False,
+         "medida: publicar_medida da la linea literal con valores finitos y el filtro la publica")
+    negativo(salida_de({"mediana": 1.5, "riq": float("inf"), "ic_inf": float("nan"), "ic_sup": None, "n": 3})
+             == ["   MEDIDA registro_d_inexistente: sin riq (valor no finito)",
+                 "   MEDIDA registro_d_inexistente: sin ic_inf (valor no finito)",
+                 "   MEDIDA registro_d_inexistente: sin ic_sup (sin valor)",
+                 "MEDIDA registro_d_inexistente mediana=1.500 n=3"], control_publicar,
+             "medida: publicar_medida salta inf, nan y None y los anota en lineas sangradas")
+    negativo(salida_de({"mediana": None}) == ["   MEDIDA registro_d_inexistente: sin mediana (sin valor)"],
+             control_publicar, "medida: publicar_medida sin ningun par no imprime ninguna linea MEDIDA")
+    # resumen_muestras: cuartiles "inclusive" de [1, 2, 3, 4]: Q1 = 1,75 y
+    # Q3 = 3,25, así que riq = 1,5; mediana 2,5. Literales escritos a mano.
+    caso(resumen_muestras([4.0, 1.0, 3.0, 2.0]) == {"mediana": 2.5, "riq": 1.5, "n": 4},
+         "medida: resumen_muestras da mediana 2.5, riq 1.5 (inclusive) y n 4 con [1, 2, 3, 4]")
+    caso(resumen_muestras([]) == {"mediana": None, "riq": None, "n": 0}
+         and resumen_muestras([7.0]) == {"mediana": 7.0, "riq": None, "n": 1},
+         "medida: resumen_muestras sin muestras o con una deja None donde no hay valor")
+    # intervalo_mediana: los rangos de la tabla binomial al 95 % (escritos a
+    # mano, no derivados del código): n = 6 -> (1, 6); n = 10 -> (2, 9);
+    # n = 20 -> (6, 15); n = 40 -> (14, 27); n = 5 -> no hay intervalo.
+    # Con las muestras 1..n, el valor de cada rango es el propio rango.
+    control_ic = intervalo_mediana([6, 5, 4, 3, 2, 1]) == (1, 6)
+    caso(control_ic, "medida: intervalo de la mediana con n = 6 es [x(1), x(6)]")
+    for n_ic, esperado_ic in ((10, (2, 9)), (20, (6, 15)), (40, (14, 27))):
+        negativo(intervalo_mediana(list(range(n_ic, 0, -1))) == esperado_ic, control_ic,
+                 f"medida: intervalo de la mediana con n = {n_ic} es {esperado_ic}")
+    negativo(intervalo_mediana([1, 2, 3, 4, 5]) is None, control_ic,
+             "medida: con n = 5 no hay intervalo de la mediana al 95 %")
+    negativo(intervalo_mediana([3, 1, 4, 1, 5, 9, 2, 6, 5, 3]) == (1, 6), control_ic,
+             "medida: intervalo de la mediana con datos desordenados y repetidos (n = 10) es (1, 6)")
+    caso(resumen_pareado([-1.0, 0.0, 1.0, 2.0, 3.0, 4.0])
+         == {"mediana": 1.5, "riq": 2.5, "n": 6, "ic_inf": -1.0, "ic_sup": 4.0},
+         "medida: resumen_pareado junta mediana, riq, n y los extremos del intervalo")
+
+    # -- Detector exacto, con secretos sintéticos de la autoprueba ---------
+    with tempfile.TemporaryDirectory() as temporal:
+        directorio = pathlib.Path(temporal) / "secrets"
+        directorio.mkdir()
+        # Generado aquí con la misma función que scripts/generar_secretos.py
+        # (token_hex(32)), nunca leído del PC; no se imprime.
+        hmac_sintetico = secrets.token_hex(32)
+        (directorio / "clave_hmac_codigos.txt").write_text(hmac_sintetico, encoding="ascii")
+        # Un valor que la regla de forma no ve: demuestra que el exacto añade.
+        corto = "Pr0ba-exacta-" + secrets.token_hex(4)
+        (directorio / "sintetico.txt").write_text(corto, encoding="ascii")
+        formas = leer_secretos(directorio)
+        control_exacto = not detector_exacto("PASA  a) uno", formas) and detector_forma(f"PASA  {corto}") is None
+        negativo(publicar_bateria("prueba", [f"PASA  x {hmac_sintetico}"], formas)[1], control_exacto,
+                 "exacto: el hex de clave_hmac_codigos en una linea PASA se bloquea")
+        negativo(detector_exacto(f"PASA  x {corto}", formas), control_exacto, "exacto: un secreto en claro se bloquea")
+        negativo(publicar_bateria("prueba", ["PASA  a", f"PASA  x {corto}"], formas)
+                 == ([("SIN CONCLUSION filtro: posible secreto en la salida de prueba (exacto: fuera del conjunto, "
+                       "linea 1)")], True), control_exacto,
+                 "exacto: la linea del filtro dice exacto, sin motivo de forma y sin el valor")
+        negativo(detector_exacto(f"PASA  x {corto.encode().hex()}", formas), control_exacto,
+                 "exacto: un secreto en hex se bloquea")
+        negativo(detector_exacto("PASA  x " + base64.b64encode(corto.encode()).decode(), formas), control_exacto,
+                 "exacto: un secreto en base64 se bloquea")
+        negativo(detector_exacto("PASA  x " + base64.b64encode(bytes.fromhex(hmac_sintetico)).decode(), formas),
+                 control_exacto, "exacto: los bytes de una clave hex en base64 se bloquean")
+        vacio = pathlib.Path(temporal) / "vacio"
+        vacio.mkdir()
+        try:
+            leer_secretos(vacio)
+            sin_valores = False
+        except Parada as error:
+            sin_valores = str(error) == "el detector exacto no tiene ningun valor: secrets/*.txt vacio"
+        negativo(sin_valores, bool(formas), "exacto: sin ningun valor, PARADA")
+
+    # -- Detector de forma ---------------------------------------------------
+    hex64 = "a" * 32 + "0123456789abcdef" * 2
+    control_forma = detector_forma("PASA  a) la imagen es caddy@sha256:" + hex64) is None
+    caso(control_forma, "forma: @sha256:<64 hex> pasa")
+    negativo(detector_forma("PASA  a) " + hex64) is not None, control_forma,
+             "forma: el mismo hex de 64 fuera de sha256: se bloquea")
+    base32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    control_b32 = detector_forma("PASA  a) " + base32[:31]) is None
+    negativo(detector_forma("PASA  a) " + base32) == "base32 de 32 o mas", control_b32,
+             "forma: un [A-Z2-7]{32} se bloquea (control: 31 no)")
+    urlsafe = "AbC-_" * 8 + "xyz"
+    control_url = detector_forma("PASA  a) " + urlsafe[:42]) is None
+    negativo(detector_forma("PASA  a) " + urlsafe) == "base64url de 43 o mas", control_url,
+             "forma: un urlsafe de 43 se bloquea (control: 42 no)")
+    for subcadena in SUBCADENAS_SECRETO:
+        negativo(detector_forma(f"PASA  a) {subcadena}x") == subcadena, control_forma,
+                 f"forma: {subcadena} se bloquea")
+
+    # -- Comprobador de resultado (C2 de la v3) ----------------------------
+    bueno = b"PASA  a) uno\nRESULTADO GLOBAL: OK\n"
+    control_c2 = comprobar_salida(bueno, 0) == []
+    caso(control_c2, "comprobar: RESULTADO GLOBAL: OK con 0 es OK")
+    malos = (
+        (b"PASA  a\nRESULTADO GLOBAL: OK \n", 0, "OK con espacio final"),
+        (b"PASA  a\r\nRESULTADO GLOBAL: OK\r\n", 0, "OK con \\r\\n"),
+        (b"RESULTADO GLOBAL: OK\notra linea\n", 0, "OK seguido de otra linea"),
+        (b"RESULTADO GLOBAL: NO OK (PARADA)\n", 0, "NO OK (PARADA) con 0"),
+        (b"RESULTADO GLOBAL: OK\n", 1, "OK con 1"),
+        (b"", 0, "vacia con 0"),
+    )
+    for datos, codigo, texto in malos:
+        negativo(comprobar_salida(datos, codigo) != [], control_c2, f"comprobar: {texto} no es OK")
+    vitest_bueno = "     Test Files  12 passed (12)\n      Tests  79 passed (79)\n"
+    control_vitest = comprobar_vitest(vitest_bueno, 0) == []
+    caso(control_vitest, "comprobar vitest: 79 pasadas con 0 es OK")
+    negativo(comprobar_vitest(vitest_bueno.replace("79", "80"), 0) != [], control_vitest,
+             "comprobar vitest: 80 no es OK")
+    negativo(comprobar_vitest("      Tests  78 passed | 1 skipped (79)\n", 0) != [], control_vitest,
+             "comprobar vitest: 1 saltada no es OK")
+    negativo(comprobar_vitest(vitest_bueno, 1) != [], control_vitest, "comprobar vitest: codigo 1 no es OK")
+    raro = "Tests 78 passed | 1 skipped | 0 todo (79)"
+    negativo(resumenes_vitest(vitest_bueno + raro + chr(10) + "Tests  79 passed token_invitacion=x" + chr(10)
+                              + "Tests ABCDEFGHIJKLMNOPQRSTUVWXYZ234567" + chr(10))
+             == ["Tests  79 passed (79)", raro], control_vitest,
+             "vitest: se publica el resumen con [A-Za-z0-9 ()|] y sin forma de secreto, y nada mas")
+
+    # -- Precontrol del modo hostil -----------------------------------------
+    simulado = dict(ESPERADO_PRECONTROL)
+    control_pre = evaluar_precontrol(simulado) == []
+    caso(control_pre, "precontrol: con los literales no hay PARADA")
+    simulado["umask"] = "0022"
+    negativo(evaluar_precontrol(simulado) == ["PARADA precontrol: umask 0022, se esperaba 0077"], control_pre,
+             "precontrol: una umask simulada de 0022 da PARADA precontrol")
+    if os.name == "nt":
+        no_ejecutado("precontrol real (umask 077 y chmod go-rwx): solo POSIX; se ejecuta en el runner")
+    else:
+        anterior = os.umask(0o022)
+        try:
+            with tempfile.TemporaryDirectory() as temporal:
+                falso = pathlib.Path(temporal) / "checkout"
+                (falso / "app").mkdir(parents=True)
+                (falso / "app" / "cripto.py").write_bytes(b"x")
+                os.chmod(falso, 0o755)
+                os.chmod(falso / "app" / "cripto.py", 0o644)
+                os.umask(0o077)
+                cerrar_checkout(falso)
+                caso(evaluar_precontrol(medir_precontrol(falso, pathlib.Path(temporal))) == [],
+                     "precontrol real: con umask 077 y go-rwx el checkout cumple los literales")
+        finally:
+            os.umask(anterior)
+
+    # -- Guarda de secrets/ (opción a) ---------------------------------------
+    listado = "secrets/.gitkeep" + chr(10) + "secrets/README.md" + chr(10)
+
+    def git_falso(ls_files=listado, diff=0):
+        def orden(*args):
+            return (0, ls_files) if args[0] == "ls-files" else (diff, "")
+        return orden
+
+    def guarda(raiz, git):
+        try:
+            guarda_secrets(raiz, git)
+            return "sin parada"
+        except Parada as error:
+            return str(error)
+
+    with tempfile.TemporaryDirectory() as temporal:
+        raiz_falsa = pathlib.Path(temporal)
+        sec = raiz_falsa / "secrets"
+        sec.mkdir()
+        for nombre in VERSIONADOS_SECRETS:
+            (sec / nombre).write_bytes(b"versionado")
+        control_guarda = guarda(raiz_falsa, git_falso()) == "sin parada"
+        caso(control_guarda, "guarda: con solo .gitkeep y README.md sin cambios no hay PARADA")
+        (sec / "clave_maestra.txt").write_bytes(b"x")
+        negativo(guarda(raiz_falsa, git_falso()) == "secrets/ contiene 3 entradas, se esperaban solo .gitkeep y README.md",
+                 control_guarda, "guarda: un fichero mas en secrets/ da PARADA")
+        (sec / "clave_maestra.txt").unlink()
+        negativo(guarda(raiz_falsa, git_falso(diff=1)) == "secrets/ difiere de HEAD", control_guarda,
+                 "guarda: un versionado con cambios respecto a HEAD da PARADA")
+        negativo(guarda(raiz_falsa, git_falso(ls_files="secrets/.gitkeep" + chr(10)))
+                 == "git ls-files secrets/ no da exactamente .gitkeep y README.md", control_guarda,
+                 "guarda: un versionado que no esta en git ls-files da PARADA")
+        (sec / "README.md").unlink()
+        (sec / "README.md").mkdir()
+        negativo(guarda(raiz_falsa, git_falso()) == "secrets/README.md no es un fichero normal", control_guarda,
+                 "guarda: un versionado que no es un fichero normal da PARADA")
+        (sec / "README.md").rmdir()
+        negativo(guarda(raiz_falsa, git_falso()).startswith("secrets/ contiene 1 entradas"), control_guarda,
+                 "guarda: falta un versionado, PARADA")
+    with tempfile.TemporaryDirectory() as temporal:
+        negativo(guarda(pathlib.Path(temporal), git_falso()) == "secrets/ no es el directorio versionado",
+                 control_guarda, "guarda: sin secrets/, PARADA")
+
+    # -- Errores inesperados en main: solo el tipo, nunca la traza -------------
+    salida_main = io.StringIO()
+    with tempfile.TemporaryDirectory() as temporal:
+        inexistente = str(pathlib.Path(temporal) / "no_existe.txt")
+        with contextlib.redirect_stdout(salida_main):
+            codigo_main = main(["comprobar", inexistente, "0"])
+    salida_ok = io.StringIO()
+    with tempfile.TemporaryDirectory() as temporal:
+        buena = pathlib.Path(temporal) / "buena.txt"
+        buena.write_bytes(b"RESULTADO GLOBAL: OK" + bytes([10]))
+        with contextlib.redirect_stdout(salida_ok):
+            codigo_ok = main(["comprobar", str(buena), "0"])
+    negativo(codigo_main == 1 and salida_main.getvalue().splitlines()
+             == ["ERROR INESPERADO: FileNotFoundError", "RESULTADO GLOBAL: NO OK"],
+             codigo_ok == 0 and salida_ok.getvalue().splitlines() == ["RESULTADO GLOBAL: OK"],
+             "main: una excepcion inesperada imprime solo su tipo, sin traza, y sale con 1")
+
+    # -- K4: NO EJECUTADO en el runner ------------------------------------------
+    # Línea informativa, no un PASA: aquí no se comprueba nada (lo hace
+    # no_ejecutado en cada caso), y un caso(True, ...) sería tautológico.
+    if en_runner:
+        p("   K4: en el runner los NO EJECUTADO cuentan como SIN CONCLUSION")
+    else:
+        p("   K4: fuera del runner, los NO EJECUTADO son informativos")
+
+    try:
+        comprobar_runner({"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted"})
+        control_runner = True
+    except Parada:
+        control_runner = False
+    try:
+        comprobar_runner({"GITHUB_ACTIONS": "true"})
+        runner_mal = False
+    except Parada:
+        runner_mal = True
+    negativo(runner_mal, control_runner, "runner: sin RUNNER_ENVIRONMENT=github-hosted, PARADA")
+
+    # -- C1 obligatoria (S2) -------------------------------------------------
+    control_c1 = comprobar_c1("x", "PASA  a\n   C1: 5 entradas comprobadas\n") == []
+    caso(control_c1, "C1: con la linea C1 y n > 0 no hay FALLA")
+    negativo(comprobar_c1("x", "PASA  a\n   C1: Windows, los modos los fija Docker Desktop (sin comprobar)\n")
+             == ["FALLA C1 no aplicado en x"], control_c1, "C1: la linea de Windows da FALLA")
+    negativo(comprobar_c1("x", "PASA  a\n") == ["FALLA C1 no aplicado en x"], control_c1,
+             "C1: una salida sin la linea C1 da FALLA")
+    negativo(comprobar_c1("x", "   C1: 0 entradas comprobadas\n") == ["FALLA C1 no aplicado en x"], control_c1,
+             "C1: con 0 entradas da FALLA")
+
+    # -- Marcador de C8a (W1) -------------------------------------------------
+    marcadores = {"x": "MARCADOR-SINTETICO"}
+    control_c8a = lineas_c8a("x", "   detalle MARCADOR-SINTETICO\n", marcadores) == [
+        "PASA  C8a x: motivo de permisos MARCADOR-SINTETICO"]
+    caso(control_c8a, "C8a: con el marcador en la salida completa sale la linea fija")
+    negativo(lineas_c8a("x", "   otro motivo\n", marcadores) == [], control_c8a, "C8a: sin el marcador no sale nada")
+
+    # -- Literal F401 de ruff (S3) ------------------------------------------
+    control_ruff = lineas_ruff("All checks passed!\n", 0) == ["PASA  ruff: All checks passed!"]
+    caso(control_ruff, "ruff: All checks passed! con 0 da PASA")
+    negativo(lineas_ruff("tests/unit/test_cripto.py:1:8: F401 [*] `os` imported but unused\nFound 1 error.\n", 1)
+             == ["FALLA ruff: All checks passed! no aparece", "FALLA ruff: F401 en tests/unit/test_cripto.py",
+                 "FALLA ruff: F401 x1"],
+             control_ruff, "ruff: un F401 en tests/unit/test_cripto.py da su literal")
+    # Códigos de los hallazgos (oleada 1, §4): el código y la cuenta, nunca la ruta.
+    negativo(lineas_ruff("tests/a.py:1:1: EXE001 Shebang is present but file is not executable\n"
+                         "scripts/b.py:1:1: EXE001 Shebang is present but file is not executable\nFound 2 errors.\n", 1)
+             == ["FALLA ruff: All checks passed! no aparece", "FALLA ruff: EXE001 x2"], control_ruff,
+             "ruff: dos lineas EXE001 dan FALLA ruff: EXE001 x2, sin la ruta")
+    negativo(lineas_ruff("tests/a.py:1:1: codigo-raro mensaje\n", 1)
+             == ["FALLA ruff: All checks passed! no aparece", "FALLA ruff: hallazgo con forma desconocida x1"],
+             control_ruff, "ruff: un codigo con otra forma sale como hallazgo con forma desconocida")
+
+    # -- Deuda de ruff, par a par (oleada 1c, §2.4 y C3) ---------------------
+    def deuda_sintetica(cambios):
+        """Una línea concise sintética por hallazgo de DEUDA_RUFF (163), con
+        los pares de cambios (fichero, código) -> cuenta sustituidos, y el
+        resumen de ruff al final."""
+        pares = {**DEUDA_RUFF, **cambios}
+        hallazgos = [f"{f}:{i + 1}:1: {c} sintetico" for (f, c), n in pares.items() for i in range(n)]
+        return "\n".join([*hallazgos, f"Found {len(hallazgos)} errors.",
+                          ("[*] 59 fixable with the `--fix` option (65 hidden fixes can be enabled with the "
+                           "`--unsafe-fixes` option).")]) + "\n"
+
+    # Oráculo literal, escrito a mano desde la tabla del plan (23 códigos):
+    # si DEUDA_RUFF cambia en un par, las cuentas por código o el total dejan
+    # de cuadrar con estas líneas.
+    hasta = "(declarada hasta 2026-12-14)"
+    # El 14/12/2026 es el último día válido (borde de la caducidad).
+    ultimo_dia = datetime.date(2026, 12, 14)
+    control_deuda = lineas_deuda(deuda_sintetica({}), 1, ultimo_dia) == [
+        f"DEUDA ruff: B023 x2 {hasta}", f"DEUDA ruff: C408 x24 {hasta}", f"DEUDA ruff: EXE001 x6 {hasta}",
+        f"DEUDA ruff: F401 x2 {hasta}", f"DEUDA ruff: F811 x1 {hasta}", f"DEUDA ruff: FURB167 x14 {hasta}",
+        f"DEUDA ruff: FURB188 x1 {hasta}", f"DEUDA ruff: I001 x3 {hasta}", f"DEUDA ruff: ISC004 x28 {hasta}",
+        f"DEUDA ruff: PERF101 x1 {hasta}", f"DEUDA ruff: PIE807 x8 {hasta}", f"DEUDA ruff: PIE808 x1 {hasta}",
+        f"DEUDA ruff: RUF007 x2 {hasta}", f"DEUDA ruff: RUF012 x16 {hasta}", f"DEUDA ruff: RUF015 x1 {hasta}",
+        f"DEUDA ruff: RUF046 x3 {hasta}", f"DEUDA ruff: RUF059 x5 {hasta}", f"DEUDA ruff: RUF100 x24 {hasta}",
+        f"DEUDA ruff: S110 x1 {hasta}", f"DEUDA ruff: SIM102 x1 {hasta}", f"DEUDA ruff: SIM103 x1 {hasta}",
+        f"DEUDA ruff: SIM115 x1 {hasta}", f"DEUDA ruff: SIM117 x17 {hasta}",
+        "DEUDA ruff: 163 hallazgos en 45 pares, iguales a la lista"]
+    caso(control_deuda, "ruff deuda: la deuda exacta el 2026-12-14 da sus 23 codigos y 163 hallazgos en 45 pares, "
+                        "iguales a la lista, sin caducar")
+    negativo(lineas_deuda(deuda_sintetica({}), 1, datetime.date(2026, 12, 15))
+             == ["FALLA ruff deuda: caducada el 2026-12-14"], control_deuda,
+             "ruff deuda: la deuda exacta el 2026-12-15 da FALLA ruff deuda: caducada el 2026-12-14")
+    negativo(lineas_deuda(deuda_sintetica({("tests/estres/lanzar.py", "ISC004"): 5}), 1, ultimo_dia)
+             == ["FALLA ruff deuda: ISC004: esperado 4, hay 5"], control_deuda,
+             "ruff deuda: un ISC004 de mas en tests/estres/lanzar.py da FALLA ruff deuda: ISC004: esperado 4, hay 5")
+    negativo(lineas_deuda(deuda_sintetica({("tests/produccion/lanzar.py", "RUF100"): 0}), 1, ultimo_dia)
+             == ["FALLA ruff deuda: RUF100: esperado 1, hay 0"], control_deuda,
+             "ruff deuda: un RUF100 de menos en tests/produccion/lanzar.py da FALLA ruff deuda: RUF100: esperado 1, "
+             "hay 0")
+    negativo(lineas_deuda(deuda_sintetica({("tests/estres/lanzar.py", "F401"): 1}), 1, ultimo_dia)
+             == ["FALLA ruff deuda: F401: esperado 0, hay 1"], control_deuda,
+             "ruff deuda: un par nuevo (tests/estres/lanzar.py, F401) da FALLA ruff deuda: F401: esperado 0, hay 1")
+    # C3: el total de ISC004 sigue en 28, pero dos pares cambian.
+    negativo(lineas_deuda(deuda_sintetica({("tests/estres/lanzar.py", "ISC004"): 5,
+                                           ("tests/estres/diag_hilos.py", "ISC004"): 2}), 1, ultimo_dia)
+             == ["FALLA ruff deuda: ISC004: esperado 3, hay 2", "FALLA ruff deuda: ISC004: esperado 4, hay 5"],
+             control_deuda, "ruff deuda: ISC004 +1 en un fichero y -1 en otro da FALLA aunque el total cuadre")
+    negativo(lineas_deuda(deuda_sintetica({}) + "tests/estres/lanzar.py:1:1: codigo-raro mensaje\n", 1, ultimo_dia)
+             == ["FALLA ruff deuda: hallazgo con forma desconocida x1"], control_deuda,
+             "ruff deuda: una linea con otra forma da FALLA ruff deuda: hallazgo con forma desconocida x1")
+    negativo(lineas_deuda(deuda_sintetica({}), 0, ultimo_dia) == ["FALLA ruff deuda: codigo de salida 0, se espera 1"],
+             control_deuda, "ruff deuda: la deuda exacta con codigo 0 da FALLA ruff deuda: codigo de salida 0")
+
+    # -- C5: el stat literal de las imágenes (oleada 1, §3 y §5) --------------
+    def informe_c5(imagen, codigo, salida):
+        capturada = io.StringIO()
+        with contextlib.redirect_stdout(capturada):
+            resultado = informar_c5(imagen, codigo, salida)
+        return resultado, capturada.getvalue().splitlines()
+
+    # El Dockerfile del control de C5 (oleada 1b, §2.6): literal escrito a mano.
+    caso(dockerfile_control_c5("B") == "FROM B\nCOPY arbol/ /c/\nRUN find /c -type d -exec chmod 0755 {} + && "
+                                       "find /c -type f -exec chmod 0644 {} +\n",
+         "C5: el Dockerfile del control es el literal, con la orden de los Dockerfile sobre /c")
+    salida_api = ("755 0 /srv/app\n755 0 /srv/app/plantillas\n644 0 /srv/app/principal.py\n"
+                  "644 0 /srv/app/plantillas/base.html\n")
+    control_c5 = informe_c5("api", 0, salida_api) == (True, ["PASA  C5 api: modos literales"])
+    caso(control_c5, "C5: la salida literal esperada de la API da PASA")
+    caso(informe_c5("proxy", 0, "644 0 /etc/caddy/Caddyfile\n644 0 /etc/caddy/comun.caddy\n755 0 /srv/estatico\n"
+                                "644 0 /srv/estatico/canario.css\n") == (True, ["PASA  C5 proxy: modos literales"]),
+         "C5: la salida literal esperada del proxy da PASA")
+    negativo(informe_c5("api", 0, salida_api.replace("644 0 /srv/app/principal.py", "600 0 /srv/app/principal.py"))
+             == (False, ["FALLA C5 api: /srv/app/principal.py no es 644"]), control_c5,
+             "C5: con 600 /srv/app/principal.py da exactamente FALLA C5 api: /srv/app/principal.py no es 644")
+    negativo(informe_c5("api", 0, salida_api.replace("644 0 /srv/app/plantillas/base.html\n", ""))
+             == (False, ["FALLA C5 api: /srv/app/plantillas/base.html no es 644"]), control_c5,
+             "C5: con una linea de menos da FALLA y no PASA")
+    negativo(informe_c5("api", 0, salida_api.replace("644 0 /srv/app/principal.py", "644 1000 /srv/app/principal.py"))
+             == (False, ["FALLA C5 api: /srv/app/principal.py no es de uid 0"]), control_c5,
+             "C5: un fichero que no es de root da FALLA")
+    negativo(informe_c5("api", 1, salida_api) == (False, ["FALLA C5 api: stat salio con 1"]), control_c5,
+             "C5: stat con un codigo distinto de 0 da FALLA")
+
+    # -- Auditoría de dependencias (C5, commit 1) -----------------------------
+    # La salida de auditar_dependencias.py pasa por el mismo filtro que una
+    # batería. Oráculo literal, escrito a mano con las líneas del negativo N2
+    # (fast-uri): la línea FALLA, con las severidades y las fechas, se
+    # publica; el identificador del aviso y el paquete, sangrados, no.
+    salida_auditoria = (
+        b"=== c) npm audit sobre spa/package-lock.json\n"
+        b"   C1: 2 entradas comprobadas\n"
+        b"PASA  c) control: npm audit detecta GHSA-39pv-4j6c-2g6v en un lock con @angular/common 22.0.0 y da "
+        b"FALLA con su fecha\n"
+        b"FALLA c) spa/package-lock.json: 4 avisos de npm audit: low x2 arreglo elegible el 2026-11-02; "
+        b"moderate x2 arreglo elegible el 2026-11-02\n"
+        b"   GHSA-xhq7-xmqj-769h fast-uri 3.1.8 low: arreglo elegible el 2026-11-02 (primera arreglada 3.1.9, "
+        b"publicada el 2026-10-19)\n"
+        b"RESULTADO GLOBAL: NO OK (hay FALLA o SIN CONCLUSION)\n")
+    publicadas_auditoria, filtrada_auditoria = publicar_bateria("auditoria npm", filtrar(salida_auditoria), frozenset())
+    control_auditoria = not filtrada_auditoria and publicadas_auditoria == [
+        "=== c) npm audit sobre spa/package-lock.json",
+        ("PASA  c) control: npm audit detecta GHSA-39pv-4j6c-2g6v en un lock con @angular/common 22.0.0 y da FALLA "
+         "con su fecha"),
+        ("FALLA c) spa/package-lock.json: 4 avisos de npm audit: low x2 arreglo elegible el 2026-11-02; moderate x2 "
+         "arreglo elegible el 2026-11-02"),
+        "RESULTADO GLOBAL: NO OK (hay FALLA o SIN CONCLUSION)"]
+    caso(control_auditoria, "auditoria: la salida de npm audit publica sus lineas PASA, FALLA y RESULTADO y ningun "
+                            "detector salta")
+    negativo(not any("GHSA-xhq7-xmqj-769h" in linea or "fast-uri" in linea for linea in publicadas_auditoria),
+             control_auditoria, "auditoria: el identificador del aviso y el paquete, sangrados, no se publican")
+    negativo(comprobar_salida(salida_auditoria, 1)
+             == ["codigo de salida 1", "la ultima linea no es RESULTADO GLOBAL: OK"],
+             control_auditoria, "auditoria: una FALLA deja el job en rojo (codigo 1 y la ultima linea no es OK)")
+    negativo(comprobar_c1("auditoria npm", "PASA  x\n") == ["FALLA C1 no aplicado en auditoria npm"],
+             comprobar_c1("auditoria npm", salida_auditoria.decode("utf-8")) == []
+             and {"auditoria pip", "auditoria npm"} <= set(OBLIGADOS_C1),
+             "auditoria: sin la linea C1 da FALLA C1 no aplicado en auditoria npm")
+    uso = io.StringIO()
+    with contextlib.redirect_stdout(uso):
+        rechazos = [main(["auditoria"]), main(["auditoria", "yarn"]), main(["auditoria", "pip", "npm"])]
+        control_uso = main(["desconocida"]) == 2
+    negativo(rechazos == [2, 2, 2], control_uso,
+             "auditoria: sin modo, con un modo fuera de pip y npm o con dos modos da el uso y el codigo 2")
+
+    # -- C1: modos_montaje (W2, W3, S2, S4, .git, enlace duro, D14 y el
+    # escritor de datos.json del plan v8) --------------------------------------
+    for resultado, texto in cargar_modos_montaje().autoprueba():
+        if resultado == "NO EJECUTADO":
+            no_ejecutado(f"C1 {texto}")
+        elif resultado == "SIN CONCLUSION":
+            p(f"SIN CONCLUSION C1 {texto}")
+            estado["mal"] = True
+        else:
+            caso(resultado == "PASA", f"C1 {texto}")
+
+    return not estado["mal"]
+
+
+# ---------------------------------------------------------------------------
+
+USO = ("uso: ejecutar_ci.py bateria <nombre> | funcionales | ruff | vitest | c5 | auditoria pip|npm | "
+       "diagnostico | comprobar <fichero> <codigo> [--vitest] | autoprueba")
+
+
+def main(argv):
+    if not argv:
+        p(USO)
+        return 2
+    orden, resto = argv[0], argv[1:]
+    try:
+        if orden == "bateria" and len(resto) == 1 and resto[0] in BATERIAS:
+            ok = suborden_pila(resto[0], RAIZ / "tests" / "security" / f"verificar_{resto[0]}.py")
+        elif orden == "funcionales" and not resto:
+            ok = suborden_pila("funcionales", RAIZ / "tests" / "funcionales" / "lanzar.py")
+        elif orden == "ruff" and not resto:
+            ok = suborden_ruff()
+        elif orden == "vitest" and not resto:
+            ok = suborden_vitest()
+        elif orden == "c5" and not resto:
+            ok = suborden_c5()
+        elif orden == "auditoria" and len(resto) == 1 and resto[0] in MODOS_AUDITORIA:
+            ok = suborden_auditoria(resto[0])
+        elif orden == "diagnostico" and not resto:
+            comprobar_runner(os.environ)
+            diagnostico(RAIZ)
+            ok = True
+        elif orden == "comprobar" and len(resto) in (2, 3) and resto[2:] in ([], ["--vitest"]):
+            ok = suborden_comprobar(resto[0], int(resto[1]), resto[2:] == ["--vitest"])
+        elif orden == "autoprueba" and not resto:
+            with contextlib.redirect_stderr(io.StringIO()):
+                ok = autoprueba()
+        else:
+            p(USO)
+            return 2
+    except Parada as error:
+        p(f"PARADA: {error}")
+        p("RESULTADO GLOBAL: NO OK (PARADA)")
+        return 1
+    except Exception as error:  # noqa: BLE001
+        # Solo el tipo: la traza y el mensaje pueden llevar valores locales o
+        # salidas de órdenes, y esto va al log público.
+        p(f"ERROR INESPERADO: {type(error).__name__}")
+        p("RESULTADO GLOBAL: NO OK")
+        return 1
+    p("RESULTADO GLOBAL: " + ("OK" if ok else "NO OK"))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

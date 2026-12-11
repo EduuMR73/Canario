@@ -340,8 +340,8 @@ class Vuelta(unittest.TestCase):
             "broker caido": (cliente_broker.BrokerNoDisponible("red"), None, "no_disponible", []),
             "sin configurar": (cliente_broker.NoConfigurado(), None, "no_disponible", [evento + "no_configurado"]),
             "redis caido": (None, limitador.NoDisponible("ConnectionError", "conexion", "0.25-0.5"), "no_disponible",
-                            ["ERROR:canario.externo:EVENTO limitador_no_disponible: "
-                             "ConnectionError causa=conexion espera=0.25-0.5"]),
+                            [("ERROR:canario.externo:EVENTO limitador_no_disponible: "
+                              "ConnectionError causa=conexion espera=0.25-0.5")]),
         }
         for nombre, (error_broker, error_redis, resultado, eventos) in casos.items():
             with self.subTest(nombre):
@@ -399,8 +399,8 @@ class FronteraEnLaVuelta(unittest.TestCase):
         # una sola fuente, limitador.texto_evento.
         casos = {"429": ({"resultado": (False, 30)}, []),
                  "503": ({"fallo": limitador.NoDisponible("ConnectionError", "conexion", "0.25-0.5")},
-                         ["ERROR:canario.limitador:EVENTO limitador_no_disponible: "
-                          "ConnectionError causa=conexion espera=0.25-0.5"])}
+                         [("ERROR:canario.limitador:EVENTO limitador_no_disponible: "
+                           "ConnectionError causa=conexion espera=0.25-0.5")])}
         for nombre, (argumentos, eventos) in casos.items():
             with self.subTest(nombre):
                 enviados, registrados = self.frontera(RUTA_VUELTA, **argumentos)

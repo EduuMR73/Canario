@@ -4,8 +4,8 @@
   "author": "Canario",
   "role": "Responsable del despliegue",
   "timestamp": "2026-10-12T22:00:00Z",
-  "last_updated": "2026-11-24T12:00:00Z",
-  "version": 13,
+  "last_updated": "2026-12-08T18:30:00Z",
+  "version": 14,
   "statements": [
     {
       "vulnerability": {"name": "CVE-2026-86144"},
@@ -31,17 +31,6 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "Complejidad cuadrática en html.Parse de golang.org/x/net/html (GO-2026-6860). En el binario oficial de Caddy 2.11.9, x/net/html solo lo importa smallstep/cli-utils/usage, y solo lo llama la acción 'help --html' de su CLI urfave/cli, que el enlazador conserva porque un init de cli-utils/command guarda el comando en una variable global. Caddy usa cobra y ningún paquete del binario ejecuta esos comandos (nadie llama a command.Retrieve), así que el parser nunca procesa una petición HTTP, sea cual sea la configuración. Comprobado con govulncheck v1.9.0 (base de datos de vuln.go.dev actualizada el 11 de noviembre de 2026) en modo fuente sobre caddy v2.11.9 para linux/amd64 con las etiquetas del release (nobadger, nomysql, nopgx), el 20 de noviembre de 2026: x/net/html aparece importado, pero sin ningún camino de llamada. GO-2026-6866 (html.Render) tiene el mismo camino muerto. Se retira al adoptar una imagen oficial de Caddy con x/net 0.62.0 o posterior, cumplidos los 14 días de su manifiesto amd64 (docs/threat-model.md, 6.17); mientras tanto, se renueva cada 30 días repitiendo el análisis."
-    },
-    {
-      "vulnerability": {"name": "CVE-2026-109518"},
-      "timestamp": "2026-11-06T12:00:00Z",
-      "products": [
-        {"@id": "pkg:deb/debian/apt@3.0.3"},
-        {"@id": "pkg:deb/debian/libapt-pkg7.0@3.0.3"}
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_in_execute_path",
-      "impact_statement": "Un atacante en el camino entre apt y el archivo de paquetes consigue que apt instale un paquete sin verificar mientras se instalan paquetes con reintentos. Solo se alcanza ejecutando apt, y en la imagen de la API nadie lo hace: ninguna orden RUN del Dockerfile llama a apt, apt-get ni dpkg, la imagen declara un usuario sin privilegios (10001:10001) y los cuatro servicios que la usan (api, broker, cartero y gestion) arrancan con read_only y sin otro usuario, así que ni siquiera con ejecución de código dentro se podría instalar nada (comprobado en verificar_escaneos.py, f, con un Dockerfile que llama a apt-get, la imagen base, que no declara usuario, y un compose que pone user 0 y quita read_only como controles). Se retira al adoptar la imagen de python:3.12-slim del 5 de noviembre de 2026, con apt 3.0.4, cumplidos los 14 días (19 de noviembre de 2026; docs/threat-model.md, 6.17)."
     }
   ]
 }

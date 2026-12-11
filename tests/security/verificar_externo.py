@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Batería de seguridad del broker de canje (app/broker.py y
 app/proveedores_externos.py): el único contenedor con salida a internet y el
 único que habla con Google (docs/threat-model.md, 6.19).
@@ -46,15 +45,20 @@ internet.
 
 Los ficheros auxiliares (CA y certificados de prueba, el Google falso, el
 cliente y el override) se escriben en un directorio temporal del sistema,
-nunca dentro del repositorio, y se borran al terminar. La salida completa se
-guarda en verificacion_externo.txt dentro del directorio temporal del
-sistema. El código de salida es 0 solo si el resultado global es OK.
+nunca dentro del repositorio, y se borran al terminar. Los certificados los
+genera un contenedor en su propio subdirectorio (certificados/), con el uid
+del anfitrión en POSIX (D14): ningún fichero del temporal es de otro uid. La
+salida completa se guarda en verificacion_externo.txt dentro del directorio
+temporal del sistema. El código de salida es 0 solo si el resultado global es OK.
 
 Solo usa la biblioteca estándar.
 """
+import importlib.util
 import json
+import os
 import pathlib
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -63,6 +67,27 @@ import traceback
 import urllib.parse
 
 RAIZ = pathlib.Path.cwd()
+
+# C1: fija y comprueba con stat los modos de lo que se monta en los
+# contenedores (tests/security/modos_montaje.py). Se carga desde la ruta de
+# este mismo fichero, y no con un import normal, para que funcione también con
+# python -I (que no añade el directorio del script a sys.path) y no dependa del
+# directorio actual. Se enlaza por atributo, no por import. Si la ruta es un
+# enlace simbólico o no es un fichero normal, se para: se ejecutaría código de
+# otro sitio.
+_RUTA_MODOS = pathlib.Path(__file__).resolve().parent / "modos_montaje.py"
+try:
+    _MODO_RUTA_MODOS = os.lstat(_RUTA_MODOS).st_mode
+except OSError:
+    _MODO_RUTA_MODOS = 0
+if not stat.S_ISREG(_MODO_RUTA_MODOS):
+    # Aún no existe p(): SystemExit escribe el mensaje en stderr, que
+    # ejecutar_ci.py junta con stdout, y sale con 1 (K5c).
+    raise SystemExit("PARADA: modos_montaje.py no existe o no es un fichero normal")
+_espec = importlib.util.spec_from_file_location("modos_montaje", _RUTA_MODOS)
+_modulo = importlib.util.module_from_spec(_espec)
+_espec.loader.exec_module(_modulo)
+fijar_modos = _modulo.fijar_modos
 PROYECTO = "canario_externo"
 SALIDA = pathlib.Path(tempfile.gettempdir()) / "verificacion_externo.txt"
 BASE = ["docker", "compose", "-p", PROYECTO, "-f", "docker-compose.yml"]
@@ -375,6 +400,9 @@ class Parada(Exception):
 
 
 def p(texto=""):
+    # Un salto de línea o un retorno de carro dentro de texto no puede crear
+    # otra línea en el log: el filtro del CI publica línea a línea (K5c).
+    texto = texto.replace("\r", "\\r").replace("\n", "\\n")
     print(texto, flush=True)
     lineas_salida.append(texto)
 
@@ -404,7 +432,12 @@ def sinc(texto):
 def negativo(nombre, cond, control_ok, detalle=""):
     """Prueba negativa con control: si el control falla, SIN CONCLUSION."""
     if not control_ok:
-        sinc(f"{nombre}: el control positivo fallo {detalle}".rstrip())
+        # El detalle va en una línea sangrada aparte, como en pasa(): el
+        # filtro del CI publica la línea SIN CONCLUSION y el detalle puede
+        # arrastrar la salida de una orden (tests/security/ejecutar_ci.py).
+        sinc(f"{nombre}: el control positivo fallo")
+        if detalle:
+            p(f"   {detalle}")
         return
     pasa(cond, nombre)
     if not cond and detalle:
@@ -414,7 +447,9 @@ def negativo(nombre, cond, control_ok, detalle=""):
 def inspeccionar(objeto, formato="{{json .}}"):
     r = ejecutar(["docker", "inspect", "--format", formato, objeto])
     if r.rc != 0:
-        raise Parada(f"docker inspect {objeto} fallo: {r.err.strip()[:200]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:200]!r}")
+        raise Parada(f"docker inspect {objeto} fallo")
     return json.loads(r.out)
 
 
@@ -432,10 +467,38 @@ def docker_run(*args, timeout=300, entrada=None):
 
 TEMPORAL = None
 IMAGEN = f"{PROYECTO}-broker"
+# Lo que genera CERTIFICADOS, escrito a mano: el oráculo de dueño de D14.
+GENERADOS = ("ajena.key", "ajena.pem", "ca_bateria.pem", "google.key", "google.pem")
+
+
+def usuario_anfitrion():
+    """D14 (plan v6 §5 y v8, decisión 2): en POSIX, el contenedor que prepara
+    los certificados corre con el uid y gid del anfitrión, así que lo que
+    escribe es del anfitrión y no hace falta ningún directorio en 777. En
+    Windows (la misma rama que C1) Docker Desktop presenta el montaje con sus
+    propios permisos y no se pasa --user."""
+    if os.name == "nt":
+        return []
+    return ["--user", f"{os.getuid()}:{os.getgid()}"]
+
+
+def comprobar_duenos(directorio, esperados):
+    """Oráculo de D14: lo que generó el contenedor son exactamente los ficheros
+    esperados (literal) y todos son del uid del anfitrión (stat, sin leerlos)."""
+    if os.name == "nt":
+        p("   D14: Windows, el dueno de los certificados lo fija Docker Desktop (sin comprobar)")
+        return
+    generados = tuple(sorted(e.name for e in directorio.iterdir()))
+    duenos = sorted({(directorio / nombre).stat().st_uid for nombre in generados})
+    pasa(generados == esperados and duenos == [os.getuid()],
+         f"preparacion: los certificados generados {list(generados)} son del uid del anfitrion (duenos {duenos})")
 
 
 def cliente(peticiones, ip=IP_API):
     """Peticiones al broker desde un contenedor de canje con la IP dada."""
+    # C1: modos del directorio temporal que se monta en /prueba (cliente.py y
+    # los ficheros de prueba).
+    fijar_modos([TEMPORAL])
     r = docker_run("--network", RED_CANJE, "--ip", ip, "-i", "--read-only", "--cap-drop", "ALL",
                    "--security-opt", "no-new-privileges:true",
                    "--mount", f"type=bind,src={TEMPORAL},dst=/prueba,readonly",
@@ -444,7 +507,9 @@ def cliente(peticiones, ip=IP_API):
     try:
         return json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        raise Parada(f"el cliente no devolvio resultado: {r.err.strip()[-400:]!r}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        raise Parada("el cliente no devolvio resultado") from None
 
 
 def autorizar(**cambios):
@@ -471,6 +536,9 @@ def falso(nombre_cert):
     esperado = {"client_id": CLIENT_ID, "client_secret": CLIENT_SECRET, "redirect_uri": REDIRECT,
                 "grant_type": "authorization_code", "code_verifier": VERIFIER, "nonce": NONCE, "sub": SUB,
                 "prefijo": PREFIJO_CODE, "client_id_aud": CLIENT_ID, "token_acceso": TOKEN_ACCESO}
+    # C1: modos del directorio temporal que se monta en /prueba (falso.py y
+    # los certificados de prueba).
+    fijar_modos([TEMPORAL])
     r = ejecutar(["docker", "run", "-d", "--name", nombre, "--network", RED_SALIDA,
                   "--network-alias", "oauth2.googleapis.com", "--read-only", "--cap-drop", "ALL",
                   "--security-opt", "no-new-privileges:true",
@@ -479,9 +547,12 @@ def falso(nombre_cert):
                   "--sysctl", "net.ipv4.ip_unprivileged_port_start=0",
                   "--mount", f"type=bind,src={TEMPORAL},dst=/prueba,readonly",
                   "--entrypoint", "python", IMAGEN, "-I", "/prueba/falso.py",
-                  f"/prueba/{nombre_cert}.pem", f"/prueba/{nombre_cert}.key", json.dumps(esperado)])
+                  f"/prueba/certificados/{nombre_cert}.pem", f"/prueba/certificados/{nombre_cert}.key",
+                  json.dumps(esperado)])
     if r.rc != 0:
-        raise Parada(f"no arranca el Google falso: {r.err.strip()[-300:]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-300:]!r}")
+        raise Parada("no arranca el Google falso")
     for _ in range(30):
         if "LISTO" in ejecutar(["docker", "logs", nombre]).out:
             return
@@ -501,19 +572,29 @@ def escribir_configuracion(client_id, client_secret):
 
 
 def recrear_broker():
+    # C1: modos de la CA de prueba que el override monta en el broker y de los
+    # dos secretos de Google que el override sustituye por ficheros temporales.
+    fijar_modos([TEMPORAL / "certificados" / "ca_bateria.pem", TEMPORAL / "client_id", TEMPORAL / "client_secret"])
     return dc("up", "-d", "--force-recreate", "--wait", "--wait-timeout", "60", "broker")
 
 
 # ---------------------------------------------------------------------------
 # Comprobaciones
 # ---------------------------------------------------------------------------
+def redes_de(servicios, nombre):
+    """Las redes de un servicio del compose, como conjunto de nombres."""
+    return set((servicios.get(nombre) or {}).get("networks") or {})
+
+
 def seccion_a():
     p("=== a) el compose real")
     r = dc("config", "--format", "json", override=False)
     try:
         config = json.loads(r.out)
     except ValueError:
-        raise Parada(f"docker compose config no devuelve JSON: {r.err.strip()[:300]}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:300]!r}")
+        raise Parada("docker compose config no devuelve JSON") from None
     servicios, redes = config["services"], config["networks"]
     broker = servicios["broker"]
     pasa(broker.get("entrypoint") == ENTRYPOINT_BROKER, f"a) entrypoint del broker ({broker.get('entrypoint')})")
@@ -535,11 +616,31 @@ def seccion_a():
     config_canje = [(c.get("subnet"), c.get("ip_range")) for c in (canje.get("ipam") or {}).get("config", [])]
     pasa(canje.get("internal") is True and config_canje == [(SUBRED_CANJE, RANGO_CANJE)],
          f"a) canje: interna, {SUBRED_CANJE} y rango automatico {RANGO_CANJE} ({canje.get('internal')}, {config_canje})")
-    pasa(not redes.get("salida", {}).get("internal"), "a) salida no es interna (la salida a internet del broker)")
+    pasa(not redes.get("salida", {}).get("internal"),
+         "a) salida no es interna (la salida a internet del broker y el cartero)")
+    # salida es del broker y del cartero: docs/threat-model.md, 6.3 (l.100, el
+    # cartero tiene salida a internet por salida, con el patrón del broker) y
+    # l.803 (límite asumido: el cartero puede conectar a cualquier sitio por
+    # salida). Cualquier otro servicio en salida tendría internet sin haberlo
+    # decidido, y la API, que guarda las claves, nunca puede estar.
     en_salida = sorted(n for n, s in servicios.items() if "salida" in (s.get("networks") or {}))
-    pasa(en_salida == ["broker"], f"a) en salida solo esta el broker ({en_salida})")
+    pasa(en_salida == ["broker", "cartero"], f"a) en salida solo estan el broker y el cartero ({en_salida})")
     pasa("broker" not in [n for n, s in servicios.items() if "app" in (s.get("networks") or {})],
          "a) el broker no esta en la red app")
+    # El cartero tiene salida a internet y la credencial SMTP: si estuviera
+    # también en app, canje o data, sería un puente entre internet y la API,
+    # el broker o la base de datos. Las tres con su nombre real del compose
+    # (docker-compose.yml, cartero: correo y salida).
+    # Control positivo: el mismo cálculo sobre un compose sintético con el
+    # cartero también en app tiene que dar FALLA en las dos comprobaciones que
+    # lo ven. Si no la da, las cuatro líneas del cartero son SIN CONCLUSION.
+    sintetico = {"cartero": {"networks": {"correo": {}, "salida": {}, "app": {}}}}
+    control_cartero = redes_de(sintetico, "cartero") != {"correo", "salida"} and "app" in redes_de(sintetico, "cartero")
+    redes_cartero = redes_de(servicios, "cartero")
+    negativo('a) redes del cartero: exactamente {"correo", "salida"}', redes_cartero == {"correo", "salida"},
+             control_cartero, f"redes del cartero: {sorted(redes_cartero)!r}")
+    for red in ("app", "canje", "data"):
+        negativo(f"a) el cartero no esta en la red {red}", red not in redes_cartero, control_cartero)
     # La API es la única otra pieza de canje, con la IP a la que atiende el
     # broker: si la tuviera otra, el broker serviría a quien no debe.
     en_canje = sorted(n for n, s in servicios.items() if "canje" in (s.get("networks") or {}))
@@ -551,7 +652,9 @@ def seccion_a():
     try:
         prueba = json.loads(r.out)
     except ValueError:
-        raise Parada(f"docker compose config con el override no devuelve JSON: {r.err.strip()[:300]}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:300]!r}")
+        raise Parada("docker compose config con el override no devuelve JSON") from None
     montaje = [v.get("target") for v in prueba["services"]["broker"].get("volumes", [])]
     pasa(montaje == ["/usr/lib/ssl/cert.pem"] and prueba["networks"]["salida"].get("internal") is True,
          f"a) control: el override monta la CA de prueba y deja salida interna ({montaje})")
@@ -561,18 +664,31 @@ def preparar():
     p("=== preparacion: imagen, certificados, broker y Google falso")
     r = dc("build", "broker")
     if r.rc != 0:
-        raise Parada(f"no se construye la imagen del broker: {r.todo.strip()[-500:]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.todo.strip()[-500:]!r}")
+        raise Parada("no se construye la imagen del broker")
     (TEMPORAL / "certificados.py").write_text(CERTIFICADOS, encoding="utf-8", newline="\n")
-    r = docker_run("--network", "none", "--read-only", "--cap-drop", "ALL",
-                   "--mount", f"type=bind,src={TEMPORAL},dst=/salida",
-                   "--entrypoint", "python", IMAGEN, "-I", "/salida/certificados.py", "/salida")
+    # C1: modos del guion (montado de solo lectura) y del subdirectorio propio
+    # de los certificados, el único que el contenedor puede escribir (D14).
+    fijar_modos([TEMPORAL / "certificados.py", TEMPORAL / "certificados"])
+    r = docker_run("--network", "none", "--read-only", "--cap-drop", "ALL", *usuario_anfitrion(),
+                   "--mount", f"type=bind,src={TEMPORAL / 'certificados.py'},dst=/guion/certificados.py,readonly",
+                   "--mount", f"type=bind,src={TEMPORAL / 'certificados'},dst=/salida",
+                   "--entrypoint", "python", IMAGEN, "-I", "/guion/certificados.py", "/salida")
     if "CERTIFICADOS" not in r.out:
-        raise Parada(f"no se generan los certificados de prueba: {r.err.strip()[-400:]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        raise Parada("no se generan los certificados de prueba")
+    comprobar_duenos(TEMPORAL / "certificados", GENERADOS)
     escribir_configuracion(CLIENT_ID, CLIENT_SECRET)
     r = recrear_broker()
     p(f"up del broker configurado -> codigo {r.rc}")
     if r.rc != 0:
-        raise Parada(f"no arranca el broker: {r.todo.strip()[-500:]} {logs_broker()[-500:]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.todo.strip()[-500:]!r}")
+        # El log del broker tampoco va en la PARADA, que el filtro publica (K5a).
+        p(f"   {logs_broker()[-500:]!r}")
+        raise Parada("no arranca el broker")
     falso("google")
 
 
@@ -621,7 +737,13 @@ def seccion_d():
     p("=== d) URL de autorizacion")
     r = cliente([autorizar()])[0]
     url = json.loads(r.get("cuerpo", "{}")).get("url") if r.get("estado") == 200 else None
-    pasa(url == URL_AUTORIZACION, f"d) la URL de autorizacion es la exacta ({url})")
+    # Sin la URL en la etiqueta: lleva state, code_challenge y nonce de 43
+    # caracteres (base64url), y la regla de forma del filtro del CI bloquearía
+    # la batería entera (falso positivo: son sintéticos). Si no cuadra, el
+    # valor va en una línea sangrada con !r, que el filtro no publica.
+    pasa(url == URL_AUTORIZACION, "d) la URL de autorizacion es la exacta")
+    if url != URL_AUTORIZACION:
+        p(f"   url: {url!r}")
     if url:
         consulta = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
         pasa(consulta.get("scope") == "openid" and consulta.get("code_challenge_method") == "S256"
@@ -741,9 +863,15 @@ def seccion_j():
     # Control del caso a medias: con la misma orden, el broker sí arranca.
     arranca_sin_configurar = r.rc == 0
     if r.rc != 0:
-        sinc(f"j) el broker sin configurar no arranca: {logs_broker()[-400:]!r}")
+        sinc("j) el broker sin configurar no arranca")
+        # El log, con !r, en una línea sangrada que el filtro no publica (K5a).
+        p(f"   {logs_broker()[-400:]!r}")
     else:
         lista, aut = cliente([{"metodo": "GET", "ruta": "/proveedores"}, autorizar()])
+        # Límite declarado de K5 (plan v9): el diccionario entero de la respuesta
+        # en la línea PASA no se detecta por AST (no es una forma, es una
+        # variable). Lo cubren los detectores exacto y de forma de ejecutar_ci.py;
+        # la causa raíz es la condición C de la siguiente oleada.
         pasa(lista.get("cuerpo") == '{"proveedores":[]}', f"j) sin configurar, /proveedores vacio ({lista})")
         pasa(aut.get("estado") == 404 and aut.get("cuerpo") == CUERPO_NO_CONFIGURADO,
              f"j) sin configurar, autorizar da 404 ({aut})")
@@ -793,7 +921,7 @@ def escribir_auxiliares():
         "  broker:\n"
         "    volumes:\n"
         "      - type: bind\n"
-        f"        source: \"{raiz}/ca_bateria.pem\"\n"
+        f"        source: \"{raiz}/certificados/ca_bateria.pem\"\n"
         "        target: /usr/lib/ssl/cert.pem\n"
         "        read_only: true\n"
         "networks:\n"
@@ -807,7 +935,11 @@ def escribir_auxiliares():
         encoding="utf-8", newline="\n")
     # El override necesita que existan antes de cualquier config o up.
     escribir_configuracion(CLIENT_ID, CLIENT_SECRET)
-    (TEMPORAL / "ca_bateria.pem").write_bytes(b"")
+    # Los certificados van a su propio subdirectorio (D14); la CA vacía solo
+    # existe para que el override valide antes de preparar(), que la
+    # sobrescribe con el uid del anfitrión.
+    (TEMPORAL / "certificados").mkdir()
+    (TEMPORAL / "certificados" / "ca_bateria.pem").write_bytes(b"")
 
 
 def terminar():
@@ -890,7 +1022,9 @@ def main():
     escribir_auxiliares()
     r = dc("config", "--quiet")
     if r.rc != 0:
-        p(f"PARADA: docker compose config falla (genere los secretos con scripts/generar_secretos.py): {r.err.strip()[:300]}")
+        p("PARADA: docker compose config falla (genere los secretos con scripts/generar_secretos.py)")
+        # La salida de la orden va aparte, sangrada y con !r: el filtro del CI no la publica (K5).
+        p(f"   {r.err.strip()[:300]!r}")
         shutil.rmtree(TEMPORAL, ignore_errors=True)
         terminar_con_parada()
     parada = None
@@ -905,7 +1039,10 @@ def main():
         p(f"PARADA: {parada}")
     except Exception:  # noqa: BLE001 - error inesperado del propio test: se informa y se limpia
         parada = "error inesperado en el test"
-        p("ERROR INESPERADO:\n" + traceback.format_exc())
+        # La cabecera sola, para que el filtro la publique; la traza, con !r
+        # y sangrada en otra línea que no se publica (K5c).
+        p("ERROR INESPERADO:")
+        p(f"   {traceback.format_exc()!r}")
     finally:
         ejecutar(["docker", "rm", "-f", f"{PROYECTO}_google"])
         if parada is not None:

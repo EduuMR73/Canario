@@ -1,0 +1,124 @@
+=== commit: 11d8ab3a75a3f65df5fe0c187e9096b628457bf6
+   git status --porcelain vacio al arrancar; sin ignorados en app/ ni ficheros ocultos a git status
+=== CPU: nucleos de la VM: [[0, 1], [2, 3], [4, 5], [6, 7], [8, 9], [10, 11], [12, 13], [14, 15]]; Canario en [2, 4] (nucleos [[2, 3], [4, 5]]); k6 en [6, 8, 10, 12]
+   PostgreSQL con log_checkpoints=on y log_autovacuum_min_duration=0 (solo en el override de estres): cambia el logging del sistema medido; sus lineas entran en la tabla por ventana
+=== l6: tasas None; tiempo estimado (peor caso) 100.0 min la repeticion 1 y 100.0 min las siguientes, 5.1 h en total
+   commit del repo: 11d8ab3a75a3f65df5fe0c187e9096b628457bf6
+   el override de Caddy coincide con compose.produccion.yaml (command y networks.edge.internal)
+=== arranque de la pila (api, caddy)
+up -d --build --wait api caddy -> codigo 0
+PASA  la API usa los limites esperados y el log lo dice con la linea entera ('INFO canario.arranque: LIMITES (por defecto): acceso=10/300 cuenta=60/60 denuncia=10/3600 destinatario=3/900 destinatario_dia=10/86400 mensajes=30/3600 otras=60/60 registro=10/3600 seguimiento=60/60')
+PASA  la API recien arrancada tiene RestartCount 0 (vale '0')
+PASA  todos los contenedores de Canario estan en el cpuset 2,4 ({'api': '2,4', 'caddy': '2,4', 'postgres': '2,4', 'redis': '2,4'})
+   repeticion 1: imagenes de referencia, api sha256:ddbdcf591d241be7f878ff602ed2a108907eca17322544305ae20d8e900fbe7c y caddy sha256:ad172aa87a06ec52c42e53d712f129993b11e74f9b524dfd5e233047c7bff4de
+PASA  PostgreSQL arranca con log_checkpoints=on log_autovacuum_min_duration=0 (docker inspect, Args)
+=== control positivo inicial
+   PASA  limites del cgroup del control {'memory.max': '67108864', 'memory.swap.max': '67108864'}, esperados ('67108864', '67108864')
+   PASA  11 muestras crecientes en la primera encarnacion (minimo 5)
+   PASA  swap.current maximo 65740800 B (debe ser mayor que 0)
+   PASA  2 die con codigo 137 (esperados 2)
+   PASA  2 start (esperados 2: el inicial y el reinicio)
+   PASA  2 encarnaciones de cgroup (minimo 2)
+   PASA  la segunda encarnacion tiene inode nuevo y los contadores a 0
+   PASA  el contador oom del cgroup padre sube 2 veces durante el control (minimo 2). Informacion, no oraculo: oom_kill del hijo visto por encarnacion [False, False]; 2 eventos oom de Docker
+   lector canario_estres_lector_2: cgroups {'api': ['/sys/fs/cgroup/docker/f3e59170554810123b8057c9f011a240ecfcb93eb05b56181850a135a40f8d28'], 'caddy': ['/sys/fs/cgroup/docker/aae9d07bce6e6b8fad789f0bb3dc552854ecebd30d6046a970cb20eada8be8f7'], 'postgres': ['/sys/fs/cgroup/docker/462537d970f36e28a087067b10568e3d83d3cbd191cf5018dd1868da0ad2fc7b'], 'redis': ['/sys/fs/cgroup/docker/7a78b471db9215aab85bd5f5fd5c2753d8d4a8b7df35b1bfdb289bd5eca69d5b']}; limites de la API {'memory.max': '268435456', 'memory.swap.max': '268435456'}
+   memoria base de la API: 52.9 MiB (anon + swap - swapcached)
+=== controles de configuracion, repeticion 1
+   PASA           sin 421: el Host de produccion llega a la API (405)
+   PASA           403 desde 10.88.1.3: 403 con el cuerpo literal de handle_errors
+   espera de 30 s a la ventana siguiente (60 s)
+   PASA           trusted_proxies_strict: 60 aceptadas, 10 429 para 198.19.255.254 y la 71.a cuenta para la otra IP: strict lee de derecha a izquierda
+=== L6, fase 1 (vigia y relleno): memoria estimada de k6 3228 MiB de 4096 MiB
+   fase 1: codigo 108 con 1 lineas RELLENO_PARADO (cuenta la primera, T_RP = 1796663467.785; desfase de la ultima 0.000 s); la fase 2 se lanza
+=== L6, fase 2 (solo el vigia, 743 s, sin controles de configuracion)
+   fase 2: codigo 0
+=== analisis de L6, repeticion 1
+   instrumento de la fase 1: k6.csv presente
+   conciliacion de las lineas OOM (informacion): lineas OOM 2440; F1 - T_RP = 0.682; C1 2108 (con 503 2108, con estado 0 0, sin pareja 0); C2 301 (con 503 301, con estado 0 0, sin pareja 0); C3 301; C4a 0 (con 503 0, con estado 0 0, sin pareja 0); C4b 0 (con 503 0, con estado 0 0, sin pareja 0); C4c 0; C5 31 (con 503 31, con estado 0 0, sin pareja 0); C5b 0 (con 503 0, con estado 0 0, sin pareja 0); tras la fase 2 0; RELLENO_PARADO 1
+   primera linea OOM: EVENTO limitador_no_disponible: OutOfMemoryError causa=otra espera=<0.25
+   otras lineas del limitador (informacion): {'EVENTO limitador_no_disponible: ExecAbortError causa=otra espera=<0.25': 1}
+   relleno: 531724 peticiones, estados {422: 529323, 503: 2401}; claves (422 antes de la primera linea OOM) 529323; bytes por clave 126.8 (maxmemory 67108864); primera linea OOM a los 3528.7 s del inicio
+   CPU de k6 sumada por instante (J1): maxima 49 % (umbral 320 %)
+down -v entre repeticiones -> codigo 0
+=== arranque de la pila (api, caddy)
+up -d --no-build --wait api caddy -> codigo 0
+PASA  la API usa los limites esperados y el log lo dice con la linea entera ('INFO canario.arranque: LIMITES (por defecto): acceso=10/300 cuenta=60/60 denuncia=10/3600 destinatario=3/900 destinatario_dia=10/86400 mensajes=30/3600 otras=60/60 registro=10/3600 seguimiento=60/60')
+PASA  la API recien arrancada tiene RestartCount 0 (vale '0')
+PASA  todos los contenedores de Canario estan en el cpuset 2,4 ({'api': '2,4', 'caddy': '2,4', 'postgres': '2,4', 'redis': '2,4'})
+PASA  repeticion 2: misma imagen que la repeticion 1 en api (sha256:ddbdcf591d241be7f878ff602ed2a108907eca17322544305ae20d8e900fbe7c) y caddy (sha256:ad172aa87a06ec52c42e53d712f129993b11e74f9b524dfd5e233047c7bff4de)
+PASA  PostgreSQL arranca con log_checkpoints=on log_autovacuum_min_duration=0 (docker inspect, Args)
+   lector canario_estres_lector_3: cgroups {'api': ['/sys/fs/cgroup/docker/e94e32b2263a144bb6d6ca7054638334d087b629dc966ab6de1c580db1f9ab8f'], 'caddy': ['/sys/fs/cgroup/docker/f4b4fe7fc0522e4010c648187d137381a6544abe3610a2eeec41fe6d8ff2cd9d'], 'postgres': ['/sys/fs/cgroup/docker/69b5d27bf3ad302d74a3ed3a43bdd9b34deecf12817c40ad3c0b728f21976267'], 'redis': ['/sys/fs/cgroup/docker/65ee8a6508b31076a628dd45d37454e020a115b32b8eb03a2983aabfb8f6136b']}; limites de la API {'memory.max': '268435456', 'memory.swap.max': '268435456'}
+   memoria base de la API: 52.9 MiB (anon + swap - swapcached)
+=== controles de configuracion, repeticion 2
+   PASA           sin 421: el Host de produccion llega a la API (405)
+   PASA           403 desde 10.88.1.3: 403 con el cuerpo literal de handle_errors
+   espera de 61 s a la ventana siguiente (60 s)
+   PASA           trusted_proxies_strict: 60 aceptadas, 10 429 para 198.19.255.254 y la 71.a cuenta para la otra IP: strict lee de derecha a izquierda
+=== L6, fase 1 (vigia y relleno): memoria estimada de k6 3228 MiB de 4096 MiB
+   fase 1: codigo 108 con 1 lineas RELLENO_PARADO (cuenta la primera, T_RP = 1796667966.388; desfase de la ultima 0.000 s); la fase 2 se lanza
+=== L6, fase 2 (solo el vigia, 745 s, sin controles de configuracion)
+   fase 2: codigo 0
+=== analisis de L6, repeticion 2
+   instrumento de la fase 1: k6.csv presente
+   conciliacion de las lineas OOM (informacion): lineas OOM 2438; F1 - T_RP = 0.722; C1 2107 (con 503 2107, con estado 0 0, sin pareja 0); C2 301 (con 503 301, con estado 0 0, sin pareja 0); C3 301; C4a 0 (con 503 0, con estado 0 0, sin pareja 0); C4b 0 (con 503 0, con estado 0 0, sin pareja 0); C4c 0; C5 30 (con 503 30, con estado 0 0, sin pareja 0); C5b 0 (con 503 0, con estado 0 0, sin pareja 0); tras la fase 2 0; RELLENO_PARADO 1
+   primera linea OOM: EVENTO limitador_no_disponible: OutOfMemoryError causa=otra espera=<0.25
+   otras lineas del limitador (informacion): {'EVENTO limitador_no_disponible: ExecAbortError causa=otra espera=<0.25': 1}
+   relleno: 531489 peticiones, estados {422: 529088, 503: 2401}; claves (422 antes de la primera linea OOM) 529088; bytes por clave 126.8 (maxmemory 67108864); primera linea OOM a los 3527.0 s del inicio
+   CPU de k6 sumada por instante (J1): maxima 68 % (umbral 320 %)
+down -v entre repeticiones -> codigo 0
+=== arranque de la pila (api, caddy)
+up -d --no-build --wait api caddy -> codigo 0
+PASA  la API usa los limites esperados y el log lo dice con la linea entera ('INFO canario.arranque: LIMITES (por defecto): acceso=10/300 cuenta=60/60 denuncia=10/3600 destinatario=3/900 destinatario_dia=10/86400 mensajes=30/3600 otras=60/60 registro=10/3600 seguimiento=60/60')
+PASA  la API recien arrancada tiene RestartCount 0 (vale '0')
+PASA  todos los contenedores de Canario estan en el cpuset 2,4 ({'api': '2,4', 'caddy': '2,4', 'postgres': '2,4', 'redis': '2,4'})
+PASA  repeticion 3: misma imagen que la repeticion 1 en api (sha256:ddbdcf591d241be7f878ff602ed2a108907eca17322544305ae20d8e900fbe7c) y caddy (sha256:ad172aa87a06ec52c42e53d712f129993b11e74f9b524dfd5e233047c7bff4de)
+PASA  PostgreSQL arranca con log_checkpoints=on log_autovacuum_min_duration=0 (docker inspect, Args)
+   lector canario_estres_lector_4: cgroups {'api': ['/sys/fs/cgroup/docker/66f4426625153655f7fc0e82d1a7cac92f5634822d6c06c543fa5c8d1067ed12'], 'caddy': ['/sys/fs/cgroup/docker/103f184056384534f8342edc619d696920dabd93af0ecb19308f2f85323221be'], 'postgres': ['/sys/fs/cgroup/docker/d8345dd8d8f39c8797b3fbe7b4136a532bd3ee510cafdba7c89c6e259773a7ff'], 'redis': ['/sys/fs/cgroup/docker/b6c106bdc2d31b43763e12c84bb561191e4471f37a266b0235d3e3d2c5565454']}; limites de la API {'memory.max': '268435456', 'memory.swap.max': '268435456'}
+   memoria base de la API: 52.9 MiB (anon + swap - swapcached)
+=== controles de configuracion, repeticion 3
+   PASA           sin 421: el Host de produccion llega a la API (405)
+   PASA           403 desde 10.88.1.3: 403 con el cuerpo literal de handle_errors
+   espera de 61 s a la ventana siguiente (60 s)
+   PASA           trusted_proxies_strict: 60 aceptadas, 10 429 para 198.19.255.254 y la 71.a cuenta para la otra IP: strict lee de derecha a izquierda
+=== L6, fase 1 (vigia y relleno): memoria estimada de k6 3228 MiB de 4096 MiB
+   fase 1: codigo 108 con 1 lineas RELLENO_PARADO (cuenta la primera, T_RP = 1796672467.695; desfase de la ultima 0.000 s); la fase 2 se lanza
+=== L6, fase 2 (solo el vigia, 743 s, sin controles de configuracion)
+   fase 2: codigo 0
+=== analisis de L6, repeticion 3
+   instrumento de la fase 1: k6.csv presente
+   conciliacion de las lineas OOM (informacion): lineas OOM 2437; F1 - T_RP = 0.648; C1 2108 (con 503 2108, con estado 0 0, sin pareja 0); C2 301 (con 503 301, con estado 0 0, sin pareja 0); C3 301; C4a 0 (con 503 0, con estado 0 0, sin pareja 0); C4b 0 (con 503 0, con estado 0 0, sin pareja 0); C4c 0; C5 28 (con 503 28, con estado 0 0, sin pareja 0); C5b 0 (con 503 0, con estado 0 0, sin pareja 0); tras la fase 2 0; RELLENO_PARADO 1
+   primera linea OOM: EVENTO limitador_no_disponible: OutOfMemoryError causa=otra espera=<0.25
+   otras lineas del limitador (informacion): {'EVENTO limitador_no_disponible: ExecAbortError causa=otra espera=<0.25': 2}
+   relleno: 531695 peticiones, estados {422: 529294, 503: 2401}; claves (422 antes de la primera linea OOM) 529294; bytes por clave 126.8 (maxmemory 67108864); primera linea OOM a los 3528.5 s del inicio
+   CPU de k6 sumada por instante (J1): maxima 41 % (umbral 320 %)
+=== control positivo final
+   PASA  limites del cgroup del control {'memory.max': '67108864', 'memory.swap.max': '67108864'}, esperados ('67108864', '67108864')
+   PASA  13 muestras crecientes en la primera encarnacion (minimo 5)
+   PASA  swap.current maximo 63795200 B (debe ser mayor que 0)
+   PASA  2 die con codigo 137 (esperados 2)
+   PASA  2 start (esperados 2: el inicial y el reinicio)
+   PASA  2 encarnaciones de cgroup (minimo 2)
+   PASA  la segunda encarnacion tiene inode nuevo y los contadores a 0
+   PASA  el contador oom del cgroup padre sube 2 veces durante el control (minimo 2). Informacion, no oraculo: oom_kill del hijo visto por encarnacion [False, False]; 2 eventos oom de Docker
+   anti-fuga: PASA: ningun valor sembrado en los ficheros guardados
+   repeticion 1, l6: PASA
+   repeticion 1, salud_l6 (informacion, no cambia l6): /salud 200 en 4349 de 4349 sondas; hueco sin sondas entre fases de 2.5 s
+   repeticion 1, h5 (informacion): CONFIRMADA: llenado a los 3529 s y R = 3614.2 s
+   repeticion 1, ventana UTC: 16:11:02 a 17:23:34
+   repeticion 2, l6: PASA
+   repeticion 2, salud_l6 (informacion, no cambia l6): /salud 200 en 4349 de 4349 sondas; hueco sin sondas entre fases de 2.8 s
+   repeticion 2, h5 (informacion): CONFIRMADA: llenado a los 3527 s y R = 3606.9 s
+   repeticion 2, ventana UTC: 17:26:02 a 18:38:35
+   repeticion 3, l6: PASA
+   repeticion 3, salud_l6 (informacion, no cambia l6): /salud 200 en 4349 de 4349 sondas; hueco sin sondas entre fases de 2.4 s
+   repeticion 3, h5 (informacion): CONFIRMADA: llenado a los 3528 s y R = 3609.9 s
+   repeticion 3, ventana UTC: 18:41:02 a 19:53:34
+PASA  l6: PASA (3 de 3 repeticiones, J1)
+   resultados: C:\Users\ASUS\AppData\Local\Temp\canario_estres_salida_orp27e43\resultados.json
+=== limpieza
+down -v --rmi local -> codigo 0
+PASA  ningun contenedor, red, volumen ni imagen con prefijo canario_estres
+PASA  la prueba no ha modificado el repo (git status igual al del arranque)
+PASA  el commit no cambia durante la prueba (11d8ab3a75a3f65df5fe0c187e9096b628457bf6)
+Salida (CSV y panel de k6, logs, docker stats, resultados): C:\Users\ASUS\AppData\Local\Temp\canario_estres_salida_orp27e43
+RESULTADO GLOBAL: OK

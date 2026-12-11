@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Batería de las pruebas unitarias (tests/unit/): la lógica pura de app/ sin
 base de datos, sin Redis y sin red.
 
@@ -36,15 +35,39 @@ código de salida es 0 solo si el resultado global es OK.
 
 Solo usa la biblioteca estándar.
 """
+import importlib.util
+import os
 import pathlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import traceback
 
 RAIZ = pathlib.Path.cwd()
+
+# C1: fija y comprueba con stat los modos de lo que se monta en los
+# contenedores (tests/security/modos_montaje.py). Se carga desde la ruta de
+# este mismo fichero, y no con un import normal, para que funcione también con
+# python -I (que no añade el directorio del script a sys.path) y no dependa del
+# directorio actual. Se enlaza por atributo, no por import. Si la ruta es un
+# enlace simbólico o no es un fichero normal, se para: se ejecutaría código de
+# otro sitio.
+_RUTA_MODOS = pathlib.Path(__file__).resolve().parent / "modos_montaje.py"
+try:
+    _MODO_RUTA_MODOS = os.lstat(_RUTA_MODOS).st_mode
+except OSError:
+    _MODO_RUTA_MODOS = 0
+if not stat.S_ISREG(_MODO_RUTA_MODOS):
+    # Aún no existe p(): SystemExit escribe el mensaje en stderr, que
+    # ejecutar_ci.py junta con stdout, y sale con 1 (K5c).
+    raise SystemExit("PARADA: modos_montaje.py no existe o no es un fichero normal")
+_espec = importlib.util.spec_from_file_location("modos_montaje", _RUTA_MODOS)
+_modulo = importlib.util.module_from_spec(_espec)
+_espec.loader.exec_module(_modulo)
+fijar_modos = _modulo.fijar_modos
 PROYECTO = "canario_unitarios"
 IMAGEN = f"{PROYECTO}-api:prueba"
 SALIDA = pathlib.Path(tempfile.gettempdir()) / "verificacion_unitarios.txt"
@@ -76,6 +99,7 @@ PRUEBAS_POR_FICHERO = {
     "test_limitador": 36,
     "test_login": 8,
     "test_login_externo": 27,
+    "test_mamparo": 15,
     "test_personal": 8,
     "test_proveedores_externos": 18,
     "test_rutas_externo": 20,
@@ -89,7 +113,7 @@ PRUEBAS_POR_FICHERO = {
 # pruebas que llegan a un hash lo crean con personal.iniciar_ejecutor_hashes
 # y lo instalan con mock.patch.object sobre personal._ejecutor (test_login y
 # test_login_externo.LoQueRevocaLosVinculos.test_cambio_de_contrasena).
-TOTAL_PRUEBAS = 391
+TOTAL_PRUEBAS = 406
 SALIDA_SIN_PRUEBAS = 5  # unittest de Python 3.12: "NO TESTS RAN"
 
 B = chr(92)  # barra invertida, para escribir el texto exacto del fuente sin escapes
@@ -487,7 +511,27 @@ MUTANTES = [
      "        return verificacion.result(timeout=ESPERA_HASH)\n",
      "test_ejecutor_hashes.ResultadoSinPlazo.test_sin_plazo_y_la_tercera_satura_sin_encolarse",
      "result con plazo: el llamante suelta el hueco con su hash en marcha y un tercero se encola"),
+    # X (oleada 1c, §3.5): sin el return del except, un error con un
+    # __class__ que lanza saldría como "conexion". El texto lleva la línea del
+    # except porque 'return "otra"' aparece dos veces en _causa.
+    ("limitador.py",
+     '    except Exception:  # noqa: BLE001 - nunca lanza: ver la cabecera de la función\n        return "otra"\n',
+     '    except Exception:  # noqa: BLE001 - nunca lanza: ver la cabecera de la función\n        return "conexion"\n',
+     "test_limitador.CausaDelError.test_robustez_nunca_lanza",
+     "_causa devuelve conexion cuando el error lanza"),
 ]
+# Mutante X (oleada 1c, §3.5 y P-2): el control de test_limitador.py:450 (el
+# objeto raro SÍ lanza en un isinstance directo) vive en la misma prueba que el
+# subcaso que tumba el mutante, así que "la prueba falla" no basta: se lee la
+# salida. Tiene que haber exactamente un fallo, el del subcaso
+# [__class__ que lanza] con 'conexion' != 'otra'; si sale el mensaje del
+# control, el mutante no mide nada y es SIN CONCLUSION. Literales escritos a
+# mano: (rompe del mutante) -> (textos que tienen que salir, texto del control).
+SALIDA_MUTANTE = {
+    "_causa devuelve conexion cuando el error lanza": (
+        ("[__class__ que lanza]", "'conexion' != 'otra'"),
+        "SIN CONCLUSION: el objeto raro no lanza en isinstance"),
+}
 
 PRUEBA_QUE_FALLA = '''import unittest
 
@@ -514,6 +558,9 @@ class Parada(Exception):
 
 
 def p(texto=""):
+    # Un salto de línea o un retorno de carro dentro de texto no puede crear
+    # otra línea en el log: el filtro del CI publica línea a línea (K5c).
+    texto = texto.replace("\r", "\\r").replace("\n", "\\n")
     print(texto, flush=True)
     lineas_salida.append(texto)
 
@@ -538,7 +585,12 @@ def sinc(texto):
 def negativo(nombre, cond, control_ok, detalle=""):
     """Prueba negativa con control: si el control falla, SIN CONCLUSION."""
     if not control_ok:
-        sinc(f"{nombre}: el control positivo fallo {detalle}".rstrip())
+        # El detalle va en una línea sangrada aparte, como en pasa(): el
+        # filtro del CI publica la línea SIN CONCLUSION y el detalle puede
+        # arrastrar la salida de una orden (tests/security/ejecutar_ci.py).
+        sinc(f"{nombre}: el control positivo fallo")
+        if detalle:
+            p(f"   {detalle}")
         return
     pasa(cond, nombre)
     if not cond and detalle:
@@ -554,6 +606,9 @@ def unittest_en_imagen(pruebas, app=None):
     if app is not None:
         orden += ["--mount", f"type=bind,src={app},dst=/srv/app,readonly"]
     orden += ["--entrypoint", "python", IMAGEN, "-m", "unittest", "discover", "-s", "/pruebas", "-t", "/pruebas", "-v"]
+    # C1: modos de las pruebas y, si se pasa, de la copia de app/ que se monta
+    # (las copias mutantes se escriben justo antes, así que va en cada montaje).
+    fijar_modos([pruebas, *([app] if app is not None else [])])
     return ejecutar(orden)
 
 
@@ -599,7 +654,10 @@ def seccion_b():
     if r.rc != 0:
         for nombre in sorted(pruebas_falladas(r.err)):
             p(f"   falla: {nombre}")
-        p("   " + "\n   ".join(r.err.strip().splitlines()[-40:]))
+        # Cada línea con !r y sangrada: la salida no puede formar una línea
+        # que el filtro del CI publique (K5b).
+        for linea in r.err.strip().splitlines()[-40:]:
+            p(f"   {linea!r}")
     pasa(f"Ran {TOTAL_PRUEBAS} tests" in r.err, f"b) se ejecutan exactamente {TOTAL_PRUEBAS} pruebas")
     pasa(cuentas == PRUEBAS_POR_FICHERO, "b) cada fichero ejecuta su numero exacto de pruebas")
     if cuentas != PRUEBAS_POR_FICHERO:
@@ -629,7 +687,12 @@ def seccion_c(temporal, base_ok):
     pasa(control_rota, f"c) control: una copia que no se puede importar falla (codigo {r_rota.rc})")
     controles = base_ok and control_sana and control_rota
     for i, (nombre, viejo, nuevo, prueba, rompe) in enumerate(MUTANTES, 1):
-        etiqueta = f"c) mutante {i} ({nombre}: {rompe}) lo detecta {prueba}"
+        # El nombre de la prueba no va en la etiqueta: es un identificador
+        # largo con forma de base64url (43 o más de [A-Za-z0-9_-]) y la regla
+        # de forma del filtro del CI bloquearía la batería entera. Va en una
+        # línea sangrada con !r, que el filtro no publica.
+        etiqueta = f"c) mutante {i} ({nombre}: {rompe}) lo detecta su prueba"
+        p(f"   prueba del mutante {i}: {prueba!r}")
         app = copia_de_app(temporal, f"mutante_{i}")
         ruta = app / nombre
         texto = ruta.read_bytes().decode("utf-8")
@@ -640,7 +703,15 @@ def seccion_c(temporal, base_ok):
         ruta.write_bytes(texto.replace(viejo, nuevo).encode("utf-8"))
         r = unittest_en_imagen(pruebas, app)
         falladas = pruebas_falladas(r.err)
-        negativo(etiqueta, r.rc == 1 and prueba in falladas, controles,
+        salida_ok = True
+        if rompe in SALIDA_MUTANTE:
+            presentes, control = SALIDA_MUTANTE[rompe]
+            if controles and control in r.err:
+                sinc(f"{etiqueta}: el control de la prueba falla en la copia mutada")
+                continue
+            salida_ok = (len(re.findall(r"^(?:FAIL|ERROR): ", r.err, re.MULTILINE)) == 1
+                         and all(texto_exigido in r.err for texto_exigido in presentes))
+        negativo(etiqueta, r.rc == 1 and prueba in falladas and salida_ok, controles,
                  f"codigo {r.rc}, fallan {sorted(falladas)}")
 
 
@@ -709,7 +780,9 @@ def main():
     try:
         r = ejecutar(["docker", "build", "-q", "-t", IMAGEN, "."])
         if r.rc != 0:
-            raise Parada(f"no se puede construir la imagen de la API: {r.err.strip()[-300:]}")
+            # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+            p(f"   {r.err.strip()[-300:]!r}")
+            raise Parada("no se puede construir la imagen de la API")
         seccion_a(temporal)
         base_ok = seccion_b()
         seccion_c(temporal, base_ok)
@@ -718,7 +791,10 @@ def main():
         p(f"PARADA: {parada}")
     except Exception:  # noqa: BLE001 - error inesperado del propio test: se informa y se limpia
         parada = "error inesperado en el test"
-        p("ERROR INESPERADO:\n" + traceback.format_exc())
+        # La cabecera sola, para que el filtro la publique; la traza, con !r
+        # y sangrada en otra línea que no se publica (K5c).
+        p("ERROR INESPERADO:")
+        p(f"   {traceback.format_exc()!r}")
     finally:
         seccion_s(estado_git_arranque)
         shutil.rmtree(temporal, ignore_errors=True)

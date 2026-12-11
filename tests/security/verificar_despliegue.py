@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Batería de pruebas de seguridad del despliegue de producción: Canario
 detrás del Traefik de Dokploy (compose.produccion.yaml,
 proxy/Caddyfile.produccion y despliegue/traefik/canario.yml; docs/operacion.md
@@ -67,10 +66,12 @@ sistema. El código de salida es 0 solo si el resultado global es OK.
 Solo usa la biblioteca estándar.
 """
 import base64
+import importlib.util
 import json
 import os
 import pathlib
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -78,6 +79,27 @@ import time
 import traceback
 
 RAIZ = pathlib.Path.cwd()
+
+# C1: fija y comprueba con stat los modos de lo que se monta en los
+# contenedores (tests/security/modos_montaje.py). Se carga desde la ruta de
+# este mismo fichero, y no con un import normal, para que funcione también con
+# python -I (que no añade el directorio del script a sys.path) y no dependa del
+# directorio actual. Se enlaza por atributo, no por import. Si la ruta es un
+# enlace simbólico o no es un fichero normal, se para: se ejecutaría código de
+# otro sitio.
+_RUTA_MODOS = pathlib.Path(__file__).resolve().parent / "modos_montaje.py"
+try:
+    _MODO_RUTA_MODOS = os.lstat(_RUTA_MODOS).st_mode
+except OSError:
+    _MODO_RUTA_MODOS = 0
+if not stat.S_ISREG(_MODO_RUTA_MODOS):
+    # Aún no existe p(): SystemExit escribe el mensaje en stderr, que
+    # ejecutar_ci.py junta con stdout, y sale con 1 (K5c).
+    raise SystemExit("PARADA: modos_montaje.py no existe o no es un fichero normal")
+_espec = importlib.util.spec_from_file_location("modos_montaje", _RUTA_MODOS)
+_modulo = importlib.util.module_from_spec(_espec)
+_espec.loader.exec_module(_modulo)
+fijar_modos = _modulo.fijar_modos
 PROYECTO = "canario_despliegue"
 SALIDA = pathlib.Path(tempfile.gettempdir()) / "verificacion_despliegue.txt"
 # El compose de siempre, con el que se construyen las imágenes (como en el PC).
@@ -273,6 +295,9 @@ class Parada(Exception):
 
 
 def p(texto=""):
+    # Un salto de línea o un retorno de carro dentro de texto no puede crear
+    # otra línea en el log: el filtro del CI publica línea a línea (K5c).
+    texto = texto.replace("\r", "\\r").replace("\n", "\\n")
     print(texto, flush=True)
     lineas_salida.append(texto)
 
@@ -297,7 +322,12 @@ def sinc(texto):
 def negativo(nombre, cond, control_ok, detalle=""):
     """Prueba negativa con control: si el control falla, SIN CONCLUSION."""
     if not control_ok:
-        sinc(f"{nombre}: el control positivo fallo {detalle}".rstrip())
+        # El detalle va en una línea sangrada aparte, como en pasa(): el
+        # filtro del CI publica la línea SIN CONCLUSION y el detalle puede
+        # arrastrar la salida de una orden (tests/security/ejecutar_ci.py).
+        sinc(f"{nombre}: el control positivo fallo")
+        if detalle:
+            p(f"   {detalle}")
         return
     pasa(cond, nombre)
     if not cond and detalle:
@@ -322,6 +352,9 @@ def cliente(peticiones, red, ip):
     # real apunta al VPS.
     hosts = [x for h in (HOST_API, HOST_WEB, HOST_SPA) for x in ("--add-host", f"{h}:{IP_TRAEFIK_PUBLICA}")]
     hosts += ["--add-host", f"traefik:{IP_TRAEFIK_PUBLICA}"]
+    # C1: modos del directorio temporal (cliente.py) que el cliente monta en
+    # /prueba; lo lee el uid 65534.
+    fijar_modos([TEMPORAL])
     r = ejecutar(["docker", "run", "--rm", "--network", f"{PROYECTO}_{red}", "--ip", ip, *hosts,
                   "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "65534:65534",
                   "--mount", f"type=bind,src={TEMPORAL},dst=/prueba,readonly",
@@ -330,7 +363,9 @@ def cliente(peticiones, red, ip):
     try:
         crudo = json.loads(r.out)
     except ValueError:
-        raise Parada(f"el cliente no devuelve JSON: {r.todo.strip()[-300:]}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.todo.strip()[-300:]!r}")
+        raise Parada("el cliente no devuelve JSON") from None
     return {k: (v[0], v[1], base64.b64decode(v[2])) for k, v in crudo.items()}
 
 
@@ -347,7 +382,7 @@ def seccion_a():
     r = ejecutar(BASE + ["build", *SERVICIOS_CONSTRUIDOS], timeout=1800)
     p(f"build {' '.join(SERVICIOS_CONSTRUIDOS)} (compose de siempre) -> codigo {r.rc}")
     if r.rc != 0:
-        p(r.todo.strip()[-1500:])
+        p(f"   {r.todo.strip()[-1500:]!r}")
         raise Parada("no se construyen las imagenes")
     prueba = TEMPORAL / "compose.prueba.yaml"
     prueba.write_text(COMPOSE_PRUEBA, encoding="utf-8", newline="\n")
@@ -355,11 +390,15 @@ def seccion_a():
     PRODUCCION.extend(["-f", str(prueba)])
     # Sin --build: el compose de producción anula build, así que si faltara
     # una imagen "up" fallaría en vez de construirla.
+    # C1: modos de db/ (postgres), del canario.yml que monta Traefik y de los
+    # secretos que monta compose (secrets/ solo se comprueba).
+    fijar_modos([RAIZ / "db", RAIZ / "secrets", RAIZ / "despliegue" / "traefik" / "canario.yml"],
+                excluir=("secrets",))
     r = ejecutar(PRODUCCION + ["up", "-d", "--wait", "api", "caddy", "traefik", "cartero"],
                  timeout=600)
     p(f"up -d --wait api caddy traefik cartero (compose de produccion) -> codigo {r.rc}")
     if r.rc != 0:
-        p(r.todo.strip()[-1500:])
+        p(f"   {r.todo.strip()[-1500:]!r}")
         raise Parada("no arranca la pila de produccion")
 
     caddy = f"{PROYECTO}-caddy-1"
@@ -378,7 +417,9 @@ def seccion_a():
             break
         time.sleep(1)
     else:
-        p(ejecutar(PRODUCCION + ["logs", "--no-color", "traefik"]).todo.strip()[-1500:])
+        registro_traefik = ejecutar(PRODUCCION + ["logs", "--no-color", "traefik"])
+        # Con !r y sangrada: el log no puede formar una línea que el filtro publique (K5b).
+        p(f"   {registro_traefik.todo.strip()[-1500:]!r}")
         raise Parada(f"Traefik no enruta a Caddy en 30 s (ultimo estado {res['salud'][0]})")
 
 
@@ -547,7 +588,9 @@ def config_json(*adicionales):
     try:
         return json.loads(r.out)
     except ValueError:
-        raise Parada(f"docker compose config no devuelve JSON: {r.err.strip()[-300:]}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-300:]!r}")
+        raise Parada("docker compose config no devuelve JSON") from None
 
 
 def seccion_f():
@@ -598,8 +641,11 @@ def seccion_f():
     control = ejecutar(["docker", "run", "--rm", "--network", "bridge", "--entrypoint", "python",
                         f"{PROYECTO}-api", "-c", PRUEBA_SALIDA], timeout=120)
     r = ejecutar(["docker", "exec", cartero, "python", "-c", PRUEBA_SALIDA], timeout=120)
-    negativo(f"f) cartero: en la batería no llega a 1.1.1.1:443 ({r.out.strip()})", r.out.startswith("SIN_SALIDA"),
-             control.out.strip() == "CONECTA", f"control en la red bridge: {control.out.strip()!r}")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.out.strip()!r}")
+    p(f"   {control.out.strip()!r}")
+    negativo("f) cartero: en la batería no llega a 1.1.1.1:443", r.out.startswith("SIN_SALIDA"),
+             control.out.strip() == "CONECTA", "control en la red bridge")
 
 
 # El reconciliador que se instala en el VPS (docs/operacion.md), ejecutado
@@ -685,8 +731,10 @@ def seccion_g():
     # g1. Todo bien: no toca nada ni escribe nada (corre cada minuto).
     r = reconectar()
     control_bien = r.rc == 0
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.todo.strip()[:120]!r}")
     pasa(control_bien and r.out == "" and r.err == "",
-         f"g1) con todo bien sale con 0 y sin escribir nada (codigo {r.rc}, {r.todo.strip()[:120]!r})")
+         f"g1) con todo bien sale con 0 y sin escribir nada (codigo {r.rc})")
     pasa(conexion_edge() == (ip, endpoint), "g1) no reconecta: el mismo EndpointID")
 
     # g2. Desconectado, como lo deja Dokploy al recrearlo.
@@ -697,8 +745,10 @@ def seccion_g():
              "Traefik sigue en edge tras el disconnect")
     p(f"   g2) dato, sin oraculo: Traefik sin edge -> {estado_sin} ({detalle_sin})")
     r = reconectar()
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.todo.strip()[:160]!r}")
     pasa(r.rc == 0 and r.out.strip() == linea_reconectado("desconectado"),
-         f"g2) desconectado: lo reconecta y lo dice (codigo {r.rc}, {r.todo.strip()[:160]!r})")
+         f"g2) desconectado: lo reconecta y lo dice (codigo {r.rc})")
     pasa(conexion_edge()[0] == IP_TRAEFIK_EDGE, f"g2) Traefik vuelve a {IP_TRAEFIK_EDGE}: {conexion_edge()[0]}")
     pasa(esperar_salud(), "g2) el sitio vuelve a responder 200 en 30 s")
 
@@ -710,7 +760,9 @@ def seccion_g():
     pasa(control, f"g3) control: con {IP_TRAEFIK_OTRA}, Caddy responde su 403 en 30 s "
                   f"({conexion_edge()[0]}, estados vistos {vistos})")
     r = reconectar()
-    negativo(f"g3) con otra IP: la cambia por la suya y lo dice (codigo {r.rc}, {r.todo.strip()[:160]!r})",
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.todo.strip()[:160]!r}")
+    negativo(f"g3) con otra IP: la cambia por la suya y lo dice (codigo {r.rc})",
              r.rc == 0 and r.out.strip() == linea_reconectado(f"otra_ip={IP_TRAEFIK_OTRA}"), control)
     pasa(conexion_edge()[0] == IP_TRAEFIK_EDGE, f"g3) Traefik vuelve a {IP_TRAEFIK_EDGE}: {conexion_edge()[0]}")
     pasa(esperar_salud(), "g3) el sitio vuelve a responder 200 en 30 s")
@@ -722,25 +774,35 @@ def seccion_g():
                       "--user", "65534:65534", "--entrypoint", "python", f"{PROYECTO}-api",
                       "-c", "import time; time.sleep(600)"], timeout=120)
     control = ocupa.rc == 0 and conexion_edge(OCUPA)[0] == IP_TRAEFIK_EDGE and conexion_edge()[0] is None
-    pasa(control, f"g4) control: {OCUPA} tiene {IP_TRAEFIK_EDGE} y Traefik esta fuera de edge ({ocupa.todo.strip()[:120]!r})")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {ocupa.todo.strip()[:120]!r}")
+    pasa(control, f"g4) control: {OCUPA} tiene {IP_TRAEFIK_EDGE} y Traefik esta fuera de edge")
     r = reconectar()
     esperado = f"la IP {IP_TRAEFIK_EDGE} de {RED_EDGE} la tiene el contenedor {OCUPA}"
-    negativo(f"g4) IP ocupada: falla con 1 y dice quien la tiene (codigo {r.rc}, {r.err.strip()[:160]!r})",
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[:160]!r}")
+    negativo(f"g4) IP ocupada: falla con 1 y dice quien la tiene (codigo {r.rc})",
              r.rc == 1 and esperado in r.err and r.out == "", control)
     negativo("g4) no toca a ninguno: el otro conserva la IP y Traefik sigue fuera",
              conexion_edge(OCUPA)[0] == IP_TRAEFIK_EDGE and conexion_edge()[0] is None, control)
     ejecutar(["docker", "rm", "-f", OCUPA])
     r = reconectar()
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.todo.strip()[:160]!r}")
     pasa(r.rc == 0 and r.out.strip() == linea_reconectado("desconectado"),
-         f"g4) libre la IP, lo reconecta (codigo {r.rc}, {r.todo.strip()[:160]!r})")
+         f"g4) libre la IP, lo reconecta (codigo {r.rc})")
 
     # g5 y g6. Errores de quien opera: fallan con su código sin tocar nada.
     ip, endpoint = conexion_edge()
     r = reconectar(contenedor=f"{PROYECTO}-no-existe")
-    negativo(f"g5) contenedor que no existe: codigo 3 ({r.rc}, {r.err.strip()[:120]!r})",
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[:120]!r}")
+    negativo(f"g5) contenedor que no existe: codigo 3 ({r.rc})",
              r.rc == 3 and "no existe el contenedor" in r.err, control_bien)
     r = reconectar(ip=IP_FUERA_DE_EDGE)
-    negativo(f"g6) IP fuera de edge: codigo 1 ({r.rc}, {r.err.strip()[:120]!r})",
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[:120]!r}")
+    negativo(f"g6) IP fuera de edge: codigo 1 ({r.rc})",
              r.rc == 1 and "no está en la red" in r.err, control_bien)
     r = reconectar(ip="10.88.1.x")
     negativo(f"g6) IP mal escrita: codigo 2 de argparse ({r.rc})", r.rc == 2, control_bien)
@@ -863,7 +925,9 @@ def main():
             terminar_con_parada()
     r = ejecutar(PRODUCCION + ["config", "--quiet"])
     if r.rc != 0:
-        p(f"PARADA: docker compose config falla (genere los secretos con scripts/generar_secretos.py): {r.err.strip()[:300]}")
+        p("PARADA: docker compose config falla (genere los secretos con scripts/generar_secretos.py)")
+        # La salida de la orden va aparte, sangrada y con !r: el filtro del CI no la publica (K5).
+        p(f"   {r.err.strip()[:300]!r}")
         terminar_con_parada()
     TEMPORAL = pathlib.Path(tempfile.mkdtemp(prefix="canario_despliegue_"))
     parada = None
@@ -875,7 +939,10 @@ def main():
         p(f"PARADA: {parada}")
     except Exception:  # noqa: BLE001 - error inesperado del propio test: se informa y se limpia
         parada = "error inesperado en el test"
-        p("ERROR INESPERADO:\n" + traceback.format_exc())
+        # La cabecera sola, para que el filtro la publique; la traza, con !r
+        # y sangrada en otra línea que no se publica (K5c).
+        p("ERROR INESPERADO:")
+        p(f"   {traceback.format_exc()!r}")
     finally:
         if parada is not None:
             limpiar()

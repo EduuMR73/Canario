@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Batería de escaneos de seguridad: secretos en Git, dependencias de Python,
 análisis estático, vulnerabilidades y secretos de las imágenes, configuración
 de los Dockerfiles, dependencias de npm de la SPA y SBOM.
@@ -8,7 +7,10 @@ Qué prueba:
   b) gitleaks sobre el historial de Git y sobre lo que se podría commitear (lo
      seguido más lo nuevo no ignorado, sin secrets/), con el secreto
      enmascarado en la salida, y que en secrets/ Git solo sigue .gitkeep y
-     README.md;
+     README.md; los falsos positivos conocidos se ignoran por huella exacta
+     con .gitleaksignore, que tiene que ser una lista literal atada a commits,
+     a sha256 publicados o a una línea literal, y entra solo por
+     --gitleaks-ignore-path (nunca desde la copia de candidatos);
   c) pip-audit sobre requirements.txt (sin vulnerabilidades conocidas) y que
      sus hashes coinciden con los ficheros que publica PyPI;
   d) bandit sobre app/ (sin hallazgos de severidad media o alta y sin # nosec);
@@ -24,7 +26,7 @@ Qué prueba:
      nueva con menos de 14 días es PENDIENTE (sale en el resumen y no cambia el
      resultado global), con 14 o más es FALLA;
      caddy sin curl, libcurl ni brotli-libs;
-     caddy y postgres con el índice de la imagen base fijado cuyo manifiesto
+     api, caddy y postgres con el índice de la imagen base fijado cuyo manifiesto
      linux/amd64 es el literal esperado (la plataforma que se ejecuta, la que
      cuenta para la espera de 14 días);
      que Trivy informa para cada imagen la familia y la versión del sistema
@@ -107,11 +109,14 @@ Usa un proyecto de Docker propio (canario_escaneos): construye las imágenes de
 postgres, api y caddy con docker-compose.yml y no levanta ningún servicio. Los
 contenedores de las herramientas no reciben el socket de Docker (las imágenes
 se les pasan exportadas con docker save), ni secretos, ni el directorio
-secrets/: el historial de Git se monta como .git en solo lectura y lo demás es
-una copia temporal sin secrets/. Todos corren con el sistema de ficheros de
-solo lectura, sin capacidades, sin escalada de privilegios y sin root. Al
-terminar lo borra todo (imágenes construidas, volumen de caché, red y
-contenedores). No lee ningún secreto: solo comprueba que los ficheros de
+secrets/: el historial de Git se monta en solo lectura como un espejo propio
+(git clone --mirror --no-local en el temporal, nunca el .git del checkout) y
+lo demás es una copia temporal sin secrets/. Los informes de gitleaks,
+pip-audit, bandit y los SBOM se escriben en volúmenes con nombre del proyecto,
+como 65534, y se leen con un contenedor de solo lectura. Todos corren con el
+sistema de ficheros de solo lectura, sin capacidades, sin escalada de
+privilegios y sin root. Al terminar lo borra todo (imágenes construidas,
+volúmenes de caché y de salida, red y contenedores). No lee ningún secreto: solo comprueba que los ficheros de
 secrets/ existen.
 
 Los ficheros auxiliares van a un directorio temporal del sistema, nunca dentro
@@ -124,11 +129,14 @@ Solo usa la biblioteca estándar.
 import collections
 import datetime
 import hashlib
+import importlib.util
 import json
+import os
 import pathlib
 import re
 import secrets
 import shutil
+import stat
 import string
 import subprocess
 import sys
@@ -141,6 +149,44 @@ import urllib.parse
 import urllib.request
 
 RAIZ = pathlib.Path.cwd()
+
+# C1: fija y comprueba con stat los modos de lo que se monta en los
+# contenedores (tests/security/modos_montaje.py). Se carga desde la ruta de
+# este mismo fichero, y no con un import normal, para que funcione también con
+# python -I (que no añade el directorio del script a sys.path) y no dependa del
+# directorio actual. Se enlaza por atributo, no por import. Si la ruta es un
+# enlace simbólico o no es un fichero normal, se para: se ejecutaría código de
+# otro sitio.
+_RUTA_MODOS = pathlib.Path(__file__).resolve().parent / "modos_montaje.py"
+try:
+    _MODO_RUTA_MODOS = os.lstat(_RUTA_MODOS).st_mode
+except OSError:
+    _MODO_RUTA_MODOS = 0
+if not stat.S_ISREG(_MODO_RUTA_MODOS):
+    # Aún no existe p(): SystemExit escribe el mensaje en stderr, que
+    # ejecutar_ci.py junta con stdout, y sale con 1 (K5c).
+    raise SystemExit("PARADA: modos_montaje.py no existe o no es un fichero normal")
+_espec = importlib.util.spec_from_file_location("modos_montaje", _RUTA_MODOS)
+_modulo = importlib.util.module_from_spec(_espec)
+_espec.loader.exec_module(_modulo)
+fijar_modos = _modulo.fijar_modos
+# Literales compartidos con tests/security/auditar_dependencias.py (C5,
+# commit 1): las imágenes de Python y de Node, pip-audit, sus controles (el de
+# npm con el identificador de Trivy), el mensaje de pip ante un hash distinto,
+# el registro de npm y la espera de 14 días tienen una sola fuente,
+# tests/security/literales_dependencias.py. Se carga igual que modos_montaje y
+# por lo mismo (python -I y la ruta de este fichero, no el directorio actual),
+# y con la misma parada si la ruta no es un fichero normal.
+_RUTA_LITERALES = pathlib.Path(__file__).resolve().parent / "literales_dependencias.py"
+try:
+    _MODO_RUTA_LITERALES = os.lstat(_RUTA_LITERALES).st_mode
+except OSError:
+    _MODO_RUTA_LITERALES = 0
+if not stat.S_ISREG(_MODO_RUTA_LITERALES):
+    raise SystemExit("PARADA: literales_dependencias.py no existe o no es un fichero normal")
+_espec_literales = importlib.util.spec_from_file_location("literales_dependencias", _RUTA_LITERALES)
+_literales = importlib.util.module_from_spec(_espec_literales)
+_espec_literales.loader.exec_module(_literales)
 PROYECTO = "canario_escaneos"
 SALIDA = pathlib.Path(tempfile.gettempdir()) / "verificacion_escaneos.txt"
 DIR_SBOM = pathlib.Path(tempfile.gettempdir()) / "canario_sbom"
@@ -164,11 +210,11 @@ pendientes = []
 # Docker Hub y GHCR; no publica firma. Ninguna tenía menos de 14 días.
 IMG_TRIVY = "aquasec/trivy:0.74.0@sha256:62b1e65e8869bc4b4c6aa4fa2b21595256c7c2f6018a9d9ad61caf87187c1969"
 IMG_GITLEAKS = "ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f"
-# El mismo Python que la imagen de la API.
-IMG_PYTHON = "python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1"
+# El mismo Python que la imagen de la API (literales_dependencias.py).
+IMG_PYTHON = _literales.IMG_PYTHON
 VERSION_TRIVY = "Version: 0.74.0"
 VERSION_GITLEAKS = "v8.30.1"
-VERSION_PIP_AUDIT = "pip-audit 2.10.1"
+VERSION_PIP_AUDIT = _literales.VERSION_PIP_AUDIT
 VERSION_BANDIT = "bandit 1.9.4"
 # Repositorio de la base de datos explícito: el oficial, no un espejo.
 DB_TRIVY = "ghcr.io/aquasecurity/trivy-db:2"
@@ -176,26 +222,20 @@ DB_TRIVY = "ghcr.io/aquasecurity/trivy-db:2"
 # Controles
 REGLA_GITLEAKS = "github-pat"
 REGLA_SECRETO_TRIVY = "github-pat"
-AVISO_CONTROL_PIP = "PYSEC-2019-217"  # Jinja2 2.10, CVE-2019-10906
+AVISO_CONTROL_PIP = _literales.AVISO_CONTROL_PIP  # Jinja2 2.10, CVE-2019-10906
 CVE_CONTROL_TRIVY = "CVE-2019-10906"
-REQUISITO_VULNERABLE = (
-    "jinja2==2.10 \\\n"
-    "    --hash=sha256:74c935a1b8bb9a3947c50a54766a969d4846290e1e788ea44c1392163723c3bd \\\n"
-    "    --hash=sha256:f84be1bb0040caca4cea721fcbbbbd61f9be9464ca236387158b0feea01914a4\n"
-)
-MENSAJE_HASH = "THESE PACKAGES DO NOT MATCH THE HASHES"
+REQUISITO_VULNERABLE = _literales.REQUISITO_VULNERABLE
+MENSAJE_HASH = _literales.MENSAJE_HASH
 PAQUETE_ALTERADO = "fastapi"
 TEST_BANDIT_CONTROL = "B602"
 CODIGO_BANDIT_CONTROL = "import subprocess\n\n\ndef f(orden):\n    return subprocess.call(orden, shell=True)\n"
 CHECK_CONTROL_DOCKERFILE = "DS-0002"
 # Control de j): un lock con @angular/common 22.0.0, que tiene este aviso HIGH
 # con arreglo en la 22.0.1 (Trivy 0.74.0 lo informa por su CVE, comprobado).
-AVISO_CONTROL_NPM = "CVE-2026-54266"
-LOCK_CONTROL = {
-    "name": "control", "lockfileVersion": 3, "requires": True,
-    "packages": {"": {"name": "control", "dependencies": {"@angular/common": "22.0.0"}},
-                 "node_modules/@angular/common": {"version": "22.0.0"}},
-}
+# Es el mismo aviso que GHSA-39pv-4j6c-2g6v, el control de npm audit; aquí
+# va el CVE porque es lo que da Trivy (literales_dependencias.py).
+AVISO_CONTROL_NPM = _literales.AVISO_CONTROL_NPM_TRIVY
+LOCK_CONTROL = _literales.LOCK_CONTROL
 # Overrides de spa/package.json: (paquete que fija la versión vulnerable,
 # dependencia, primera versión arreglada, versión que declararía un padre ya
 # arreglado, para el control). vite (CVE-2026-112942, arreglada en la 8.3.3):
@@ -209,12 +249,110 @@ OVERRIDES_MOTIVO = {"vite": ("@angular/build", (8, 3, 3), "8.3.4"),
 # Regla de los 14 días (docs/threat-model.md, 6.17) sobre lo que cambia en el
 # lock. Control: vite 8.3.4 (publicada el 8 de octubre) evaluada como si
 # hoy fuera el 9 de octubre tiene menos de 14 días.
-DIAS_ESPERA = 14
+DIAS_ESPERA = _literales.DIAS_ESPERA
 CONTROL_RECIENTE = ("vite", "8.3.4", datetime.datetime(2026, 10, 9, tzinfo=datetime.UTC))
-REGISTRO_NPM = "https://registry.npmjs.org/"
+REGISTRO_NPM = _literales.REGISTRO_NPM
 DOCKERFILE_CONTROL = "FROM alpine:3.20\nRUN echo hola\n"
 SEGUIDOS_EN_SECRETS = ["secrets/.gitkeep", "secrets/README.md"]
 SBOM_API_CONTROL = ("fastapi", "0.143.0")
+
+# b), C3 (plan v3.1, §3.3): .gitleaksignore de la raíz. Los 16 hallazgos
+# generic-api-key del historial (gitleaks v8.30.1 local, 279 commits) son
+# falsos positivos leídos uno a uno: la palabra api seguida del digest sha256
+# de una imagen (las 14 consolas selladas de 053146a y la l.330 de
+# informe-pruebas, de eaae744) y una llamada sin literales (verificar_copias.py
+# en 4ce49e0, que ya no está en el árbol). En gitleaks v8.30.1
+# (detect/detect.go) una huella de 4 campos (commit:ruta:regla:línea) solo vale
+# en ese commit, y una de 3 (ruta:regla:línea) es global: vale en cualquier
+# commit y en el modo dir. Por eso las de 3 solo se escriben con el prefijo del
+# montaje del modo dir (/c/, que el modo git nunca da) y solo sobre lo que no
+# puede cambiar sin que b) lo vea: una consola con su sha256 publicado o la
+# línea 330 literal de informe-pruebas. Lista literal, escrita a mano: el
+# fichero tiene que ser exactamente esto, sin comentarios ni líneas vacías.
+FICHERO_IGNORE = ".gitleaksignore"
+IGNORE_GITLEAKS = (
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l2_1_salida.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l2_1_utf8.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l3_1_salida.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l3_1_utf8.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l3b_1_salida.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l3b_1_utf8.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l6_1_salida.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l6_1_utf8.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l7_1_salida.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l7_1_utf8.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l7_2_salida.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l7_2_utf8.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_pico_1_salida.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_pico_1_utf8.txt:generic-api-key:13\n"
+    "eaae74463585272ca87a8053571cffe666a10e31:docs/informe-pruebas.md:generic-api-key:330\n"
+    "4ce49e0589768bbcaa29124a2157f29602be2a83:tests/security/verificar_copias.py:generic-api-key:1146\n"
+    "/c/docs/consolas-bloque1/canario_l2_1_salida.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l2_1_utf8.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l3_1_salida.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l3_1_utf8.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l3b_1_salida.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l3b_1_utf8.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l6_1_salida.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l6_1_utf8.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l7_1_salida.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l7_1_utf8.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l7_2_salida.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l7_2_utf8.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_pico_1_salida.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_pico_1_utf8.txt:generic-api-key:13\n"
+    "/c/docs/informe-pruebas.md:generic-api-key:330\n"
+)
+# Forma de una entrada: 4 campos con un commit de 40 hex, o 3 campos.
+PATRON_HUELLA_4 = re.compile(r"[0-9a-f]{40}:[^:]+:[a-z0-9-]+:[0-9]+")
+PATRON_HUELLA_3 = re.compile(r"[^:]+:[a-z0-9-]+:[0-9]+")
+# Prefijo de las rutas en el modo dir: la copia de candidatos se monta en /c
+# (lista cerrada de escaneos v2, l.73: '/c/docs/informe-pruebas.md').
+PREFIJO_DIR = "/c/"
+# sha256 publicados de las consolas del bloque 1 (informe-pruebas, l.1371-1377;
+# la copia y el tee convertido son idénticos byte a byte). Tabla literal.
+SHA256_CONSOLAS = {
+    "l2_1": "e9d9b5a2bc27234e1097ba5ae6490cea68b45f828a2f3d9badf2f2598487c713",
+    "pico_1": "58c66bfe2937b7339e32a190df3e72572bac1d34d60bbaff4128a69ad8c2cb05",
+    "l3_1": "be9643770ffdc3ab7d2992f5d644deac7f05c205fe49c3be9c72cf310aa359d5",
+    "l3b_1": "d99e1194b6b4d626b5d72bf557f62d0854c2d5ae1ec2c9a9882279f0965d0888",
+    "l7_1": "873a6463f5bebac8878b6e35401f841266c60f76abac6146445f232711dd6a5b",
+    "l7_2": "f801a503c52a0ba132eeacdf54d1b2df142fb2ef21bac105afe6edf223528211",
+    "l6_1": "b28af454c653c55cf18a68ac0c4da0415dc12e3f6bf4dd4393d1926adddb10b4",
+}
+SHA256_RUTAS_CONSOLAS = {f"docs/consolas-bloque1/canario_{consola}_{tipo}.txt": sha
+                         for consola, sha in SHA256_CONSOLAS.items() for tipo in ("salida", "utf8")}
+# La línea 330 de informe-pruebas, literal (S1): informe-pruebas cambia en cada
+# errata, así que su huella de 3 campos no se ata al sha256 del fichero sino a
+# esta línea. Si cambia o se desplaza, la huella deja de casar o taparía otra
+# cosa, y b) da FALLA: es la única guardiana de esa huella. Va partida en dos
+# trozos a propósito: entera, la regla generic-api-key la encontraría también
+# en este fichero (la palabra api seguida de un digest) y los candidatos de b)
+# darían FALLA.
+RUTA_INFORME = "docs/informe-pruebas.md"
+LINEA_INFORME = 330
+TEXTO_LINEA_330 = ("     repeticion 1: imagenes de referencia, api "
+                   "sha256:74c1cbee7b2fb474348b67edaaac75599a845c297322e81b0e511fa0eec890e6 y caddy "
+                   "sha256:e7bf10a352168a760df9006f9e0318ae26681013bee23cbac21f02e92e786ad9")
+# Ruta propia del ignore dentro del contenedor (§3.3, punto 4): fuera de lo que
+# se escanea, de solo lectura, y pasada con --gitleaks-ignore-path.
+RUTA_IGNORE_CONTENEDOR = "/ignorar/gitleaksignore"
+# Lo que la copia de candidatos no lleva nunca. gitleaks v8.30.1 (cmd/root.go)
+# carga por su cuenta <origen>/.gitleaksignore y, si no hay --config ni
+# GITLEAKS_CONFIG ni GITLEAKS_CONFIG_TOML, <origen>/.gitleaks.toml como
+# configuración: un candidato podría taparse a sí mismo con una huella o con
+# un allowlist por ruta (lo primero lo mide un control de seccion_b). El ignore válido entra solo por --gitleaks-ignore-path, después de
+# compararlo con la lista literal.
+FUERA_DE_LA_COPIA = (".gitleaksignore", ".gitleaks.toml")
+# Controles de C3 en el modo dir: la huella exacta del token sintético en la
+# copia de control (config.py, línea 1, con el prefijo /c/).
+HUELLA_CONTROL = "/c/config.py:github-pat:1"
+# Comentario en línea con el que gitleaks salta un hallazgo de esa línea.
+# gitleaks v8.30.1 lo respeta salvo con --ignore-gitleaks-allow (cmd/root.go,
+# por defecto false): sin la opción, un candidato podría taparse a sí mismo
+# con él. Va partido para que este fichero no lo lleve entero.
+COMENTARIO_PERMITIR = "gitleaks" + ":allow"
+REGLA_GENERICA = "generic-api-key"
 
 # Postgres
 GOSU = "/usr/local/bin/gosu"
@@ -237,10 +375,13 @@ URL_HUB_POSTGRES = "https://hub.docker.com/v2/repositories/library/postgres/tags
 # sus pruebas se recuperan del historial de git (commit anterior al del 23 de
 # noviembre de 2026).
 
-# Alcanzabilidad de apt en la API (CVE-2026-109518): solo se alcanza
-# ejecutando apt, y para instalar hace falta root y escribir en el sistema de
-# ficheros. Los servicios que usan la imagen de la API y el usuario que
-# declara la imagen (Dockerfile, USER). Literales.
+# apt en la API, invariante permanente (f): apt solo hace algo si se ejecuta,
+# y para instalar hace falta root y escribir en el sistema de ficheros. Ya no
+# respalda ninguna declaración del VEX (la de CVE-2026-109518 se retiró el 8
+# de diciembre de 2026 con la imagen de Python del 24 de noviembre), pero se
+# sigue comprobando: una CVE futura de apt quedaría cubierta igual. Los
+# servicios que usan la imagen de la API y el usuario que declara la imagen
+# (Dockerfile, USER). Literales.
 SERVICIOS_IMAGEN_API = ("api", "broker", "cartero", "gestion")
 USUARIO_API = "10001:10001"
 DOCKERFILE_API = RAIZ / "Dockerfile"
@@ -257,9 +398,10 @@ COMPOSE_CONTROL_API = """services:
 IMG_CADDY_BASE = "caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0"
 PAQUETES_SIN_CURL = ("curl", "libcurl", "brotli-libs")
 # Node de la etapa de compilación de la SPA (proxy/Dockerfile, FROM de la
-# etapa "compilacion"). Duplica IMG_NODE de verificar_spa.py (l.393), que es
-# donde se prueba la SPA: si una cambia, la otra también.
-IMG_NODE = "node:24.20.0-alpine3.23@sha256:0388af2af070cd4736a1567cfed02469ba117848845b4165d87a333edb53d2ca"
+# etapa "compilacion"), de literales_dependencias.py. Duplica IMG_NODE de
+# verificar_spa.py, que es donde se prueba la SPA: si una cambia, la otra
+# también.
+IMG_NODE = _literales.IMG_NODE
 # Regla de los 14 días (docs/threat-model.md, 6.17): para una imagen cuenta la
 # subida del manifiesto de la plataforma que se ejecuta, no la del índice, que
 # se puede re-publicar sin cambiar lo que se ejecuta. Si el índice fijado
@@ -278,6 +420,13 @@ MANIFIESTOS_AMD64 = {
     # 6.17; elegible sin excepción el 2 de diciembre a las 22:13 UTC). El índice
     # se re-publicó el 21 de noviembre solo para añadir riscv64.
     "postgres": (IMG_POSTGRES_BASE, "sha256:68e33adb18d9962952f00d5e3b8644305e10e375f98dd652bf6ee6a1836314ba"),
+    # Docker Hub (last_pushed de las etiquetas 3.12-slim y 3.12.16-slim) y el
+    # índice leído en registry-1.docker.io, comprobados el 8 de diciembre de
+    # 2026: el manifiesto amd64 de python:3.12-slim se subió el
+    # 2026-11-24T08:07:47Z y es elegible desde el 2026-12-08T08:07:47Z (14 días,
+    # sin excepción). El índice se re-publicó el 24 de noviembre a las 19:03 UTC
+    # y el 28 de noviembre (repo-info abe9d0133c7e y fd077aad1d24).
+    "api": (IMG_PYTHON, "sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217"),
 }
 # Lista blanca de los FROM de cada Dockerfile (g): la imagen con su digest, en
 # orden, una por etapa. Se comparan con las constantes de esta batería, no con
@@ -312,10 +461,9 @@ JUSTIFICACIONES_OPENVEX = {"component_not_present", "vulnerable_code_not_present
 # retira al adoptar una Caddy oficial con x/net 0.62.0, cumplidos los 14 días.
 # La de mailpit (CVE-2026-111943, Go 1.27.2) se retiró el 6 de noviembre de
 # 2026 al adoptar mailpit 1.32.0, que la arregla, cumplidos los 14 días.
-# CVE-2026-109518 (apt, api) entró el 6 de noviembre de 2026 y SIGUE
-# declarada: la imagen base de Python que la arregla se adopta en otro bloque
-# (el "se retiran el 19" anterior no ocurrió para la API) y la declaración
-# caduca el 6 de diciembre de 2026 (30 días). Las de postgres
+# CVE-2026-109518 (apt, api) entró el 6 de noviembre de 2026 y se retiró el 8
+# de diciembre de 2026 al adoptar la imagen de Python del 24 de noviembre
+# (apt 3.0.4), cumplidos los 14 días de su manifiesto amd64. Las de postgres
 # (libcurl, brotli-libs y zlib) se retiraron el 23 de noviembre de 2026 al
 # adoptar su imagen del 5 de noviembre, que las arregla.
 # CVE-2026-86144 (libxml2 2.13.9-r2, postgres) entró el 24 de noviembre de 2026
@@ -326,8 +474,7 @@ JUSTIFICACIONES_OPENVEX = {"component_not_present", "vulnerable_code_not_present
 # depende hoy de CVE-2026-78661 (la única de caddy). Cuando se retire, caddy
 # dejará de estar en CVES_VEX y necesitará un control propio para el binario
 # de Go, o su cobertura desaparece en silencio.
-CVES_VEX = {"api": {"CVE-2026-109518"},
-            "caddy": {"CVE-2026-78661"},
+CVES_VEX = {"caddy": {"CVE-2026-78661"},
             "postgres": {"CVE-2026-86144"}}
 # Lo que el mismo VEX declara no explotable en spa/package-lock.json (j).
 # CVE-2026-109869 (undici 8.11.2) se retiró el 29 de octubre de 2026 al
@@ -335,9 +482,7 @@ CVES_VEX = {"api": {"CVE-2026-109518"},
 CVES_VEX_LOCK = set()
 # Para el control de atadura a la versión: las mismas declaraciones con la
 # versión siguiente del componente no deben suprimir nada.
-VERSIONES_VEX = {"pkg:deb/debian/apt@3.0.3": "pkg:deb/debian/apt@3.0.4",
-                 "pkg:deb/debian/libapt-pkg7.0@3.0.3": "pkg:deb/debian/libapt-pkg7.0@3.0.4",
-                 "pkg:golang/golang.org/x/net@v0.60.0": "pkg:golang/golang.org/x/net@v0.62.0",
+VERSIONES_VEX = {"pkg:golang/golang.org/x/net@v0.60.0": "pkg:golang/golang.org/x/net@v0.62.0",
                  # r3 es la versión que arregla CVE-2026-86144: con ella el VEX no debe suprimir nada.
                  "pkg:apk/alpine/libxml2@2.13.9-r2": "pkg:apk/alpine/libxml2@2.13.9-r3"}
 
@@ -510,14 +655,23 @@ class SinRed(Exception):
     """Un paso que necesita red falló: lo que depende de él queda SIN CONCLUSION."""
 
 
+class SinLectura(Exception):
+    """Un volumen de salida no devuelve su centinela: lo que escriba ahí una
+    herramienta no se puede leer, y lo que dependa de ello queda SIN
+    CONCLUSION (S29 sin verificar)."""
+
+
 def p(texto=""):
+    # Un salto de línea o un retorno de carro dentro de texto no puede crear
+    # otra línea en el log: el filtro del CI publica línea a línea (K5c).
+    texto = texto.replace("\r", "\\r").replace("\n", "\\n")
     print(texto, flush=True)
     lineas_salida.append(texto)
 
 
-def ejecutar(args, entrada=None, timeout=900, cwd=None):
+def ejecutar(args, entrada=None, timeout=900, cwd=None, entorno=None):
     # check=False explícito: el código de salida lo revisa cada prueba.
-    r = subprocess.run(args, input=entrada, capture_output=True, timeout=timeout, check=False, cwd=cwd)
+    r = subprocess.run(args, input=entrada, capture_output=True, timeout=timeout, check=False, cwd=cwd, env=entorno)
     return R(r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace"))
 
 
@@ -543,7 +697,12 @@ def pendiente(texto):
 
 def negativo(nombre, cond, control_ok, detalle=""):
     if not control_ok:
-        sinc(f"{nombre}: el control positivo fallo {detalle}".rstrip())
+        # El detalle va en una línea sangrada aparte, como en pasa(): el
+        # filtro del CI publica la línea SIN CONCLUSION y el detalle puede
+        # arrastrar la salida de una orden (tests/security/ejecutar_ci.py).
+        sinc(f"{nombre}: el control positivo fallo")
+        if detalle:
+            p(f"   {detalle}")
         return
     pasa(cond, nombre)
     if not cond and detalle:
@@ -577,6 +736,19 @@ def token_sintetico():
     return "ghp_" + "".join(secrets.choice(alfabeto) for _ in range(36))
 
 
+def clave_generica_sintetica():
+    """Valor para la regla generic-api-key (control de C3), aleatorio en cada
+    ejecución y nunca impreso: una permutación de 20 símbolos distintos, así
+    que su entropía de Shannon es siempre log2(20) = 4,32 bits. Sin verificar
+    en la configuración de v8.30.1 (de memoria): el umbral de la regla es 3,5,
+    descarta los valores de solo letras y los que contienen una palabra de su
+    lista; por eso lleva cifras y letras sin vocales. Si la regla no lo
+    encuentra, el control falla y lo que depende de él queda SIN CONCLUSION."""
+    simbolos = list("0123456789QXZJVKWPGH")
+    secrets.SystemRandom().shuffle(simbolos)
+    return "".join(simbolos)
+
+
 def json_de(ruta):
     try:
         return json.loads(pathlib.Path(ruta).read_text(encoding="utf-8"))
@@ -591,6 +763,51 @@ def escribir(ruta, texto):
     return ruta
 
 
+# Salidas de las herramientas (D14, plan v6 §5 y v8, decisión 2): lo que
+# escribe un contenedor como 65534 va a un volumen con nombre del proyecto, no
+# a un directorio del anfitrión. Así ningún fichero del temporal es de otro
+# uid (C1 para ante un dueño ajeno) y no hace falta ningún directorio en 777.
+# El anfitrión lo lee con un contenedor de solo lectura, también como 65534,
+# un fichero por orden con cat (docker cp sobre un volumen no está verificado).
+CENTINELA_VOLUMEN = {"centinela": "canario_escaneos"}
+TEXTO_CENTINELA = '{"centinela": "canario_escaneos"}\n'
+
+
+def leer_volumen(volumen, fichero):
+    r = ejecutar(["docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
+                  "--security-opt", "no-new-privileges", "--user", "65534:65534", "-v", f"{volumen}:/x:ro",
+                  "--entrypoint", "cat", IMG_PYTHON, f"/x/{fichero}"])
+    return r.out if r.rc == 0 else ""
+
+
+def json_volumen(volumen, fichero):
+    return json_de_texto(leer_volumen(volumen, fichero))
+
+
+def volumen_salida(clave):
+    """Crea el volumen NOMBRES[clave], se lo da a 65534 (el único paso como
+    root, con solo la capacidad CHOWN, como el de la caché de Trivy) y
+    comprueba que se lee: escribe por stdin un centinela JSON como 65534 y lo
+    relee por el mismo camino que los informes. Si no vuelve el JSON literal,
+    SinLectura (SIN CONCLUSION de la sección)."""
+    volumen = NOMBRES[clave]
+    if ejecutar(["docker", "volume", "create", volumen]).rc != 0:
+        raise Parada(f"no se pudo crear el volumen {volumen}")
+    # Raíz de solo lectura y sin escalada: chown solo escribe en el volumen montado.
+    r = ejecutar(["docker", "run", "--rm", "--network", "none", "--read-only", "--security-opt", "no-new-privileges",
+                  "--user", "0", "--cap-drop", "ALL", "--cap-add", "CHOWN",
+                  "--entrypoint", "chown", "-v", f"{volumen}:/out", IMG_PYTHON, "65534:65534", "/out"])
+    if r.rc != 0:
+        raise Parada(f"no se pudo preparar el volumen {volumen}")
+    r = ejecutar(["docker", "run", "--rm", "-i", "--network", "none", "--read-only", "--cap-drop", "ALL",
+                  "--security-opt", "no-new-privileges", "--user", "65534:65534", "-v", f"{volumen}:/out",
+                  "--entrypoint", "sh", IMG_PYTHON, "-c", "cat > /out/centinela.json"],
+                 entrada=TEXTO_CENTINELA.encode("utf-8"))
+    if r.rc != 0 or json_volumen(volumen, "centinela.json") != CENTINELA_VOLUMEN:
+        raise SinLectura(f"el volumen {volumen} no devuelve su centinela JSON")
+    return volumen
+
+
 # ---------------------------------------------------------------------------
 # a) Herramientas
 # ---------------------------------------------------------------------------
@@ -599,7 +816,9 @@ def seccion_a():
     for imagen in (IMG_TRIVY, IMG_GITLEAKS, IMG_PYTHON):
         r = ejecutar(["docker", "pull", "-q", imagen], timeout=600)
         if r.rc != 0:
-            raise SinRed(f"no se pudo descargar {imagen}: {r.err.strip()[-200:]}")
+            # La salida de la orden va aparte, sangrada y con !r; la SIN CONCLUSION lleva solo literal (K5a).
+            p(f"   {r.err.strip()[-200:]!r}")
+            raise SinRed(f"no se pudo descargar {imagen}")
         digest = imagen.split("@", 1)[1]
         repo_digests = ejecutar(["docker", "image", "inspect", "--format", "{{json .RepoDigests}}", imagen]).out
         pasa(digest in repo_digests, f"a) {imagen.split('@')[0]} tiene el digest fijado")
@@ -612,38 +831,314 @@ def seccion_a():
 # ---------------------------------------------------------------------------
 # b) Secretos en Git (gitleaks)
 # ---------------------------------------------------------------------------
-GIT_SEGURO = ["-e", "GIT_CONFIG_COUNT=1", "-e", "GIT_CONFIG_KEY_0=safe.directory", "-e", "GIT_CONFIG_VALUE_0=*"]
+# Atributos fijos (plan v9, 5.ª pasada): un .gitattributes del repositorio o
+# un fichero de atributos del entorno (core.attributesFile, que por defecto es
+# $XDG_CONFIG_HOME/git/attributes aunque GIT_CONFIG_GLOBAL apunte a nulo)
+# pueden marcar un fichero como binario y cambiar lo que gitleaks escanea y lo
+# que cuenta el oráculo. Medido con git 2.53: un "dos.txt binary" en XDG baja N
+# de 3 a 2, y core.attributesFile nulo lo deja en 3. attr.tree con una
+# referencia que no existe: según la documentación de git config (2.53), se usa
+# un árbol vacío en lugar del .gitattributes; la orden no falla (medido), pero
+# su efecto sobre un .gitattributes versionado no está medido, ni el de
+# $GIT_DIR/info/attributes del espejo, ni la versión de git de la imagen de
+# gitleaks (una versión sin attr.tree ignora la clave).
+ARBOL_SIN_ATRIBUTOS = "refs/canario/sin-atributos"
+ATRIBUTOS_NEUTROS = ["-c", f"attr.tree={ARBOL_SIN_ATRIBUTOS}", "-c", f"core.attributesFile={os.devnull}"]
+# Dentro del contenedor, git tampoco lee la configuración del sistema ni la
+# global, como en el anfitrión (entorno_git): el /etc/gitconfig de la imagen o
+# un .gitconfig en el HOME de 65534 podrían cambiar los renombrados, los
+# atributos o qué commits ve gitleaks. GIT_CONFIG_GLOBAL=/dev/null sustituye
+# a la vez $HOME/.gitconfig y $XDG_CONFIG_HOME/git/config; las claves de
+# GIT_CONFIG_COUNT pesan más que cualquier fichero, pero no tapan las que no
+# fijan. Sin medir: la versión de git de la imagen (GIT_CONFIG_GLOBAL exige
+# git 2.32 o posterior; una anterior ignora la variable sin fallar).
+GIT_SEGURO = ["-e", "GIT_CONFIG_NOSYSTEM=1", "-e", "GIT_CONFIG_GLOBAL=/dev/null",
+              "-e", "GIT_CONFIG_COUNT=3", "-e", "GIT_CONFIG_KEY_0=safe.directory", "-e", "GIT_CONFIG_VALUE_0=*",
+              "-e", "GIT_CONFIG_KEY_1=attr.tree", "-e", f"GIT_CONFIG_VALUE_1={ARBOL_SIN_ATRIBUTOS}",
+              "-e", "GIT_CONFIG_KEY_2=core.attributesFile", "-e", "GIT_CONFIG_VALUE_2=/dev/null"]
 
 
-def gitleaks(modo, origen, informe, montaje_origen):
-    """gitleaks sin red, con el secreto enmascarado (--redact) y el informe en JSON."""
-    salida = TEMPORAL / "gitleaks"
-    salida.mkdir(exist_ok=True)
-    r = herramienta(IMG_GITLEAKS, [modo, origen, "--redact", "--no-banner", "--report-format", "json",
-                                   "--report-path", f"/out/{informe}"],
-                    montajes=[montaje_origen, montaje(salida, "/out", escritura=True)])
-    return r, json_de(salida / informe)
+def entorno_git():
+    """Entorno de git aislado del runner: sin ninguna variable GIT_* heredada
+    (GIT_ATTR_SOURCE anularía attr.tree; GIT_DIR o GIT_CONFIG_* cambiarían el
+    repositorio o la configuración), sin la configuración del sistema ni la
+    global, y con XDG_CONFIG_HOME en un directorio vacío propio."""
+    vacio = TEMPORAL / "xdg_vacio"
+    vacio.mkdir(exist_ok=True)
+    entorno = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    entorno.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, XDG_CONFIG_HOME=str(vacio))
+    return entorno
 
 
-def gitleaks_git(ruta_git, informe):
-    salida = TEMPORAL / "gitleaks"
-    salida.mkdir(exist_ok=True)
+def preparar_ignore(contenido, nombre):
+    """Copia de un ignore (bytes) en un directorio propio del temporal, para
+    montarla sola (§3.3, punto 4). Nunca se monta el fichero del checkout:
+    C1 tendría que cambiarle el modo."""
+    fichero = TEMPORAL / "ignores" / nombre / "gitleaksignore"
+    fichero.parent.mkdir(parents=True)
+    fichero.write_bytes(contenido)
+    return fichero
+
+
+def opciones_ignore(fichero):
+    """Montaje y opciones de gitleaks para un ignore: el fichero en solo
+    lectura, en RUTA_IGNORE_CONTENEDOR (fuera de lo que se escanea), y
+    --gitleaks-ignore-path a esa ruta. Sin fichero, nada. Es el único camino
+    por el que un ignore llega a gitleaks, igual en el modo git y en el dir."""
+    if fichero is None:
+        return [], []
+    # C1: modos del ignore que se monta.
+    fijar_modos([fichero])
+    return montaje(fichero, RUTA_IGNORE_CONTENEDOR), ["--gitleaks-ignore-path", RUTA_IGNORE_CONTENEDOR]
+
+
+def gitleaks(modo, origen, informe, montaje_origen, ignore=None):
+    """gitleaks sin red, con el secreto enmascarado (--redact) y el informe en
+    JSON, escrito en el volumen de salida de gitleaks (D14). Con ignore, el
+    fichero se pasa por opciones_ignore."""
+    volumen = NOMBRES["salida_gitleaks"]
+    montaje_ignore, opciones = opciones_ignore(ignore)
+    # --ignore-gitleaks-allow: el comentario COMENTARIO_PERMITIR no tapa nada.
+    r = herramienta(IMG_GITLEAKS, [modo, origen, "--redact", "--no-banner", "--ignore-gitleaks-allow",
+                                   "--report-format", "json", "--report-path", f"/out/{informe}", *opciones],
+                    montajes=[montaje_origen, ["-v", f"{volumen}:/out"], *([montaje_ignore] if montaje_ignore else [])])
+    return r, json_volumen(volumen, informe)
+
+
+def espejo_git(origen, nombre):
+    """Decisión 1 del plan v8: gitleaks no recibe nunca el .git de un
+    checkout, sino un espejo propio en el temporal. Así C1 no cambia ningún
+    modo dentro de un .git real, y --no-local copia los objetos en vez de
+    enlazarlos con enlaces duros (C1 para ante un st_nlink > 1). El real y el
+    control pasan por esta misma función. Si el espejo no tiene exactamente
+    los commits del origen (git rev-list --all), PARADA: escanearía otra cosa.
+    Devuelve (ruta del espejo, commits que gitleaks tiene que contar según
+    commits_con_diff, commits del espejo según git rev-list --all --count)."""
+    destino = TEMPORAL / "espejos" / f"{nombre}.git"
+    destino.parent.mkdir(exist_ok=True)
+    r = git_control("clone", "--mirror", "--no-local", "-q", str(origen), str(destino), cwd=TEMPORAL)
+    if r.rc != 0:
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-200:]!r}")
+        raise Parada(f"git clone --mirror --no-local de {nombre} falla")
+    del_origen = git_control("rev-list", "--all", cwd=origen)
+    del_espejo = git_control("--git-dir", str(destino), "rev-list", "--all", cwd=TEMPORAL)
+    cuenta = git_control("--git-dir", str(destino), "rev-list", "--all", "--count", cwd=TEMPORAL)
+    commits_origen = sorted(del_origen.out.split())
+    if (del_origen.rc != 0 or del_espejo.rc != 0 or cuenta.rc != 0 or not commits_origen
+            or commits_origen != sorted(del_espejo.out.split()) or not cuenta.out.strip().isdigit()):
+        raise Parada(f"el espejo de {nombre} no tiene los mismos commits que el origen (git rev-list --all)")
+    return destino, commits_con_diff(destino), int(cuenta.out.strip())
+
+
+# Oráculo de "N commits scanned" (plan v9, condición 4). gitleaks v8.30.1 lee
+# el historial con git log -p -U0 --full-history --all --diff-filter=tuxdb, sin
+# -m: los merges salen sin diff. Cuenta un commit (addCommit) al leer su
+# primer fichero, antes de filtrar nada, pero salta los ficheros borrados
+# (IsDelete) y los binarios. Así, un commit cuenta si tiene al menos un
+# fichero no binario, no borrado, con alguna línea añadida o quitada: no los
+# merges, ni un git rm, ni un git mv puro. rev-list --all --count no sirve. La
+# orden de abajo lo reproduce con --numstat (un "-" es binario) y sin la
+# configuración del sistema ni la global, que podrían cambiar los renombrados.
+# Sin verificar: la rama isArchive de gitleaks (ficheros comprimidos).
+MARCADOR_COMMIT = "@@canario_commit@@"
+PATRON_NUMSTAT = re.compile(r"(\d+|-)\t(\d+|-)\t(.*)", re.DOTALL)
+
+
+def commits_con_diff(espejo):
+    r = ejecutar(["git", "-C", str(espejo), "-c", "diff.renames=true", *ATRIBUTOS_NEUTROS,
+                  "log", "--all", "--full-history",
+                  "--diff-filter=tuxdb", "--no-diff-merges", "--numstat", "-z",
+                  # tformat: explícito; sin un %, git leería el marcador como
+                  # el nombre de un formato y la orden fallaría.
+                  f"--format=tformat:{MARCADOR_COMMIT}"],
+                 entorno=entorno_git())
+    if r.rc != 0:
+        # La salida de la orden va aparte, sangrada y con !r (K5).
+        p(f"   {r.err.strip()[-200:]!r}")
+        raise Parada("git log --numstat del espejo falla")
+    n = 0
+    for bloque in r.out.split(MARCADOR_COMMIT)[1:]:
+        trozos = bloque.split("\0")
+        i, con_cambios = 0, False
+        while i < len(trozos):
+            m = PATRON_NUMSTAT.fullmatch(trozos[i].lstrip("\n"))
+            if m:
+                if "-" not in (m.group(1), m.group(2)) and int(m.group(1)) + int(m.group(2)) > 0:
+                    con_cambios = True
+                if m.group(3) == "":
+                    i += 2  # renombrado con -z: siguen la ruta de origen y la de destino
+            i += 1
+        n += con_cambios
+    return n
+
+
+def crear_control_git(ctl, token, token_permitido):
+    """Repositorio de control de 6 commits (plan v9): (1) config.py con el
+    token sintético, permitido.py con otro token y el comentario
+    COMENTARIO_PERMITIR (C3), dos.txt y borrar.txt; (2) rama.txt en una rama; (3)
+    dos.txt pierde una línea sin añadir nada; (4) git rm borrar.txt; (5) git mv
+    puro; (6) merge --no-ff de la rama. gitleaks cuenta 3 (1, 2 y 3), la orden
+    de commits_con_diff también y rev-list --all --count da 6."""
+    def git(*args):
+        if git_control(*args, cwd=ctl).rc != 0:
+            raise Parada("no se pudo crear el repositorio de control con git")
+    escribir(ctl / "config.py", f'token = "{token}"\n')
+    escribir(ctl / "permitido.py", f'valor = "{token_permitido}"  # {COMENTARIO_PERMITIR}\n')
+    escribir(ctl / "dos.txt", "uno\ndos\n")
+    escribir(ctl / "borrar.txt", "borrar\n")
+    git("init", "-q", "-b", "principal")
+    git("add", "config.py", "permitido.py", "dos.txt", "borrar.txt")
+    git("commit", "-qm", "control 1: config.py, permitido.py, dos.txt y borrar.txt")
+    git("switch", "-q", "-c", "rama")
+    escribir(ctl / "rama.txt", "rama\n")
+    git("add", "rama.txt")
+    git("commit", "-qm", "control 2: rama.txt en una rama")
+    git("switch", "-q", "principal")
+    escribir(ctl / "dos.txt", "uno\n")
+    git("commit", "-qam", "control 3: dos.txt pierde una linea")
+    git("rm", "-q", "borrar.txt")
+    git("commit", "-qm", "control 4: git rm borrar.txt")
+    git("mv", "dos.txt", "movido.txt")
+    git("commit", "-qm", "control 5: git mv puro")
+    git("merge", "-q", "--no-ff", "-m", "control 6: merge --no-ff", "rama")
+
+
+def gitleaks_git(origen, nombre, ignore=None):
+    """gitleaks git sobre el espejo de origen, montado de solo lectura y como
+    65534; con ignore, el fichero se pasa por opciones_ignore (en el modo git
+    solo se monta /repo/.git, así que no hay ningún /repo/.gitleaksignore).
+    Devuelve (resultado, informe, commits que tiene que contar gitleaks,
+    commits del espejo)."""
+    espejo, commits, total = espejo_git(origen, nombre)
+    volumen = NOMBRES["salida_gitleaks"]
+    informe = f"{nombre}.json"
+    montaje_ignore, opciones = opciones_ignore(ignore)
     orden = ["docker", "run", "--rm", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
              "--user", "65534:65534", "--network", "none", *GIT_SEGURO,
-             *montaje(ruta_git, "/repo/.git"), *montaje(salida, "/out", escritura=True),
-             IMG_GITLEAKS, "git", "/repo", "--redact", "--no-banner", "--report-format", "json",
-             "--report-path", f"/out/{informe}"]
+             *montaje(espejo, "/repo/.git"), "-v", f"{volumen}:/out", *montaje_ignore,
+             IMG_GITLEAKS, "git", "/repo", "--redact", "--no-banner", "--ignore-gitleaks-allow",
+             "--report-format", "json", "--report-path", f"/out/{informe}", *opciones]
+    # C1: modos del espejo que se escanea (el informe va al volumen de salida).
+    fijar_modos([espejo])
     r = ejecutar(orden)
-    return r, json_de(salida / informe)
+    return r, json_volumen(volumen, informe), commits, total
 
 
 def git_control(*args, cwd):
-    """git en el repositorio de control, sin la configuración global ni hooks."""
+    """git en el repositorio de control y en los espejos: sin hooks, con los
+    atributos fijos y el mismo entorno aislado que commits_con_diff."""
     ganchos = TEMPORAL / "sin_ganchos"
     ganchos.mkdir(exist_ok=True)
     base = ["git", "-c", "user.name=control", "-c", "user.email=control@canario.invalid",
-            "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", "-c", f"core.hooksPath={ganchos}"]
-    return ejecutar(base + list(args), cwd=cwd)
+            "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", "-c", f"core.hooksPath={ganchos}",
+            *ATRIBUTOS_NEUTROS]
+    return ejecutar(base + list(args), cwd=cwd, entorno=entorno_git())
+
+
+def copiar_candidatos(origen, rutas, destino):
+    """Copia a destino las rutas (relativas a origen) que existen como
+    fichero, salvo secrets/ (no se abre nada de ese directorio) y lo de
+    FUERA_DE_LA_COPIA en cualquier nivel. La usan los candidatos reales y el
+    control de C3, para que el control pruebe esta misma función. Devuelve
+    las rutas copiadas."""
+    copiados = []
+    for ruta in rutas:
+        if not ruta or ruta.startswith("secrets/") or ruta.split("/")[-1] in FUERA_DE_LA_COPIA:
+            continue
+        fichero = origen / ruta
+        if not fichero.is_file():  # borrado en el árbol de trabajo
+            continue
+        copia = destino / ruta
+        copia.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(fichero, copia)
+        copiados.append(ruta)
+    return copiados
+
+
+def fuera_de_la_copia(destino):
+    """Lo de FUERA_DE_LA_COPIA que haya en destino, en cualquier nivel."""
+    return sorted(c.relative_to(destino).as_posix() for c in destino.rglob("*") if c.name in FUERA_DE_LA_COPIA)
+
+
+def entradas_ignore(contenido):
+    """Las líneas de un .gitleaksignore (bytes), sin el salto final."""
+    lineas = contenido.decode("utf-8", "replace").split("\n")
+    return lineas[:-1] if lineas[-1:] == [""] else lineas
+
+
+def linea_literal_informe(fichero):
+    """True si la línea LINEA_INFORME de fichero es exactamente TEXTO_LINEA_330."""
+    try:
+        lineas = fichero.read_bytes().decode("utf-8").split("\n")
+    except (OSError, UnicodeDecodeError):
+        return False
+    return len(lineas) >= LINEA_INFORME and lineas[LINEA_INFORME - 1] == TEXTO_LINEA_330
+
+
+def consolas_selladas(candidatos):
+    """Las consolas de SHA256_RUTAS_CONSOLAS cuyo sha256 en la copia de
+    candidatos no es el publicado (o que no están)."""
+    malas = []
+    for ruta, sha in sorted(SHA256_RUTAS_CONSOLAS.items()):
+        fichero = candidatos / ruta
+        if not fichero.is_file() or hashlib.sha256(fichero.read_bytes()).hexdigest() != sha:
+            malas.append(ruta)
+    return malas
+
+
+def oraculos_ignore(contenido, candidatos):
+    """Oráculos de .gitleaksignore sobre la copia de candidatos (§3.3, punto
+    5): el contenido es la lista literal, solo hay entradas de 3 o de 4
+    campos, y cada huella de 3 campos lleva el prefijo del modo dir y apunta a
+    una consola con su sha256 publicado o a la línea 330 literal de
+    informe-pruebas. Que cada huella case con un hallazgo real y que con el
+    ignore no quede ninguno lo comprueban los escaneos de seccion_b."""
+    pasa(contenido == IGNORE_GITLEAKS.encode("utf-8"),
+         "b) .gitleaksignore es exactamente la lista literal (16 huellas de 4 campos y 15 de 3)")
+    entradas = entradas_ignore(contenido)
+    malformadas = [n for n, e in enumerate(entradas, 1)
+                   if not (PATRON_HUELLA_4.fullmatch(e) or PATRON_HUELLA_3.fullmatch(e))]
+    pasa(bool(entradas) and not malformadas,
+         "b) .gitleaksignore: solo entradas de 3 campos o de 4 con un commit de 40 hex")
+    if malformadas:
+        p(f"   lineas mal formadas: {malformadas!r}")
+    malas = consolas_selladas(candidatos)
+    pasa(not malas, "b) las 14 consolas de docs/consolas-bloque1 tienen el sha256 publicado en informe-pruebas")
+    if malas:
+        p(f"   {malas!r}")
+    # 3.ª vuelta de seguridad: la única guardiana de la huella de la l.330.
+    linea_ok = linea_literal_informe(candidatos / RUTA_INFORME)
+    pasa(linea_ok, "b) docs/informe-pruebas.md:330 es la linea literal que ata su huella")
+    sueltas = []
+    for entrada in entradas:
+        campos = entrada.split(":")
+        if len(campos) != 3:
+            continue
+        ruta, _, linea = campos
+        relativa = ruta[len(PREFIJO_DIR):] if ruta.startswith(PREFIJO_DIR) else None
+        if relativa in SHA256_RUTAS_CONSOLAS:
+            atada = relativa not in malas
+        elif relativa == RUTA_INFORME and linea == str(LINEA_INFORME):
+            atada = linea_ok
+        else:
+            atada = False
+        if not atada:
+            sueltas.append(ruta)
+    pasa(not sueltas, "b) cada huella de 3 campos lleva el prefijo /c/ y apunta a una consola con su sha256 "
+                      "publicado o a la linea 330 literal de informe-pruebas")
+    if sueltas:
+        p(f"   {sueltas!r}")
+
+
+def reglas_y_ficheros(rep):
+    """(RuleID, File) de cada hallazgo de un informe de gitleaks."""
+    return sorted((x.get("RuleID"), x.get("File")) for x in rep or [])
+
+
+def huellas(rep):
+    """Fingerprint de cada hallazgo de un informe de gitleaks."""
+    return sorted(str(x.get("Fingerprint")) for x in rep or [])
 
 
 def seccion_b():
@@ -652,56 +1147,155 @@ def seccion_b():
     # sintético commiteado. gitleaks debe encontrarlo en el historial y en el
     # directorio, y la salida no debe contener el token.
     token = token_sintetico()
+    # C3: otro token, en una línea con COMENTARIO_PERMITIR. Con
+    # --ignore-gitleaks-allow tiene que salir en los dos modos.
+    token_permitido = token_sintetico()
+    generica = clave_generica_sintetica()
     ctl = TEMPORAL / "control_git"
     ctl.mkdir()
-    escribir(ctl / "config.py", f'token = "{token}"\n')
-    ok_git = all(git_control(*a, cwd=ctl).rc == 0 for a in (["init", "-q"], ["add", "config.py"], ["commit", "-qm", "control"]))
-    if not ok_git:
-        raise Parada("no se pudo crear el repositorio de control con git")
-    r_ch, rep_ch = gitleaks_git(ctl / ".git", "control_historial.json")
-    control_historial = r_ch.rc == 1 and bool(rep_ch) and rep_ch[0].get("RuleID") == REGLA_GITLEAKS
+    crear_control_git(ctl, token, token_permitido)
+    # Los informes de gitleaks van a un volumen con nombre como 65534 (D14),
+    # no a un directorio del anfitrión.
+    volumen_salida("salida_gitleaks")
+    # C3: el .gitleaksignore real, copiado al temporal. Los controles pasan
+    # con él, por el mismo camino que los escaneos reales: así se ve que no
+    # tapa un token sintético (§3.3, punto 6). Si no existe, uno vacío: los
+    # escaneos siguen y los oráculos de abajo dan FALLA.
+    origen_ignore = RAIZ / FICHERO_IGNORE
+    contenido_ignore = origen_ignore.read_bytes() if origen_ignore.is_file() else b""
+    ignore_real = preparar_ignore(contenido_ignore, "real")
+    r_ch, rep_ch, commits_ch, total_ch = gitleaks_git(ctl, "control_historial", ignore_real)
+    hallazgos_ch = reglas_y_ficheros(rep_ch)
+    control_historial = r_ch.rc == 1 and (REGLA_GITLEAKS, "config.py") in hallazgos_ch
     pasa(control_historial, f"b) control: gitleaks git encuentra el token sintetico con la regla {REGLA_GITLEAKS}")
+    permitido_git = r_ch.rc == 1 and (REGLA_GITLEAKS, "permitido.py") in hallazgos_ch
+    pasa(permitido_git, "b) control: gitleaks git encuentra un token sintetico con el comentario de permitir "
+                        "(--ignore-gitleaks-allow)")
+    # Control del oráculo de commits, con literales: en el repositorio de
+    # control de 6 commits, gitleaks dice "3 commits scanned", la orden de
+    # commits_con_diff da 3 y rev-list --all --count da 6. Si falla
+    # cualquiera, el oráculo no está probado: SIN CONCLUSION.
+    escaneados_ch = re.findall(r"(\d+) commits scanned", r_ch.todo)
+    control_commits = escaneados_ch == ["3"] and commits_ch == 3 and total_ch == 6
+    if control_commits:
+        pasa(True, "b) control: en el repositorio de control, gitleaks informa '3 commits scanned', "
+                   "git log --numstat da 3 y rev-list --all --count da 6")
+    else:
+        sinc(f"b) control del oraculo de commits: gitleaks informa {escaneados_ch}, git log --numstat da "
+             f"{commits_ch} y rev-list --all --count da {total_ch} (se esperan 3, 3 y 6)")
+    # Control del modo dir (C3, §3.3, punto 6): una fuente con el token
+    # sintético (sin palabra clave delante, para que solo lo vea github-pat),
+    # el token con COMENTARIO_PERMITIR, una clave genérica sintética y su
+    # propio .gitleaksignore, que tapa el token con su huella exacta. Se
+    # copia con copiar_candidatos, la misma función que los candidatos reales.
+    fuente = TEMPORAL / "control_candidato"
+    escribir(fuente / "config.py", f'valor = "{token}"\n')
+    escribir(fuente / "permitido.py", f'valor = "{token_permitido}"  # {COMENTARIO_PERMITIR}\n')
+    escribir(fuente / "generico.py", f'clave_api = "{generica}"\n')
+    escribir(fuente / FICHERO_IGNORE, HUELLA_CONTROL + "\n")
     copia = TEMPORAL / "control_dir"
     copia.mkdir()
-    shutil.copyfile(ctl / "config.py", copia / "config.py")
-    r_cd, rep_cd = gitleaks("dir", "/c", "control_dir.json", montaje(copia, "/c"))
-    control_dir = r_cd.rc == 1 and bool(rep_cd) and rep_cd[0].get("RuleID") == REGLA_GITLEAKS
+    copiar_candidatos(fuente, ["config.py", "permitido.py", "generico.py", FICHERO_IGNORE], copia)
+    # C1: modos de la copia de control (el informe va al volumen de salida).
+    fijar_modos([copia])
+    # Con el ignore real: salen los dos tokens y la clave genérica.
+    r_cd, rep_cd = gitleaks("dir", "/c", "control_dir.json", montaje(copia, "/c"), ignore_real)
+    hallazgos_cd = reglas_y_ficheros(rep_cd)
+    control_dir = r_cd.rc == 1 and (REGLA_GITLEAKS, "/c/config.py") in hallazgos_cd
     pasa(control_dir, f"b) control: gitleaks dir encuentra el token sintetico con la regla {REGLA_GITLEAKS}")
-    textos = r_ch.todo + r_cd.todo + json.dumps(rep_ch) + json.dumps(rep_cd)
+    permitido_dir = r_cd.rc == 1 and (REGLA_GITLEAKS, "/c/permitido.py") in hallazgos_cd
+    pasa(permitido_dir, "b) control: gitleaks dir encuentra un token sintetico con el comentario de permitir "
+                        "(--ignore-gitleaks-allow)")
+    # Lo que tiene que quedar cuando solo se tapa el token de config.py.
+    sin_el_token = sorted([(REGLA_GENERICA, "/c/generico.py"), (REGLA_GITLEAKS, "/c/permitido.py")])
+    # Control del mecanismo: la huella del candidato, pasada por
+    # --gitleaks-ignore-path, tapa el token y nada más. Prueba que el camino
+    # del ignore funciona con huellas del modo dir con el prefijo /c/, y que
+    # esa huella habría tapado el token si el .gitleaksignore del candidato
+    # hubiera llegado a la copia.
+    ignore_control = preparar_ignore((HUELLA_CONTROL + "\n").encode("utf-8"), "control")
+    r_cm, rep_cm = gitleaks("dir", "/c", "control_mecanismo.json", montaje(copia, "/c"), ignore_control)
+    control_mecanismo = r_cm.rc == 1 and reglas_y_ficheros(rep_cm) == sin_el_token
+    pasa(control_mecanismo, f"b) control: por --gitleaks-ignore-path, la huella {HUELLA_CONTROL} tapa el token "
+                            "sintetico y solo ese hallazgo")
+    # Control de por qué la copia excluye .gitleaksignore: gitleaks dir lo
+    # carga por su cuenta desde la raíz de lo que escanea. La fuente, que sí
+    # lo lleva, escaneada sin --gitleaks-ignore-path, tapa el token.
+    # C1: modos de la fuente de control (el informe va al volumen de salida).
+    fijar_modos([fuente])
+    r_ca, rep_ca = gitleaks("dir", "/c", "control_autocarga.json", montaje(fuente, "/c"))
+    control_autocarga = r_ca.rc == 1 and reglas_y_ficheros(rep_ca) == sin_el_token
+    pasa(control_autocarga, "b) control: gitleaks dir carga por su cuenta el .gitleaksignore de lo que escanea: "
+                            "en una fuente que lo lleva, tapa el token sintetico")
+    negativo("b) un candidato con su propio .gitleaksignore no se tapa: la copia no lo lleva y el token sigue saliendo",
+             control_dir and fuera_de_la_copia(copia) == [] and (fuente / FICHERO_IGNORE).is_file(),
+             control_mecanismo and control_autocarga)
+    negativo(f"b) con el .gitleaksignore real, por el mismo camino, una huella ajena no tapa un {REGLA_GENERICA} "
+             "sintetico", r_cd.rc == 1 and (REGLA_GENERICA, "/c/generico.py") in hallazgos_cd, control_mecanismo,
+             f"rc={r_cd.rc} hallazgos={hallazgos_cd}")
+    informes_control = (rep_ch or []) + (rep_cd or []) + (rep_cm or []) + (rep_ca or [])
+    textos = r_ch.todo + r_cd.todo + r_cm.todo + r_ca.todo + json.dumps(informes_control)
     negativo("b) --redact: el token no aparece en la salida ni en los informes (Secret y Match = REDACTED)",
-             token not in textos and all(x.get("Secret") == "REDACTED" for x in (rep_ch or []) + (rep_cd or [])),
-             control_historial and control_dir)
+             token not in textos and token_permitido not in textos and generica not in textos
+             and all(x.get("Secret") == "REDACTED" for x in informes_control),
+             control_historial and control_dir and control_mecanismo and permitido_git and permitido_dir)
 
-    # Historial real: solo se monta .git, en solo lectura.
-    r, rep = gitleaks_git(RAIZ / ".git", "historial.json")
-    negativo("b) historial de Git: ningun hallazgo", r.rc == 0 and rep == [], control_historial,
+    # Historial real: un espejo propio del repositorio, en solo lectura. Primero
+    # sin el ignore: cada huella de 4 campos tiene que casar con un hallazgo
+    # real, y no puede haber otros (§3.3, punto 5). Es además el control del
+    # escaneo con el ignore: ve los hallazgos que el ignore tiene que tapar.
+    r_sin, rep_sin, commits_sin, _ = gitleaks_git(RAIZ, "historial_sin_ignore")
+    cobertura_sin = control_commits and re.findall(r"(\d+) commits scanned", r_sin.todo) == [str(commits_sin)]
+    # Las huellas esperadas salen de la lista literal, no del fichero que se prueba.
+    huellas_4 = sorted(e for e in entradas_ignore(IGNORE_GITLEAKS.encode("utf-8")) if e.count(":") == 3)
+    huellas_git = huellas(rep_sin)
+    negativo("b) historial sin el ignore: los hallazgos son exactamente las huellas de 4 campos de .gitleaksignore",
+             r_sin.rc == 1 and huellas_git == huellas_4, control_historial and cobertura_sin and permitido_git,
+             f"sobran={sorted(set(huellas_git) - set(huellas_4))} faltan={sorted(set(huellas_4) - set(huellas_git))}")
+    r, rep, commits, total = gitleaks_git(RAIZ, "historial", ignore_real)
+    # Oráculo de cobertura: gitleaks tiene que decir que escaneó los commits
+    # con diff del espejo (commits_con_diff). Si dice otra cosa (o nada),
+    # "ningún hallazgo" no prueba nada: SIN CONCLUSION, nunca PASA.
+    escaneados = re.findall(r"(\d+) commits scanned", r.todo)
+    cobertura = control_commits and escaneados == [str(commits)]
+    if not control_commits:
+        sinc("b) commits escaneados del historial: el control positivo fallo")
+    elif not cobertura:
+        sinc(f"b) gitleaks no informa los {commits} commits con diff del espejo (informa {escaneados})")
+    else:
+        pasa(True, f"b) gitleaks escanea los {commits} commits con diff del espejo, de {total} (git log --numstat)")
+    negativo("b) historial de Git: ningun hallazgo", r.rc == 0 and rep == [],
+             control_historial and cobertura and control_mecanismo and permitido_git,
              f"rc={r.rc} reglas={[x.get('RuleID') for x in rep or []]} ficheros={[x.get('File') for x in rep or []]}")
-    commits = re.search(r"(\d+) commits scanned", r.todo)
-    p(f"   commits escaneados: {commits.group(1) if commits else 'desconocido'}")
 
     # Candidatos a commit: lo seguido y lo nuevo no ignorado, copiado a un
-    # directorio temporal SIN secrets/ (no se abre nada de ese directorio).
+    # directorio temporal SIN secrets/ (no se abre nada de ese directorio) y
+    # sin FUERA_DE_LA_COPIA.
     r = ejecutar(["git", "ls-files", "-co", "--exclude-standard", "-z"], cwd=RAIZ)
     if r.rc != 0:
         raise Parada("git ls-files falla")
     candidatos = TEMPORAL / "candidatos"
-    copiados = []
-    for ruta in r.out.split("\0"):
-        if not ruta or ruta.startswith("secrets/"):
-            continue
-        origen = RAIZ / ruta
-        if not origen.is_file():  # borrado en el árbol de trabajo
-            continue
-        destino = candidatos / ruta
-        destino.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(origen, destino)
-        copiados.append(ruta)
+    copiados = copiar_candidatos(RAIZ, r.out.split("\0"), candidatos)
     en_secrets = [c.relative_to(candidatos).as_posix() for c in candidatos.rglob("*")
                   if c.relative_to(candidatos).as_posix().startswith("secrets")]
     pasa(copiados and not en_secrets, f"b) copia de candidatos: {len(copiados)} ficheros, ninguno bajo secrets/ {en_secrets if en_secrets else ''}".strip())
-    r, rep = gitleaks("dir", "/c", "candidatos.json", montaje(candidatos, "/c"))
+    fuera = fuera_de_la_copia(candidatos)
+    pasa(not fuera,
+         f"b) la copia de candidatos no lleva .gitleaksignore ni .gitleaks.toml {fuera if fuera else ''}".strip())
+    oraculos_ignore(contenido_ignore, candidatos)
+    # C1: modos de la copia de candidatos (el informe va al volumen de salida).
+    fijar_modos([candidatos])
+    # Sin el ignore: cada huella de 3 campos casa con un hallazgo real, y no
+    # hay otros. Es además el control del escaneo con el ignore.
+    r_sin, rep_sin = gitleaks("dir", "/c", "candidatos_sin_ignore.json", montaje(candidatos, "/c"))
+    huellas_3 = sorted(e for e in entradas_ignore(IGNORE_GITLEAKS.encode("utf-8")) if e.count(":") == 2)
+    huellas_dir = huellas(rep_sin)
+    negativo("b) candidatos sin el ignore: los hallazgos son exactamente las huellas de 3 campos de .gitleaksignore",
+             r_sin.rc == 1 and huellas_dir == huellas_3, control_dir and permitido_dir,
+             f"sobran={sorted(set(huellas_dir) - set(huellas_3))} faltan={sorted(set(huellas_3) - set(huellas_dir))}")
+    r, rep = gitleaks("dir", "/c", "candidatos.json", montaje(candidatos, "/c"), ignore_real)
     negativo("b) candidatos a commit (seguidos y nuevos no ignorados, sin secrets/): ningun hallazgo",
-             r.rc == 0 and rep == [], control_dir,
+             r.rc == 0 and rep == [], control_dir and control_mecanismo and permitido_dir,
              f"rc={r.rc} reglas={[x.get('RuleID') for x in rep or []]} ficheros={[x.get('File') for x in rep or []]}")
 
     # secrets/: Git solo sigue los dos ficheros públicos y nada más es candidato.
@@ -760,47 +1354,58 @@ def seccion_c_d():
     escribir(control / "alterado.txt", requirements_alterado())
     escribir(control / "control_bandit.py", CODIGO_BANDIT_CONTROL)
     guion = escribir(TEMPORAL / "python" / "guion.sh", GUION_PYTHON)
-    salida = TEMPORAL / "python" / "salida"
-    salida.mkdir(parents=True)
+    # /out es un volumen con nombre que escribe 65534 (D14): ya no vive dentro
+    # de guion.parent, que se monta de solo lectura.
+    volumen = volumen_salida("salida_python")
+
+    def salida(fichero):
+        return leer_volumen(volumen, fichero)
+
+    # C1: modos del guion, los controles, requirements.txt, los requisitos de
+    # las herramientas y app/.
+    fijar_modos([guion.parent, control, RAIZ / "requirements.txt",
+                 RAIZ / "tests" / "security" / "requisitos_escaneos.txt", RAIZ / "app"])
     r = herramienta(IMG_PYTHON, ["sh", "/trabajo/guion.sh"], red=True, tmp_exec=True, timeout=1200, montajes=[
-        montaje(guion.parent, "/trabajo"), montaje(salida, "/out", escritura=True), montaje(control, "/control"),
+        montaje(guion.parent, "/trabajo"), ["-v", f"{volumen}:/out"], montaje(control, "/control"),
         montaje(RAIZ / "requirements.txt", "/repo/requirements.txt"),
         montaje(RAIZ / "tests" / "security" / "requisitos_escaneos.txt", "/h/requisitos.txt"),
         montaje(RAIZ / "app", "/repo/app")])
-    if r.rc != 0 or leer(salida / "instalar.rc").strip() != "0":
-        p(leer(salida / "instalar.txt")[-600:])
+    if r.rc != 0 or salida("instalar.rc").strip() != "0":
+        # Con !r y sangrado: la salida no puede formar una línea publicable (K5d).
+        p(f"   {salida('instalar.txt')[-600:]!r}")
         raise SinRed("no se pudieron instalar pip-audit y bandit con --require-hashes")
-    pasa(leer(salida / "version_pip_audit.txt").strip() == VERSION_PIP_AUDIT, f"c) {VERSION_PIP_AUDIT} instalado con --require-hashes")
+    pasa(salida("version_pip_audit.txt").strip() == VERSION_PIP_AUDIT, f"c) {VERSION_PIP_AUDIT} instalado con --require-hashes")
 
     # pip-audit: control con Jinja2 2.10 y requirements.txt real.
-    ctl = json_de(salida / "audit_control.json")
+    ctl = json_volumen(volumen, "audit_control.json")
     avisos_ctl = {v["id"] for d in (ctl or {}).get("dependencies", []) for v in d.get("vulns", [])}
     control_audit = AVISO_CONTROL_PIP in avisos_ctl
     pasa(control_audit, f"c) control: pip-audit (OSV) detecta {AVISO_CONTROL_PIP} en jinja2 2.10")
     if not control_audit and not ctl:
-        p(leer(salida / "audit_control.err")[-400:])
-    real = json_de(salida / "audit_real.json")
+        # Con !r y sangrado: la salida no puede formar una línea publicable (K5d).
+        p(f"   {salida('audit_control.err')[-400:]!r}")
+    real = json_volumen(volumen, "audit_real.json")
     dependencias = (real or {}).get("dependencies", [])
     avisos = [(d["name"], d["version"], v["id"]) for d in dependencias for v in d.get("vulns", [])]
     leida = any(d["name"] == "fastapi" for d in dependencias)
     negativo(f"c) requirements.txt: ninguna vulnerabilidad conocida en {len(dependencias)} dependencias",
-             leer(salida / "audit_real.rc").strip() == "0" and not avisos, control_audit and leida, str(avisos))
+             salida("audit_real.rc").strip() == "0" and not avisos, control_audit and leida, str(avisos))
 
     # Integridad: pip-audit con --disable-pip solo exige que haya hash, no que
     # sea válido (pip_audit/_dependency_source/requirement.py). La validez la
     # comprueba pip al descargar los wheels de esta plataforma, igual que al
     # construir la imagen.
-    control_hash = leer(salida / "hash_control.rc").strip() != "0" and MENSAJE_HASH in leer(salida / "hash_control.txt")
+    control_hash = salida("hash_control.rc").strip() != "0" and MENSAJE_HASH in salida("hash_control.txt")
     pasa(control_hash, f"c) control: con los hashes de {PAQUETE_ALTERADO} alterados, pip download falla con '{MENSAJE_HASH}'")
     negativo("c) los hashes de requirements.txt coinciden con los ficheros de PyPI (pip download --require-hashes)",
-             leer(salida / "hash_real.rc").strip() == "0", control_hash, leer(salida / "hash_real.txt")[-400:])
+             salida("hash_real.rc").strip() == "0", control_hash, salida("hash_real.txt")[-400:])
 
     p("=== d) analisis estatico de app/ (bandit)")
-    pasa(leer(salida / "version_bandit.txt").splitlines()[:1] == [VERSION_BANDIT], f"d) {VERSION_BANDIT} instalado con --require-hashes")
-    ctl = json_de(salida / "bandit_control.json")
+    pasa(salida("version_bandit.txt").splitlines()[:1] == [VERSION_BANDIT], f"d) {VERSION_BANDIT} instalado con --require-hashes")
+    ctl = json_volumen(volumen, "bandit_control.json")
     control_bandit = any(x["test_id"] == TEST_BANDIT_CONTROL for x in (ctl or {}).get("results", []))
     pasa(control_bandit, f"d) control: bandit detecta {TEST_BANDIT_CONTROL} (subprocess con shell=True)")
-    real = json_de(salida / "bandit_real.json")
+    real = json_volumen(volumen, "bandit_real.json")
     if real is None:
         raise Parada("bandit no produjo JSON sobre app/")
     graves = [(x["test_id"], x["issue_severity"], x["filename"], x["line_number"]) for x in real["results"]
@@ -841,8 +1446,13 @@ def escanear(nombre=None, vex=None, extra=(), rootfs=None):
             "--skip-db-update", "--offline-scan", "--skip-version-check", "--no-progress", "-q", "--format", "json",
             "--show-suppressed", *extra]
     if vex is not None:
-        montajes.append(montaje(vex.parent, "/vex"))
+        # Solo el fichero VEX, no su directorio: el VEX real vive en
+        # tests/security, que no se monta entero (plan v8, decisión 1).
+        montajes.append(montaje(vex, f"/vex/{vex.name}"))
         args += ["--vex", f"/vex/{vex.name}"]
+    # C1: modos de las imágenes exportadas o del rootfs sintético, y del
+    # fichero VEX si se monta.
+    fijar_modos([TEMPORAL / "imagenes" if rootfs is None else rootfs, *([vex] if vex is not None else [])])
     r = trivy(args, montajes=montajes)
     try:
         return r, json.loads(r.out)
@@ -906,8 +1516,9 @@ def controles_sistema():
             escribir(rfs / fichero, contenido)
         r, informe = escanear(rootfs=rfs, vex=VEX)
         if informe is None:
-            pasa(False, f"e) control: Trivy no produjo JSON para el rootfs sintetico de {familia} {version_esperada}: "
-                        f"{r.err.strip()[-200:]}")
+            # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+            p(f"   {r.err.strip()[-200:]!r}")
+            pasa(False, f"e) control: Trivy no produjo JSON para el rootfs sintetico de {familia} {version_esperada}")
             resultado[clave] = False
             continue
         informado = so_informado(informe)
@@ -933,8 +1544,10 @@ def control_eosl():
         r, informe = escanear(rootfs=rfs, vex=VEX)
         so = ((informe or {}).get("Metadata") or {}).get("OS") or {}
         cumplido = so_informado(informe) == (familia, version) and so.get("EOSL") is True
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {so or r.err.strip()[-200:]!r}")
         pasa(cumplido, f"e) control: Trivy marca EOSL en un rootfs sintetico de {familia} {version} "
-                       f"(informa {so or r.err.strip()[-200:]})")
+                       "")
         resultado[familia] = cumplido
     return resultado
 
@@ -959,7 +1572,9 @@ def preparar_imagenes():
          "e) el broker se construye exactamente como la API (mismo build): escanear api la cubre")
     r = dc("build", "postgres", "api", "caddy")
     if r.rc != 0:
-        raise SinRed(f"no se pudieron construir las imagenes: {r.err.strip()[-300:]}")
+        # La salida de la orden va aparte, sangrada y con !r; la SIN CONCLUSION lleva solo literal (K5a).
+        p(f"   {r.err.strip()[-300:]!r}")
+        raise SinRed("no se pudieron construir las imagenes")
     # Las imágenes que no se construyen se descargan tal como las fija
     # docker-compose.yml (versión y digest).
     for servicio in ("redis", "mailpit"):
@@ -973,21 +1588,27 @@ def preparar_imagenes():
     for nombre in IMAGENES:
         r = ejecutar(["docker", "save", "-o", str(TEMPORAL / "imagenes" / f"{nombre}.tar"), NOMBRES[nombre]])
         if r.rc != 0:
-            raise Parada(f"docker save {NOMBRES[nombre]} falla: {r.err.strip()[-200:]}")
+            # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+            p(f"   {r.err.strip()[-200:]!r}")
+            raise Parada(f"docker save {NOMBRES[nombre]} falla")
     # Caché de la base de datos en un volumen del proyecto (se borra al final),
     # del usuario nobody: el único paso como root es este chown, con solo la
     # capacidad CHOWN.
     r = ejecutar(["docker", "volume", "create", NOMBRES["cache"]])
     if r.rc != 0:
         raise Parada("no se pudo crear el volumen de cache")
-    r = ejecutar(["docker", "run", "--rm", "--network", "none", "--user", "0", "--cap-drop", "ALL", "--cap-add", "CHOWN",
+    # Raíz de solo lectura y sin escalada: chown solo escribe en el volumen montado.
+    r = ejecutar(["docker", "run", "--rm", "--network", "none", "--read-only", "--security-opt", "no-new-privileges",
+                  "--user", "0", "--cap-drop", "ALL", "--cap-add", "CHOWN",
                   "--entrypoint", "chown", "-v", f"{NOMBRES['cache']}:/cache", IMG_TRIVY, "65534:65534", "/cache"])
     if r.rc != 0:
         raise Parada("no se pudo preparar el volumen de cache")
     r = trivy(["image", "--download-db-only", "--db-repository", DB_TRIVY, "--skip-version-check", "--no-progress", "-q"],
               red=True, timeout=600)
     if r.rc != 0:
-        raise SinRed(f"no se pudo descargar la base de datos de Trivy: {r.err.strip()[-300:]}")
+        # La salida de la orden va aparte, sangrada y con !r; la SIN CONCLUSION lleva solo literal (K5a).
+        p(f"   {r.err.strip()[-300:]!r}")
+        raise SinRed("no se pudo descargar la base de datos de Trivy")
 
 
 def seccion_e():
@@ -1023,15 +1644,15 @@ def seccion_e():
     negativo(f"e) caddy: la imagen no contiene {list(PAQUETES_SIN_CURL)} ({en_caddy})", en_caddy == [],
              en_base == sorted(PAQUETES_SIN_CURL), f"control: la base trae {en_base}")
 
-    # Caddy y postgres: el manifiesto linux/amd64 del índice fijado de su imagen
+    # api, caddy y postgres: el manifiesto linux/amd64 del índice fijado de su imagen
     # base. La espera de 14 días cuenta desde la subida de ese manifiesto, y el
     # índice se puede re-publicar sin cambiarlo (riscv64, atestaciones).
     # Control: el índice se puede leer y tiene alguna entrada linux/amd64; sin
     # él, la comparación con el literal no demostraría nada (SIN CONCLUSION).
-    # Las claves de la tabla son exactamente caddy y postgres (literal): una
+    # Las claves de la tabla son exactamente api, caddy y postgres (literal): una
     # imagen base nueva sin su manifiesto, o uno que sobra, se ve aquí.
-    pasa(set(MANIFIESTOS_AMD64) == {"caddy", "postgres"},
-         f"e) manifiestos amd64: la tabla es exactamente {{caddy, postgres}} ({sorted(MANIFIESTOS_AMD64)})")
+    pasa(set(MANIFIESTOS_AMD64) == {"api", "caddy", "postgres"},
+         f"e) manifiestos amd64: la tabla es exactamente {{api, caddy, postgres}} ({sorted(MANIFIESTOS_AMD64)})")
     for servicio, (imagen_base, manifiesto) in sorted(MANIFIESTOS_AMD64.items()):
         indice = indice_oci(imagen_base)
         amd64 = entradas_plataforma(indice, PLATAFORMA_AMD64)
@@ -1048,6 +1669,8 @@ def seccion_e():
     escribir(rfs / "usr/lib/python3.12/site-packages/Jinja2-2.10.dist-info/METADATA",
              "Metadata-Version: 2.1\nName: Jinja2\nVersion: 2.10\n")
     escribir(rfs / "etc/config.py", f'token = "{token}"\n')
+    # C1: modos del rootfs sintético de control.
+    fijar_modos([rfs])
     r = trivy(["rootfs", "/rfs", "--scanners", "vuln,secret", "--severity", SEVERIDADES, "--skip-db-update",
                "--offline-scan", "--skip-version-check", "--no-progress", "-q", "--format", "json"],
               montajes=[montaje(rfs, "/rfs")])
@@ -1127,7 +1750,9 @@ def seccion_e():
     for nombre in IMAGENES:
         r, informe = escanear(nombre, vex=VEX)
         if informe is None:
-            raise Parada(f"Trivy no produjo JSON para {nombre}: {r.err.strip()[-300:]}")
+            # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+            p(f"   {r.err.strip()[-300:]!r}")
+            raise Parada(f"Trivy no produjo JSON para {nombre}")
         vulns, suprimidas, secretos_img = hallazgos(informe)
         con_arreglo = sorted(graves_con_arreglo(vulns))
         sin_arreglo = sorted({(v["VulnerabilityID"], v["PkgName"], v.get("Status")) for _, v in vulns if not v.get("FixedVersion")})
@@ -1179,8 +1804,8 @@ def seccion_e():
             negativo(f"e) VEX {cve}: suprime el hallazgo en {nombre} (una declaracion sin efecto se revisa y se retira)",
                      (nombre, cve) in suprimidas_total, control_vex[nombre])
     # Y en ninguna imagen suprime nada más. Una declaración se ata a un paquete
-    # y su versión, no a una imagen: la de apt 3.0.3 pensada para la API
-    # taparía en silencio la misma CVE en cualquier otra imagen que volviera a
+    # y su versión, no a una imagen: la de apt 3.0.3 que se declaró para la API
+    # habría tapado en silencio la misma CVE en cualquier otra imagen que volviera a
     # traer esa versión. Lo suprimido tiene que ser exactamente CVES_VEX.
     # Control: con una supresión de más (inventada) la comparación falla.
     esperadas_sup = {(nombre, cve) for nombre, cves in CVES_VEX.items() for cve in cves}
@@ -1292,8 +1917,11 @@ def comprobar_version_postgres():
     # Igualdades positivas con literal: si no responden, FALLA, nunca un PASA vacío.
     pasa(entorno.get("PG_VERSION") == PG_VERSION,
          f"e) postgres: la imagen construida declara PG_VERSION={PG_VERSION} ({entorno.get('PG_VERSION')!r})")
+    # Sin el hash en el mensaje: un hex de 64 sin el prefijo sha256: tiene la
+    # forma de un secreto para el filtro del CI, que bloquearía la batería
+    # entera. La comparación es con el literal PG_SHA256 de esta batería.
     pasa(entorno.get("PG_SHA256") == PG_SHA256,
-         f"e) postgres: la imagen construida declara PG_SHA256={PG_SHA256}")
+         "e) postgres: la imagen construida declara el PG_SHA256 literal de la bateria")
     # Control: la misma función sobre JSON sintéticos. Una menor 18.99 con la
     # fecha de hace 30 días ya era elegible (FALLA); con la de hoy no (PENDIENTE).
     # Y 18.10 frente a 18.9 es mayor (tuplas de enteros, no cadenas).
@@ -1697,7 +2325,7 @@ COMPOSE_CONTROL_MAILPIT = """services:
 """
 # Lo único que mailpit puede llevar en environment: la configuración de TLS de
 # SERVIDOR (el cartero le entrega el correo por TLS). Literal, no derivado de
-# docker-compose.yml. En Mailpit 1.32.0, ConfigureTLS (internal/smtpd/smtpd.go)
+# docker-compose.yml. En Mailpit 1.34.0, ConfigureTLS (internal/smtpd/smtpd.go)
 # solo fija Certificates en el tls.Config del servidor: no pide ni verifica
 # certificados de cliente, así que no verifica cadenas ajenas.
 ENTORNO_MAILPIT = {
@@ -1772,7 +2400,9 @@ def mailpit_sin_salida(extra=()):
     r = ejecutar(BASE + list(extra) + ["--profile", "desarrollo", "config", "--format", "json"])
     configuracion = json_de_texto(r.out)
     if configuracion is None:
-        raise Parada(f"docker compose config no devuelve JSON: {r.err.strip()[-300:]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-300:]!r}")
+        raise Parada("docker compose config no devuelve JSON")
     mailpit = configuracion["services"]["mailpit"]
     redes = sorted(mailpit.get("networks") or {})
     return {
@@ -1808,11 +2438,15 @@ def adaptar(caddyfile=None, ruta="/etc/caddy/Caddyfile"):
     montajes = []
     if caddyfile is not None:
         montajes, ruta = [montaje(caddyfile.parent, "/c")], f"/c/{caddyfile.name}"
+        # C1: modos del directorio de control de Caddy (solo se monta si hay caddyfile).
+        fijar_modos([caddyfile.parent])
     r = ejecutar(["docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
                   *[x for m in montajes for x in m], "--entrypoint", "caddy", NOMBRES["caddy"], "adapt", "--config", ruta])
     configuracion = json_de_texto(r.out)
     if configuracion is None:
-        raise Parada(f"caddy adapt falla: {r.err.strip()[-300:]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-300:]!r}")
+        raise Parada("caddy adapt falla")
     servidores = configuracion["apps"]["http"]["servers"].values()
     return {"protocolos": [s.get("protocols") for s in servidores],
             "escucha": sorted(d.rsplit(":", 1)[1] for s in servidores for d in s.get("listen", [])),
@@ -1831,7 +2465,7 @@ def adaptar(caddyfile=None, ruta="/etc/caddy/Caddyfile"):
 
 
 def seccion_f():
-    p("=== f) alcanzabilidad de apt en la API (lo que sostiene el VEX) e invariantes de Caddy y mailpit")
+    p("=== f) apt en la API (invariante permanente) e invariantes de Caddy y mailpit")
     real = adaptar()
     control = adaptar(caddyfile_control(TEMPORAL / "caddy_adapt", [
         ("\tprotocols h1\n", "\tprotocols h1 h2\n"),
@@ -1925,7 +2559,8 @@ def seccion_f():
     if "CVE-2026-86144" in CVES_VEX.get("postgres", set()):
         comprobar_xinclude_postgres()
 
-    # CVE-2026-109518 en la API: apt nunca se ejecuta. Ninguna orden RUN del
+    # Invariante permanente de la API: apt nunca se ejecuta (sin declaración en el
+    # VEX desde el 8 de diciembre de 2026; ver la cabecera). Ninguna orden RUN del
     # Dockerfile lo llama (control: un Dockerfile con apt-get), la imagen
     # declara un usuario sin privilegios (control: la imagen base no declara
     # ninguno) y los servicios que la usan no lo cambian y van en solo lectura
@@ -1934,13 +2569,13 @@ def seccion_f():
     run_apt = ordenes_apt(DOCKERFILE_API.read_text(encoding="utf-8"))
     control_run = bool(ordenes_apt(DOCKERFILE_API_CONTROL))
     pasa(control_run, "f) api: control: un Dockerfile con apt-get se detecta")
-    negativo(f"f) api: ninguna orden RUN del Dockerfile llama a apt, apt-get ni dpkg (CVE-2026-109518) {run_apt}",
+    negativo(f"f) api: ninguna orden RUN del Dockerfile llama a apt, apt-get ni dpkg {run_apt}",
              not run_apt, control_run)
     ejecutar(["docker", "pull", "-q", IMG_PYTHON], timeout=600)
     usuario_api = usuario_imagen(NOMBRES["api"])
     control_usuario = usuario_imagen(IMG_PYTHON) == ""
     pasa(control_usuario, "f) api: control: la imagen base no declara usuario (root)")
-    negativo(f"f) api: la imagen declara USER {USUARIO_API} (CVE-2026-109518) ({usuario_api!r})",
+    negativo(f"f) api: la imagen declara USER {USUARIO_API} ({usuario_api!r})",
              usuario_api == USUARIO_API, control_usuario)
     compose_control_api = escribir(TEMPORAL / "api_control" / "compose.yml", COMPOSE_CONTROL_API)
     control_compose_api = servicios_api_sin_root(["-f", str(compose_control_api)])["api"] is False
@@ -1948,7 +2583,7 @@ def seccion_f():
     for extra, entorno in (([], "desarrollo"), (["-f", "compose.produccion.yaml"], "produccion")):
         real = servicios_api_sin_root(extra)
         for servicio in SERVICIOS_IMAGEN_API:
-            negativo(f"f) {entorno}: {servicio} sin otro usuario y con read_only (CVE-2026-109518)",
+            negativo(f"f) {entorno}: {servicio} sin otro usuario y con read_only",
                      real[servicio], control_compose_api)
 
     # ALPN real contra dos Caddy en marcha en una red interna: el de la imagen
@@ -1959,11 +2594,17 @@ def seccion_f():
     control_h2 = caddyfile_control(TEMPORAL / "caddy_alpn", [("\tprotocols h1\n", "\tprotocols h1 h2\n")])
     comun = ["docker", "run", "-d", "--network", red, "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
              "--tmpfs", "/data:uid=10002,gid=10002", "--tmpfs", "/config:uid=10002,gid=10002"]
+    # C1: modos de la configuración de Caddy que monta el contenedor de control.
+    fijar_modos([control_h2.parent])
     for alias, extra in (("real", []), ("control", montaje(control_h2.parent, "/etc/caddy"))):
         r = ejecutar(comun + ["--name", f"{PROYECTO}_caddy_{alias}", "--network-alias", alias, *extra, NOMBRES["caddy"]])
         if r.rc != 0:
-            raise Parada(f"no arranca el Caddy {alias}: {r.err.strip()[-200:]}")
+            # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+            p(f"   {r.err.strip()[-200:]!r}")
+            raise Parada(f"no arranca el Caddy {alias}")
     cliente = escribir(TEMPORAL / "alpn" / "alpn.py", CLIENTE_ALPN)
+    # C1: modos del directorio del cliente ALPN.
+    fijar_modos([cliente.parent])
     r = ejecutar(["docker", "run", "--rm", "--network", red, "--read-only", "--cap-drop", "ALL", "--security-opt",
                   "no-new-privileges", "--user", "65534:65534", *montaje(cliente.parent, "/alpn"),
                   IMG_PYTHON, "python", "-I", "/alpn/alpn.py", *[f"real:{x}" for x in PUERTOS_CADDY], "control:8443"],
@@ -2059,7 +2700,9 @@ def servicios_api_sin_root(extra=()):
                                       "--no-interpolate"])
     configuracion = json_de_texto(r.out)
     if configuracion is None:
-        raise Parada(f"docker compose config no devuelve JSON: {r.err.strip()[-300:]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-300:]!r}")
+        raise Parada("docker compose config no devuelve JSON")
     servicios = configuracion["services"]
     return {s: servicios[s].get("user", USUARIO_API) == USUARIO_API and servicios[s].get("read_only") is True
             for s in SERVICIOS_IMAGEN_API}
@@ -2077,11 +2720,15 @@ def seccion_g():
     escribir(cfg / "control" / "Dockerfile", DOCKERFILE_CONTROL)
     # --skip-check-update: las comprobaciones que trae el binario fijado, sin
     # descargar otro artefacto que cambia.
+    # C1: modos de las copias de los Dockerfiles.
+    fijar_modos([cfg])
     r = trivy(["config", "/cfg", "--severity", SEVERIDADES, "--skip-check-update", "--skip-version-check", "-q", "--format", "json"],
               montajes=[montaje(cfg, "/cfg")])
     informe = json_de_texto(r.out)
     if informe is None:
-        raise Parada(f"trivy config no produjo JSON: {r.err.strip()[-300:]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-300:]!r}")
+        raise Parada("trivy config no produjo JSON")
     fallos = {res["Target"]: [m["ID"] for m in res.get("Misconfigurations") or []] for res in informe.get("Results") or []}
     control = CHECK_CONTROL_DOCKERFILE in fallos.get("control/Dockerfile", [])
     pasa(control, f"g) control: un Dockerfile sin USER da {CHECK_CONTROL_DOCKERFILE}")
@@ -2134,8 +2781,11 @@ def lock_npm(directorio, vex=None):
             "--skip-version-check", "--no-progress", "-q", "--format", "json"]
     montajes = [montaje(directorio, "/lock")]
     if vex is not None:
-        montajes.append(montaje(vex.parent, "/vex"))
+        # Solo el fichero VEX, no su directorio (plan v8, decisión 1).
+        montajes.append(montaje(vex, f"/vex/{vex.name}"))
         args += ["--vex", f"/vex/{vex.name}", "--show-suppressed"]
+    # C1: modos del directorio del lock y del fichero VEX si se monta.
+    fijar_modos([directorio, *([vex] if vex is not None else [])])
     r = trivy(args, montajes=montajes)
     return r, json_de_texto(r.out)
 
@@ -2227,7 +2877,9 @@ def seccion_j():
         p("   j) VEX del lock: sin declaraciones, no aplica")
     r, informe = lock_npm(real_dir, vex=VEX)
     if informe is None:
-        raise Parada(f"Trivy no produjo JSON para spa/package-lock.json: {r.err.strip()[-300:]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-300:]!r}")
+        raise Parada("Trivy no produjo JSON para spa/package-lock.json")
     if CVES_VEX_LOCK:
         suprimidas = {m["Finding"]["VulnerabilityID"] for m in hallazgos(informe)[1]
                       if m.get("Status") == "not_affected" and str(m.get("Source", "")).endswith(VEX.name)}
@@ -2269,7 +2921,9 @@ def seccion_j():
     r = ejecutar(["git", "show", "HEAD:spa/package-lock.json"], cwd=RAIZ)
     lock_head = json_de_texto(r.out)
     if lock_head is None:
-        raise Parada(f"git show HEAD:spa/package-lock.json falla: {r.err.strip()[-200:]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-200:]!r}")
+        raise Parada("git show HEAD:spa/package-lock.json falla")
     nombre_ctl, numero_ctl, hoy_ctl = CONTROL_RECIENTE
     control_reciente = reciente(publicada(nombre_ctl, numero_ctl), hoy_ctl)
     pasa(control_reciente, f"j) control: {nombre_ctl} {numero_ctl} evaluada el {hoy_ctl.date()} tiene menos de {DIAS_ESPERA} dias")
@@ -2288,20 +2942,24 @@ def seccion_j():
 # ---------------------------------------------------------------------------
 def seccion_h():
     p("=== h) SBOM CycloneDX por imagen")
-    salida = TEMPORAL / "sbom"
-    salida.mkdir()
+    # /out es un volumen con nombre que escribe 65534 (D14).
+    volumen = volumen_salida("salida_sbom")
     shutil.rmtree(DIR_SBOM, ignore_errors=True)
     DIR_SBOM.mkdir()
+    # C1: modos de las imágenes exportadas; antes del bucle, que no cambia
+    # nada de lo montado.
+    fijar_modos([TEMPORAL / "imagenes"])
     for nombre in IMAGENES:
         r = trivy(["image", "--input", f"/img/{nombre}.tar", "--format", "cyclonedx", "--output", f"/out/{nombre}.cdx.json",
                    "--skip-db-update", "--offline-scan", "--skip-version-check", "--no-progress", "-q"],
-                  montajes=[montaje(TEMPORAL / "imagenes", "/img"), montaje(salida, "/out", escritura=True)])
-        sbom = json_de(salida / f"{nombre}.cdx.json")
+                  montajes=[montaje(TEMPORAL / "imagenes", "/img"), ["-v", f"{volumen}:/out"]])
+        texto_sbom = leer_volumen(volumen, f"{nombre}.cdx.json")
+        sbom = json_de_texto(texto_sbom)
         componentes = (sbom or {}).get("components") or []
         pasa(r.rc == 0 and (sbom or {}).get("bomFormat") == "CycloneDX" and len(componentes) > 0,
              f"h) {nombre}: SBOM CycloneDX con {len(componentes)} componentes")
         if sbom is not None:
-            shutil.copyfile(salida / f"{nombre}.cdx.json", DIR_SBOM / f"{nombre}.cdx.json")
+            (DIR_SBOM / f"{nombre}.cdx.json").write_text(texto_sbom, encoding="utf-8", newline="")
         if nombre == "api":
             pasa(any((c.get("name"), c.get("version")) == SBOM_API_CONTROL for c in componentes),
                  f"h) api: el SBOM contiene {SBOM_API_CONTROL[0]} {SBOM_API_CONTROL[1]} (el de requirements.txt)")
@@ -2326,7 +2984,8 @@ def limpiar():
     for alias in ("real", "control"):
         ejecutar(["docker", "rm", "-f", f"{PROYECTO}_caddy_{alias}"])
     ejecutar(["docker", "network", "rm", NOMBRES["red"]])
-    ejecutar(["docker", "volume", "rm", NOMBRES["cache"]])
+    for clave in ("cache", "salida_gitleaks", "salida_python", "salida_sbom"):
+        ejecutar(["docker", "volume", "rm", NOMBRES[clave]])
     return dc("down", "-v", "--rmi", "local")
 
 
@@ -2385,7 +3044,8 @@ def recursos_previos():
 def main():
     global ESTADO_GIT_ARRANQUE, TEMPORAL
     ESTADO_GIT_ARRANQUE = estado_git()
-    NOMBRES.update(cache=f"{PROYECTO}_trivy", red=f"{PROYECTO}_alpn")
+    NOMBRES.update(cache=f"{PROYECTO}_trivy", red=f"{PROYECTO}_alpn", salida_gitleaks=f"{PROYECTO}_gitleaks",
+                   salida_python=f"{PROYECTO}_python", salida_sbom=f"{PROYECTO}_sbom")
     if ejecutar(["docker", "info", "--format", "{{.ServerVersion}}"]).rc != 0:
         p("PARADA: docker info falla")
         terminar(parada=True)
@@ -2411,8 +3071,9 @@ def main():
                         seccion_j):
             try:
                 seccion()
-            except SinRed as e:
-                # Sin red no hay conclusión posible sobre lo que dependía de ella.
+            except (SinRed, SinLectura) as e:
+                # Sin red (o sin poder leer un volumen de salida) no hay
+                # conclusión posible sobre lo que dependía de ello.
                 sinc(f"{seccion.__name__}: {e}")
                 if seccion is seccion_e:
                     break  # f) a j) dependen de las imágenes y de la base de datos
@@ -2421,7 +3082,10 @@ def main():
         p(f"PARADA: {parada}")
     except Exception:  # noqa: BLE001 - error inesperado del propio test: se informa y se limpia
         parada = "error inesperado en el test"
-        p("ERROR INESPERADO:\n" + traceback.format_exc())
+        # La cabecera sola, para que el filtro la publique; la traza, con !r
+        # y sangrada en otra línea que no se publica (K5c).
+        p("ERROR INESPERADO:")
+        p(f"   {traceback.format_exc()!r}")
     finally:
         if parada is not None:
             limpiar()

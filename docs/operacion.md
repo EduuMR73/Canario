@@ -88,7 +88,7 @@ En el **VPS** (`ssh ovh`, bash). Todo lo de Docker va con `sudo`: el usuario del
 
    ```bash
    git clone https://github.com/EduuMR73/Canario.git ~/apps/canario
-   cd ~/apps/canario
+   cd ~/apps/canario  # después, "Traerla al VPS" y el oráculo de "Etiqueta produccion" (más abajo)
    ```
 
 3. Generar los secretos **en el VPS**. No se copian del PC: cada instalación tiene los suyos. Después, copia de la clave maestra fuera del VPS, como en la puesta en marcha.
@@ -153,7 +153,7 @@ En el **VPS** (`ssh ovh`, bash). Todo lo de Docker va con `sudo`: el usuario del
 
 ### Actualizar
 
-Cada cambio se prueba en el PC y se despliega igual: el paso 1, el 2 (en vez de `git clone`, `cd ~/apps/canario` y `git pull --ff-only`), el 3 y el 4, todos desde `~/apps/canario`. Tres cambios respecto a la primera vez, los dos primeros para poder revertir (más abajo, "Revertir"):
+Cada cambio se prueba en el PC y se despliega igual: el paso 1, el 2 (en vez de `git clone`, `cd ~/apps/canario` y los pasos de "Traerla al VPS" con su oráculo, nunca un `git pull` de `main`: más abajo, "Etiqueta `produccion`"), el 3 y el 4, todos desde `~/apps/canario`. Tres cambios respecto a la primera vez, los dos primeros para poder revertir (más abajo, "Revertir"):
 
 1. **En el paso 1, el `scp` va a `ovh:canario-imagenes-nueva.tar`** y el paso 2 carga ese fichero (`sudo docker load -i ~/canario-imagenes-nueva.tar`): `~/canario-imagenes.tar` es la versión que corre, y no se pisa.
 2. **Antes de ese `docker load`** (en el VPS, bash), se etiquetan las cinco imágenes actuales como `:anterior`:
@@ -206,7 +206,7 @@ El paso 3 se repite siempre: `generar_secretos.py` nunca sobrescribe un fichero 
 
 La API (imagen `canario-api`) y la SPA (va dentro de `canario-caddy`) se despliegan y se revierten juntas, siempre de la misma versión del repositorio: el paso 1 construye las dos y el 4 las arranca a la vez (el procedimiento para revertir, abajo). Nunca se cambia una sola de esas imágenes. Hay contratos entre las dos que no se comprueban en marcha. Por ejemplo, la vuelta de Google al vincular una cuenta va a `/cuenta/externas` (`app/rutas_externo.py`, `DESTINOS`); con una API nueva y una SPA vieja, o al revés, esa vuelta cae en una página que no completa el vínculo, y la persona no ve ningún error.
 
-Después de cada `git pull`, la copia instalada del reconciliador tiene que ser igual a la del repositorio (más abajo). `cmp` no dice nada si son iguales:
+Después de cada `git checkout --detach produccion`, la copia instalada del reconciliador tiene que ser igual a la del repositorio (más abajo). `cmp` no dice nada si son iguales:
 
 ```bash
 sudo cmp despliegue/reconectar_traefik.py /usr/local/sbin/canario-reconectar-traefik.py
@@ -240,6 +240,101 @@ for s in postgres api broker caddy cartero; do i=$s; [ "$s" = cartero ] && i=api
 ```
 
 Las dos columnas de cada fila tienen que ser iguales. Revertir no deshace datos ni esquema: sin migraciones, solo vale si la versión nueva no cambió `db/init/` (arriba, "Actualizar una instalación existente"). La etiqueta `:anterior` se pisa en la siguiente actualización: guarda una sola versión atrás.
+
+**Límite: revertir no devuelve el código.** Hoy revertir solo cambia las imágenes. El código del VPS (el checkout de `produccion`) se queda en la versión nueva, y `up -d` lee del árbol de `~/apps/canario` el `docker-compose.yml`, el `compose.produccion.yaml` y `db/init/`. Consecuencia: las imágenes viejas arrancan con el compose y la configuración de la versión nueva, y los `cmp` del reconciliador y de las copias comparan con la versión nueva. Si la versión nueva cambió alguno de esos ficheros, la vuelta atrás no es completa y puede no arrancar o arrancar con una configuración que no se probó con esas imágenes. El arreglo (la revisión del repositorio dentro de cada imagen, etiquetas fijas por despliegue y un oráculo de que el HEAD del VPS es esa revisión) está pendiente de su propio bloque; no está hecho (informe de pruebas, sección 9, errata main-1).
+
+### Etiqueta `produccion`
+
+Lo que corre en el VPS es la etiqueta anotada `produccion`, no `main`. `main` avanza con cada fusión que pasa el CI, y eso no despliega nada: desplegar es mover la etiqueta, una decisión explícita sobre un commit con nombre. Si el VPS siguiera a `main`, cualquier fusión dejaría producción a un `git pull` de cambiar sin que nadie lo decidiera (informe de pruebas, sección 9, errata main-1).
+
+**El commit esperado se escribe antes, a mano, en el registro de despliegues (abajo), y nunca se lee del remoto.** Si lo esperado saliera de GitHub, quien moviera la etiqueta (T1195.002) movería también lo esperado, y el oráculo daría por bueno cualquier commit. El registro está versionado: un cambio en él se ve en el historial.
+
+#### Registro de despliegues
+
+| Fecha | Commit esperado (SHA completo) | Motivo | Cómo se movió la etiqueta |
+|---|---|---|---|
+| 10/12/2026 (decidido; etiqueta por crear) | `677104a08fc42b5ac1d9d1cd9fd9a0eb1b78acf7` | El `origin/main` desplegable del 08/12/2026, antes de fusionar el CI (errata main-1) | Creación, antes del ruleset de etiquetas. Bypass del ruleset: `actor_id` y `bypass_mode` por anotar al crearlo |
+
+#### Crearla (una sola vez)
+
+En el **PC** (PowerShell, en la raíz del repositorio):
+
+```powershell
+git tag -a produccion 677104a08fc42b5ac1d9d1cd9fd9a0eb1b78acf7 -m "produccion: version desplegada en el VPS"
+git push origin refs/tags/produccion
+```
+
+Anotada (`-a`) y no ligera: guarda quién la creó, cuándo y por qué, y el oráculo de abajo solo funciona con una anotada. El paso 1 de "Actualizar" se construye en el PC desde ese mismo commit, con el árbol limpio: las imágenes y el código del VPS tienen que ser de la misma versión (arriba, API y SPA juntas).
+
+#### Traerla al VPS (siempre igual)
+
+En el **VPS** (bash, en `~/apps/canario`), en el paso 2 de "Actualizar" y también la primera vez, después del `git clone`. Es el único camino: ni `git pull` ni `git fetch --tags`.
+
+```bash
+git fetch origin '+refs/tags/produccion:refs/tags/produccion'; echo "fetch: $?"
+git checkout --detach produccion
+git status --porcelain -uall
+```
+
+- `fetch: 0` o se para: sin la etiqueta al día, el `checkout` dejaría la versión de antes sin avisar.
+- El `+` hace falta porque git no actualiza una etiqueta que ya existe en local sin `+` o `--force` (documentación de git, desde la versión 2.20). Con una sola orden para la primera vez y las siguientes no hay dos caminos, y no se traen etiquetas ajenas.
+- `--detach` deja el HEAD en el commit, sin rama local: no queda ninguna rama que un `git pull` por costumbre pudiera adelantar a `main`.
+- `git status` no tiene que decir nada.
+
+#### Oráculo
+
+En el PC (PowerShell) y en el VPS (bash), respectivamente:
+
+```powershell
+git ls-remote origin 'refs/tags/produccion^{}'
+```
+
+```bash
+git rev-parse HEAD
+```
+
+Los dos tienen que dar, cada uno por su lado, el commit de la última fila del registro de despliegues, copiado a mano de la copia LOCAL de este fichero en el PC, en el commit que hizo Eduardo (hoy `677104a08fc42b5ac1d9d1cd9fd9a0eb1b78acf7`). Nunca de la tabla que se ve en GitHub ni de la del VPS: quien pueda mover la etiqueta también puede editar la tabla en el remoto. Que coincidan entre sí no basta: los dos salen de la etiqueta remota. `^{}` pide el commit al que apunta la etiqueta; sin él, `ls-remote` da el hash del objeto de la etiqueta, que es otro. Esa línea solo existe si la etiqueta es anotada, así que el oráculo también lo prueba. Las comillas simples hacen que el shell pase `^{}` tal cual.
+
+#### Ruleset de etiquetas en GitHub (defensa en profundidad)
+
+Las reglas de la rama por defecto no cubren las etiquetas: para eso están los rulesets de etiquetas. Se crea uno desde la web, después de crear la etiqueta (Settings → Rules → New tag ruleset), con:
+
+- destino `tag`, `enforcement` `active`;
+- condición `ref_name.include` = `["refs/tags/produccion"]`;
+- reglas `update`, con `"parameters": {"update_allows_fetch_and_merge": false}` (booleano obligatorio en la referencia REST), y `deletion`, sin parámetros: nadie la mueve ni la borra;
+- en la lista de bypass, solo "Repository admin" (el propietario).
+
+Se crea desde la web y no con un JSON escrito a mano para no inventar el `actor_id` del bypass: se lee el JSON real con la segunda orden de abajo, y su `actor_id` y `bypass_mode: always` se copian como literal en la columna "Cómo se movió la etiqueta" de la fila de creación del registro. Si la web no ofrece ese rol, el ruleset va sin bypass y se usa el plan B del paso 2 de "Desplegar una versión nueva" (desactivarlo, mover la etiqueta y reactivarlo, anotado en el registro).
+
+Oráculo, en el PC (PowerShell):
+
+```powershell
+gh api repos/EduuMR73/Canario/rulesets
+gh api repos/EduuMR73/Canario/rulesets/<id>
+```
+
+La primera tiene que listar el ruleset con `"target":"tag"` y `"enforcement":"active"`; la segunda, con el `<id>` de la primera, la condición y las dos reglas de arriba (con `update_allows_fetch_and_merge` en `false`), y un solo actor de bypass, con el `actor_id` y el `bypass_mode` `always` anotados en el registro. El ruleset no sustituye al oráculo del commit: protege la etiqueta remota, y el oráculo comprueba lo que corre.
+
+#### Desplegar una versión nueva
+
+Nunca con un `pull` de `main`. En este orden:
+
+1. Se elige el commit (C) y se añade su fila al registro de despliegues, con el SHA completo, en un commit con push. Desde ahí, lo esperado es esa fila.
+2. Se mueve la etiqueta en el PC con el bypass del propietario:
+
+   ```powershell
+   git tag -a -f produccion <C> -m "produccion: <motivo>"
+   git push --force origin refs/tags/produccion
+   ```
+
+   Si el bypass no está disponible, se desactiva el ruleset de forma explícita (`enforcement` `disabled`), se mueve la etiqueta y se vuelve a activar enseguida, con el oráculo del ruleset otra vez en `active`. Cómo se hizo queda escrito en la columna "Cómo se movió la etiqueta" del registro.
+3. En el VPS, "Traerla al VPS" y el oráculo, con el SHA de la nueva fila.
+
+La alternativa es una etiqueta anotada nueva por versión (por ejemplo, `produccion-AAAAMMDD`), que no necesita forzar nada y deja el historial en las etiquetas, a cambio de cambiar el nombre en el oráculo, en el ruleset, en este apartado y en `comprobar_push` cada vez.
+
+**Firma, no adoptada.** Una etiqueta firmada (`git tag -s`), verificada en el VPS con la clave pública del autor, sería más fuerte: el VPS no tendría que fiarse de GitHub para saber quién la puso. No se adopta ahora porque exige gestionar una clave de firma en el PC y su verificación en el VPS, que no están preparadas, y el riesgo que cubre (que alguien mueva la etiqueta) ya lo detectan el SHA esperado escrito a mano y el ruleset.
+
+`comprobar_push` (`tests/produccion/lanzar.py`) todavía compara con `refs/heads/main`: antes de cualquier prueba de producción hay que adaptarlo a la etiqueta y al SHA esperado (errata main-1). Lo mismo con C4 (`tests/produccion/lanzar.py:2509-2510`, llamado en `:2653`), que compara el HEAD del VPS con el del PC: hay que adaptarlo a la etiqueta antes de cualquier prueba de producción.
 
 ### Reconexión automática de Traefik
 
@@ -419,7 +514,7 @@ Remove-Item -Recurse -Force $T
 
 `Remove-Item` no sobrescribe el contenido: la protección real es que el disco esté cifrado (BitLocker). Si no lo está, `cipher /w:$env:LOCALAPPDATA` sobrescribe el espacio libre (tarda).
 
-**4. En el VPS** (bash, en `~/apps/canario`, después del `git pull`):
+**4. En el VPS** (bash, en `~/apps/canario`, después del `git checkout --detach produccion`):
 
 ```bash
 # age 1.3.2: solo el binario "age" (age-keygen no hace falta: las claves privadas no están en el VPS)
@@ -456,7 +551,7 @@ sudo systemd-analyze security canario-copia-base.service
 
 `verify` no tiene que decir nada y `calendar` tiene que mostrar la hora siguiente de cada timer. Las unidades llevan `SystemCallFilter=@system-service`, `MemorySwapMax=0`, `LimitCORE=0` y `PrivateIPC=yes` (esta última pide systemd 248 o posterior; Ubuntu 24.04 trae la 255). No llevan `ProtectProc=invisible` ni `ProcSubset=pid`: la página de `systemd.exec(5)` dice que el primero no afecta a root y que el segundo no es adecuado para la mayoría de los programas no triviales, y no se ha comprobado que Python, docker y age lo toleren. Si una directiva rompe la unidad (el filtro de llamadas mata con `SIGSYS`; se ve en el journal), se quita esa sola y se anota el motivo en la unidad. El endurecimiento no cuenta como control frente a root: el control es que solo root cambie el script, las unidades y `/etc/canario-copias`, y que la clave de B2 solo pueda escribir.
 
-Después de cada `git pull`, `cmp` no dice nada si las copias instaladas son iguales a las del repositorio:
+Después de cada `git checkout --detach produccion`, `cmp` no dice nada si las copias instaladas son iguales a las del repositorio:
 
 ```bash
 sudo cmp despliegue/copias.py /usr/local/sbin/canario-copias.py

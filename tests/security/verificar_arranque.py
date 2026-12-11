@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Batería de pruebas de seguridad de la conexión a PostgreSQL y del arranque
 verificado de la API (app/bd.py, app/verificacion_arranque.py y
 app/principal.py).
@@ -40,10 +39,13 @@ el resultado global es OK.
 
 Solo usa la biblioteca estándar.
 """
+import importlib.util
 import json
+import os
 import pathlib
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -51,6 +53,27 @@ import time
 import traceback
 
 RAIZ = pathlib.Path.cwd()
+
+# C1: fija y comprueba con stat los modos de lo que se monta en los
+# contenedores (tests/security/modos_montaje.py). Se carga desde la ruta de
+# este mismo fichero, y no con un import normal, para que funcione también con
+# python -I (que no añade el directorio del script a sys.path) y no dependa del
+# directorio actual. Se enlaza por atributo, no por import. Si la ruta es un
+# enlace simbólico o no es un fichero normal, se para: se ejecutaría código de
+# otro sitio.
+_RUTA_MODOS = pathlib.Path(__file__).resolve().parent / "modos_montaje.py"
+try:
+    _MODO_RUTA_MODOS = os.lstat(_RUTA_MODOS).st_mode
+except OSError:
+    _MODO_RUTA_MODOS = 0
+if not stat.S_ISREG(_MODO_RUTA_MODOS):
+    # Aún no existe p(): SystemExit escribe el mensaje en stderr, que
+    # ejecutar_ci.py junta con stdout, y sale con 1 (K5c).
+    raise SystemExit("PARADA: modos_montaje.py no existe o no es un fichero normal")
+_espec = importlib.util.spec_from_file_location("modos_montaje", _RUTA_MODOS)
+_modulo = importlib.util.module_from_spec(_espec)
+_espec.loader.exec_module(_modulo)
+fijar_modos = _modulo.fijar_modos
 PROYECTO = "canario_arranque"
 SALIDA = pathlib.Path(tempfile.gettempdir()) / "verificacion_arranque.txt"
 BASE = ["docker", "compose", "-p", PROYECTO, "-f", "docker-compose.yml"]
@@ -318,6 +341,9 @@ class Parada(Exception):
 
 
 def p(texto=""):
+    # Un salto de línea o un retorno de carro dentro de texto no puede crear
+    # otra línea en el log: el filtro del CI publica línea a línea (K5c).
+    texto = texto.replace("\r", "\\r").replace("\n", "\\n")
     print(texto, flush=True)
     lineas_salida.append(texto)
 
@@ -351,7 +377,12 @@ def sinc(texto):
 
 def negativo(nombre, cond, control_ok, detalle=""):
     if not control_ok:
-        sinc(f"{nombre}: el control positivo fallo {detalle}".rstrip())
+        # El detalle va en una línea sangrada aparte, como en pasa(): el
+        # filtro del CI publica la línea SIN CONCLUSION y el detalle puede
+        # arrastrar la salida de una orden (tests/security/ejecutar_ci.py).
+        sinc(f"{nombre}: el control positivo fallo")
+        if detalle:
+            p(f"   {detalle}")
         return
     pasa(cond, nombre)
     if not cond and detalle:
@@ -393,10 +424,13 @@ IMAGEN_API = ""
 def seccion_a():
     global IMAGEN_API
     p("=== a) arranque verificado")
+    # C1: modos de db/ (pg_hba.conf e init) y de los secretos que monta compose
+    # (secrets/ no se abre: solo se comprueban sus ficheros con stat).
+    fijar_modos([RAIZ / "db", RAIZ / "secrets"], excluir=("secrets",))
     r = dc("up", "-d", "--build", "--wait", "postgres", "api")
     p(f"up -d --build --wait postgres api -> codigo {r.rc}")
     if r.rc != 0:
-        p(r.todo.strip()[-1500:])
+        p(f"   {r.todo.strip()[-1500:]!r}")
         raise Parada("no arranca la API")
     IMAGEN_API = ejecutar(["docker", "inspect", "--format", "{{.Config.Image}}", contenedor("api")]).out.strip()
     registro = logs_api()
@@ -462,6 +496,11 @@ def claves_falsas():
 def arrancar_api_temporal(etiqueta, fichero):
     """Arranca la imagen de la API con otro secreto y devuelve su log."""
     nombre = f"{PROYECTO}_api_{etiqueta}"
+    # C1: claves_falsas() crea las claves la primera vez que se llama (dentro
+    # de la orden de abajo); se llama antes, es idempotente, para que existan
+    # cuando se fijan sus modos junto con el secreto que se monta.
+    claves_falsas()
+    fijar_modos([fichero, TEMPORAL / "claves_falsas"])
     ejecutar(["docker", "run", "-d", "--name", nombre, "--network", f"{PROYECTO}_data",
               "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
               "--mount", f"type=bind,src={fichero},dst={SECRETO_API},readonly", *claves_falsas(),
@@ -478,12 +517,17 @@ def seccion_c():
     p("=== c) contexto de empresa (codigo real de app/bd.py)")
     r = sup(DATOS_PRUEBA)
     if r.rc != 0:
-        raise Parada(f"no se pudieron insertar los datos de prueba: {r.err.strip()[:300]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:300]!r}")
+        raise Parada("no se pudieron insertar los datos de prueba")
     r = dc("exec", "-T", "api", "python", "-c", PRUEBA_CONTEXTO)
     try:
         res = json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        sinc(f"c) no se pudo ejecutar la prueba de contexto: {r.err.strip()[-400:]!r}")
+        # El motivo y el código en la línea de resultado; la salida de la orden,
+        # en una línea sangrada aparte, que el filtro del CI no publica.
+        sinc(f"c) no se pudo ejecutar la prueba de contexto (codigo {r.rc})")
+        p(f"   {r.err.strip()[-400:]!r}")
         return
     p(f"   resultado: {res}")
     control = res.get("misma_conexion") is True
@@ -502,8 +546,10 @@ def seccion_c():
     negativo("c) una conexion devuelta con contexto de sesion se descarta",
              res.get("arrastre_descartado") is True and res.get("contexto_tras_arrastre") in ("", None),
              control, f"resultado: {res}")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[-300:]!r}")
     negativo("c) el descarte queda registrado en el log", TEXTO_ARRASTRE in r.err,
-             res.get("arrastre_descartado") is True, f"stderr: {r.err.strip()[-300:]!r}")
+             res.get("arrastre_descartado") is True, "stderr")
     for linea in r.err.splitlines():
         if TEXTO_ARRASTRE in linea:
             p(f"   log de descarte literal: {linea!r}")
@@ -538,7 +584,10 @@ def seccion_d():
         previas = logs_api().count(mensaje)
         r = sup(provocar)
         if r.rc != 0:
-            sinc(f"d) {identificador}: no se pudo provocar la desviacion: {r.err.strip()[:200]}")
+            # El motivo y el código en la línea de resultado; la salida de la orden,
+            # en una línea sangrada aparte, que el filtro del CI no publica.
+            sinc(f"d) {identificador}: no se pudo provocar la desviacion (codigo {r.rc})")
+            p(f"   {r.err.strip()[:200]!r}")
             continue
         dc("restart", "api")
         # Valores de esta vuelta, enlazados de forma explícita (esperar los usa
@@ -614,7 +663,10 @@ def sonda(etiqueta, veces, intervalo=0, hasta_404=False, limite=0):
     try:
         return json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        sinc(f"{etiqueta}: la sonda no devolvio resultado: {r.err.strip()[-300:]!r}")
+        # El motivo y el código en la línea de resultado; la salida de la orden,
+        # en una línea sangrada aparte, que el filtro del CI no publica.
+        sinc(f"{etiqueta}: la sonda no devolvio resultado (codigo {r.rc})")
+        p(f"   {r.err.strip()[-300:]!r}")
         return None
 
 
@@ -637,7 +689,9 @@ def seccion_f():
     try:
         res = json.loads(out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        sinc(f"f1) no se pudo ejecutar la prueba del reinicio (listo {listo}): {err.strip()[-400:]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {err.strip()[-400:]!r}")
+        sinc(f"f1) no se pudo ejecutar la prueba del reinicio (listo {listo})")
         res = None
     if res is not None:
         p(f"   resultado: {res}")
@@ -790,7 +844,10 @@ def main():
         p(f"PARADA: {parada}")
     except Exception:  # noqa: BLE001 - error inesperado del propio test: se informa y se limpia
         parada = "error inesperado en el test"
-        p("ERROR INESPERADO:\n" + traceback.format_exc())
+        # La cabecera sola, para que el filtro la publique; la traza, con !r
+        # y sangrada en otra línea que no se publica (K5c).
+        p("ERROR INESPERADO:")
+        p(f"   {traceback.format_exc()!r}")
     finally:
         for nombre in ("api_falsa", "api_mal", "rafaga", "sonda"):
             ejecutar(["docker", "rm", "-f", f"{PROYECTO}_{nombre}"])

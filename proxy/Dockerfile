@@ -74,12 +74,28 @@ RUN setcap -r /usr/bin/caddy \
 # imagen sirve para los dos entornos, así que lo que se prueba en local es lo
 # que se despliega.
 COPY Caddyfile Caddyfile.produccion global.caddy servidor.caddy comun.caddy /etc/caddy/
+RUN find /etc/caddy -type d -exec chmod 0755 {} + && find /etc/caddy -type f -exec chmod 0644 {} +
+# RUN chmod (C5): /etc/caddy de la imagen base solo trae el Caddyfile, que el
+# COPY sustituye, así que todo lo que queda ahí es de este COPY. El porqué,
+# en el bloque de estatico/ de abajo.
 
 # Estáticos del sitio del denunciante, por el mismo motivo: dentro de la imagen,
 # de root (COPY sin --chown) y, con el sistema de ficheros raíz de solo lectura,
 # nadie los puede cambiar en caliente. /srv solo contiene estatico/ y spa/, que
 # es lo único que file_server puede servir.
 COPY estatico/ /srv/estatico/
+RUN find /srv/estatico -type d -exec chmod 0755 {} + && find /srv/estatico -type f -exec chmod 0644 {} +
+# RUN chmod (C5), en los dos COPY del contexto, como root y antes de USER:
+# ficheros 644 y directorios 755 sea cual sea el modo con que llegue el
+# contexto (600 y 700 con la umask 077 del CI, 755 desde Windows). Sin él,
+# COPY conserva el modo del anfitrión y el usuario 10002 no podría leer un
+# fichero 600 de root. No se usa COPY --chmod=a=r,u+w,a+X: en el run 2 del CI
+# un fichero en 755 salió 755, porque BuildKit da x con X si el fichero ya
+# tenía alguna; aquí no hay X, y find separa directorios de ficheros. Sin
+# "# syntax=": traería el frontend de Docker Hub. Los COPY --from=spa de la
+# etapa 1 no lo llevan: --chown=node, y quien los lee es su dueño. Lo
+# comprueba el control de C5 en el CI (tests/security/ejecutar_ci.py), sobre
+# esta misma base.
 
 # La SPA compilada, igual: de root y de solo lectura. --chown=0:0 es necesario:
 # COPY --from conserva el dueño de la etapa de origen (node, 1000:1000;

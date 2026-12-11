@@ -368,8 +368,8 @@ services:
         max-file: "3"
 
   broker:
-    # Canje con los proveedores de identidad externos (app/broker.py): el
-    # único servicio con salida a internet, para que la API, que guarda las
+    # Canje con los proveedores de identidad externos (app/broker.py): con
+    # salida a internet (como el cartero), para que la API, que guarda las
     # claves de Canario, siga sin ella (docs/threat-model.md, 6.19). Misma
     # imagen que la API con otro punto de entrada, como gestion: una sola
     # imagen que fijar y escanear.
@@ -521,8 +521,14 @@ services:
     # Sin él, cada correo deja EVENTO correo_aplazado y después
     # correo_fallido en el log del cartero. En producción el cartero entrega
     # al proveedor (compose.produccion.yaml).
-    # Imagen fijada por versión y por digest, como el resto.
-    image: axllent/mailpit:v1.32.0@sha256:0790692be935ea4420d085694f7985b1f692ca6a8771ab0e0bd8ba75ac180498
+    # Imagen fijada por versión y por digest, como el resto. v1.34.0 trae
+    # golang.org/x/net v0.62.0 (go.mod de la etiqueta). Su manifiesto amd64
+    # (sha256:5040a9c533087d25dcb8f2ac748f45c9be5f7bc1d9fe5b860afb9597a2471d57)
+    # se subió el 2026-11-17T07:07:16Z, comprobado en Docker Hub el 8 de
+    # diciembre de 2026: cumple los 14 días. mailpit no está en
+    # MANIFIESTOS_AMD64 de verificar_escaneos.py, así que esa espera se
+    # comprueba a mano, como hasta ahora.
+    image: axllent/mailpit:v1.34.0@sha256:23a2ef85bc50853ab3093645d1d64679afd8887e89da5e48a88940c172591a4e
     profiles:
       - desarrollo
     restart: unless-stopped
@@ -553,7 +559,7 @@ services:
     # un modo sin TLS. El certificado lo firma la CA local de desarrollo
     # (scripts/generar_tls_desarrollo.py), con el nombre mailpit. Es TLS de
     # servidor: Mailpit no pide ni verifica certificados ajenos (comprobado en
-    # su código, internal/smtpd/smtpd.go de la 1.32.0: solo Certificates).
+    # su código, internal/smtpd/smtpd.go de la 1.34.0: solo Certificates).
     # Solo estas tres variables: verificar_escaneos.py (f) las tiene en lista
     # blanca y falla con cualquier otra (un reenvío, un webhook), porque
     # cualquiera de ellas haría que un correo de prueba saliera hacia fuera.

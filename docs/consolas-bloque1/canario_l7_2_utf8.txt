@@ -1,0 +1,157 @@
+=== commit: 525f1f8cc0e5d989dccd49c1b1692838e5f463f2
+   git status --porcelain vacio al arrancar; sin ignorados en app/ ni ficheros ocultos a git status
+=== CPU: nucleos de la VM: [[0, 1], [2, 3], [4, 5], [6, 7], [8, 9], [10, 11], [12, 13], [14, 15]]; Canario en [2, 4] (nucleos [[2, 3], [4, 5]]); k6 en [6, 8, 10, 12]
+   PostgreSQL con log_checkpoints=on y log_autovacuum_min_duration=0 (solo en el override de estres): cambia el logging del sistema medido; sus lineas entran en la tabla por ventana
+=== l7: tasas {'inundacion': 153.06, 'login_pico': 102.04, 'login_base': 10.2}; tiempo estimado (peor caso) 11.2 min la repeticion 1 y 11.2 min las siguientes, 0.6 h en total
+   commit del repo: 525f1f8cc0e5d989dccd49c1b1692838e5f463f2
+   el override de Caddy coincide con compose.produccion.yaml (command y networks.edge.internal)
+=== arranque de la pila (api, caddy)
+up -d --build --wait api caddy -> codigo 0
+PASA  la API usa los limites esperados y el log lo dice con la linea entera ('INFO canario.arranque: LIMITES (por defecto): acceso=10/300 cuenta=60/60 denuncia=10/3600 destinatario=3/900 destinatario_dia=10/86400 mensajes=30/3600 otras=60/60 registro=10/3600 seguimiento=60/60')
+PASA  la API recien arrancada tiene RestartCount 0 (vale '0')
+PASA  todos los contenedores de Canario estan en el cpuset 2,4 ({'api': '2,4', 'caddy': '2,4', 'postgres': '2,4', 'redis': '2,4'})
+   repeticion 1: imagenes de referencia, api sha256:685d3777decc33430d95da7ef87b219a36e36f4a5d6531dd60347da42d36083b y caddy sha256:96843f8592f784912c05b8b4c151276d9edd60038efe3bc14b0119fea883d641
+PASA  PostgreSQL arranca con log_checkpoints=on log_autovacuum_min_duration=0 (docker inspect, Args)
+=== control positivo inicial
+   PASA  limites del cgroup del control {'memory.max': '67108864', 'memory.swap.max': '67108864'}, esperados ('67108864', '67108864')
+   PASA  13 muestras crecientes en la primera encarnacion (minimo 5)
+   PASA  swap.current maximo 62926848 B (debe ser mayor que 0)
+   PASA  2 die con codigo 137 (esperados 2)
+   PASA  2 start (esperados 2: el inicial y el reinicio)
+   PASA  2 encarnaciones de cgroup (minimo 2)
+   PASA  la segunda encarnacion tiene inode nuevo y los contadores a 0
+   PASA  el contador oom del cgroup padre sube 2 veces durante el control (minimo 2). Informacion, no oraculo: oom_kill del hijo visto por encarnacion [False, False]; 2 eventos oom de Docker
+   empresas de la repeticion 1: A (atacada) y B (la del denunciante) dadas de alta
+   5 escenarios, memoria estimada de k6 3830 MiB de 4096 MiB
+   lector canario_estres_lector_2: cgroups {'api': ['/sys/fs/cgroup/docker/0aa5cc8e7c32cbb8148929ae52160c9065dc819480defdd79abff7c7bc902df0'], 'caddy': ['/sys/fs/cgroup/docker/eea4f613dbf6035ccfa554c5febe457b93332180d2e2b0b0617a4e7285b2c5eb'], 'postgres': ['/sys/fs/cgroup/docker/df4096fb3dec4149acd487e3e99250ae8e291d5b5152cf11a976f29c264fac2a'], 'redis': ['/sys/fs/cgroup/docker/f7ee94c36a3f33ff00ab4ec7b57dc5a938f0a9ccd7f4c448f1c2a6d33b8195bf']}; limites de la API {'memory.max': '268435456', 'memory.swap.max': '268435456'}
+   memoria base de la API: 54.0 MiB (anon + swap - swapcached)
+=== controles de configuracion, repeticion 1
+   PASA           sin 421: el Host de produccion llega a la API (405)
+   PASA           403 desde 10.88.1.3: 403 con el cuerpo literal de handle_errors
+   espera de 5 s a la ventana siguiente (60 s)
+   PASA           trusted_proxies_strict: 60 aceptadas, 10 429 para 198.19.255.254 y la 71.a cuenta para la otra IP: strict lee de derecha a izquierda
+=== analisis de la repeticion 1 (l7)
+   CPU por contenedor (media/maxima, % de una CPU): api 9/26, caddy 4/14, k6 6/33, postgres 2/9, redis 1/3
+   victimas (BASE -> INUNDACION de /salud; veredicto B1):
+      denuncia BASE: n=601 p50/p95/p99 10/12/17 ms errores=0 estados={201: 601}
+      denuncia INUNDACION: n=600 p50/p95/p99 11/17/22 ms errores=0 estados={201: 600} descartes con aviso 0 -> PASA []
+      denuncia RECUPERACION (sin los primeros 20 s): n=499 p50/p95/p99 11/19/23 ms errores=0 estados={201: 499}
+      seguimiento BASE: n=601 p50/p95/p99 6/7/8 ms errores=0 estados={404: 601}
+      seguimiento INUNDACION: n=600 p50/p95/p99 6/8/10 ms errores=0 estados={404: 600} descartes con aviso 0 -> PASA []
+      seguimiento RECUPERACION (sin los primeros 20 s): n=500 p50/p95/p99 6/7/7 ms errores=0 estados={404: 500}
+      web_seguimiento BASE: n=601 p50/p95/p99 4/5/7 ms errores=0 estados={200: 601}
+      web_seguimiento INUNDACION: n=600 p50/p95/p99 4/5/6 ms errores=0 estados={200: 600} descartes con aviso 0 -> PASA []
+      web_seguimiento RECUPERACION (sin los primeros 20 s): n=500 p50/p95/p99 4/5/6 ms errores=0 estados={200: 500}
+   inundacion de GET /salud: INUNDACION: n=18368 p50/p95/p99 1/2/3 ms errores=0 estados={200: 18368}; control de que la inundacion existe (al menos 17449 respuestas 200): True
+   sonda_salud p95 por fase: cal 4 ms, base 3 ms, carga 3 ms, recup 3 ms
+   senales del log en cal: ninguna
+   senales del log en base: ninguna
+   senales del log en carga: ninguna
+   senales del log en recup: ninguna
+   reloj de fases (H15): la carga empieza 0.00 s despues de lo programado
+   repeticion 1, l7: PASA
+   repeticion 1, h4 (informacion): NO EVALUADA (CPU media de la API en la INUNDACION 18 %; l7 PASA)
+down -v entre repeticiones -> codigo 0
+=== arranque de la pila (api, caddy)
+up -d --no-build --wait api caddy -> codigo 0
+PASA  la API usa los limites esperados y el log lo dice con la linea entera ('INFO canario.arranque: LIMITES (por defecto): acceso=10/300 cuenta=60/60 denuncia=10/3600 destinatario=3/900 destinatario_dia=10/86400 mensajes=30/3600 otras=60/60 registro=10/3600 seguimiento=60/60')
+PASA  la API recien arrancada tiene RestartCount 0 (vale '0')
+PASA  todos los contenedores de Canario estan en el cpuset 2,4 ({'api': '2,4', 'caddy': '2,4', 'postgres': '2,4', 'redis': '2,4'})
+PASA  repeticion 2: misma imagen que la repeticion 1 en api (sha256:685d3777decc33430d95da7ef87b219a36e36f4a5d6531dd60347da42d36083b) y caddy (sha256:96843f8592f784912c05b8b4c151276d9edd60038efe3bc14b0119fea883d641)
+PASA  PostgreSQL arranca con log_checkpoints=on log_autovacuum_min_duration=0 (docker inspect, Args)
+   empresas de la repeticion 2: A (atacada) y B (la del denunciante) dadas de alta
+   5 escenarios, memoria estimada de k6 3830 MiB de 4096 MiB
+   lector canario_estres_lector_3: cgroups {'api': ['/sys/fs/cgroup/docker/a2facc3112a9746f6f1c7c2da0bcbb3e9007929d55413f68d4d93caae1fe1a8e'], 'caddy': ['/sys/fs/cgroup/docker/51ce2c23c46239db984bb7e6cb3712a3f87e27cc950c30be0e4afcc0522354d7'], 'postgres': ['/sys/fs/cgroup/docker/2e13c5c023b67fa299a52663544d2a9651aaf2d1fa601d1a4ed7f1f847978046'], 'redis': ['/sys/fs/cgroup/docker/721c07ff6b11c94ec26dc15740919af7768f61e384360f5c226ce6e4b9eda22b']}; limites de la API {'memory.max': '268435456', 'memory.swap.max': '268435456'}
+   memoria base de la API: 52.9 MiB (anon + swap - swapcached)
+=== controles de configuracion, repeticion 2
+   PASA           sin 421: el Host de produccion llega a la API (405)
+   PASA           403 desde 10.88.1.3: 403 con el cuerpo literal de handle_errors
+   espera de 23 s a la ventana siguiente (60 s)
+   PASA           trusted_proxies_strict: 60 aceptadas, 10 429 para 198.19.255.254 y la 71.a cuenta para la otra IP: strict lee de derecha a izquierda
+=== analisis de la repeticion 2 (l7)
+   CPU por contenedor (media/maxima, % de una CPU): api 8/25, caddy 4/14, k6 6/31, postgres 2/8, redis 1/4
+   victimas (BASE -> INUNDACION de /salud; veredicto B1):
+      denuncia BASE: n=601 p50/p95/p99 10/12/18 ms errores=0 estados={201: 601}
+      denuncia INUNDACION: n=600 p50/p95/p99 11/17/21 ms errores=0 estados={201: 600} descartes con aviso 0 -> PASA []
+      denuncia RECUPERACION (sin los primeros 20 s): n=499 p50/p95/p99 11/13/15 ms errores=0 estados={201: 499}
+      seguimiento BASE: n=601 p50/p95/p99 6/7/9 ms errores=0 estados={404: 601}
+      seguimiento INUNDACION: n=600 p50/p95/p99 6/7/9 ms errores=0 estados={404: 600} descartes con aviso 0 -> PASA []
+      seguimiento RECUPERACION (sin los primeros 20 s): n=500 p50/p95/p99 6/7/8 ms errores=0 estados={404: 500}
+      web_seguimiento BASE: n=601 p50/p95/p99 4/5/5 ms errores=0 estados={200: 601}
+      web_seguimiento INUNDACION: n=600 p50/p95/p99 4/5/6 ms errores=0 estados={200: 600} descartes con aviso 0 -> PASA []
+      web_seguimiento RECUPERACION (sin los primeros 20 s): n=500 p50/p95/p99 4/5/6 ms errores=0 estados={200: 500}
+   inundacion de GET /salud: INUNDACION: n=18368 p50/p95/p99 1/2/3 ms errores=0 estados={200: 18368}; control de que la inundacion existe (al menos 17449 respuestas 200): True
+   sonda_salud p95 por fase: cal 4 ms, base 3 ms, carga 3 ms, recup 3 ms
+   senales del log en cal: ninguna
+   senales del log en base: ninguna
+   senales del log en carga: ninguna
+   senales del log en recup: ninguna
+   reloj de fases (H15): la carga empieza 0.00 s despues de lo programado
+   repeticion 2, l7: PASA
+   repeticion 2, h4 (informacion): NO EVALUADA (CPU media de la API en la INUNDACION 17 %; l7 PASA)
+down -v entre repeticiones -> codigo 0
+=== arranque de la pila (api, caddy)
+up -d --no-build --wait api caddy -> codigo 0
+PASA  la API usa los limites esperados y el log lo dice con la linea entera ('INFO canario.arranque: LIMITES (por defecto): acceso=10/300 cuenta=60/60 denuncia=10/3600 destinatario=3/900 destinatario_dia=10/86400 mensajes=30/3600 otras=60/60 registro=10/3600 seguimiento=60/60')
+PASA  la API recien arrancada tiene RestartCount 0 (vale '0')
+PASA  todos los contenedores de Canario estan en el cpuset 2,4 ({'api': '2,4', 'caddy': '2,4', 'postgres': '2,4', 'redis': '2,4'})
+PASA  repeticion 3: misma imagen que la repeticion 1 en api (sha256:685d3777decc33430d95da7ef87b219a36e36f4a5d6531dd60347da42d36083b) y caddy (sha256:96843f8592f784912c05b8b4c151276d9edd60038efe3bc14b0119fea883d641)
+PASA  PostgreSQL arranca con log_checkpoints=on log_autovacuum_min_duration=0 (docker inspect, Args)
+   empresas de la repeticion 3: A (atacada) y B (la del denunciante) dadas de alta
+   5 escenarios, memoria estimada de k6 3830 MiB de 4096 MiB
+   lector canario_estres_lector_4: cgroups {'api': ['/sys/fs/cgroup/docker/3bc6f1eae5a7c253d6b0ded328b83c920d1dd0b9fedb548f27c2d4a1b986b38a'], 'caddy': ['/sys/fs/cgroup/docker/2616f46c60d9f14bbaef0c09491bce28bd0e3b6e409483f0b3cd71090dfe6b2a'], 'postgres': ['/sys/fs/cgroup/docker/028976c5969486a07eaac2bf72248d8ef907f35be4972741f820260943d93fe6'], 'redis': ['/sys/fs/cgroup/docker/f2c5c8f1cf076309563fa4becce0baf964434ca9e8e64ade07d549b1dce29e01']}; limites de la API {'memory.max': '268435456', 'memory.swap.max': '268435456'}
+   memoria base de la API: 52.9 MiB (anon + swap - swapcached)
+=== controles de configuracion, repeticion 3
+   PASA           sin 421: el Host de produccion llega a la API (405)
+   PASA           403 desde 10.88.1.3: 403 con el cuerpo literal de handle_errors
+   espera de 23 s a la ventana siguiente (60 s)
+   PASA           trusted_proxies_strict: 60 aceptadas, 10 429 para 198.19.255.254 y la 71.a cuenta para la otra IP: strict lee de derecha a izquierda
+=== analisis de la repeticion 3 (l7)
+   CPU por contenedor (media/maxima, % de una CPU): api 9/29, caddy 4/14, k6 6/34, postgres 2/6, redis 1/3
+   victimas (BASE -> INUNDACION de /salud; veredicto B1):
+      denuncia BASE: n=601 p50/p95/p99 11/14/20 ms errores=0 estados={201: 601}
+      denuncia INUNDACION: n=600 p50/p95/p99 11/15/20 ms errores=0 estados={201: 600} descartes con aviso 0 -> PASA []
+      denuncia RECUPERACION (sin los primeros 20 s): n=500 p50/p95/p99 11/13/20 ms errores=0 estados={201: 500}
+      seguimiento BASE: n=601 p50/p95/p99 6/7/8 ms errores=0 estados={404: 601}
+      seguimiento INUNDACION: n=600 p50/p95/p99 6/8/10 ms errores=0 estados={404: 600} descartes con aviso 0 -> PASA []
+      seguimiento RECUPERACION (sin los primeros 20 s): n=500 p50/p95/p99 6/7/9 ms errores=0 estados={404: 500}
+      web_seguimiento BASE: n=601 p50/p95/p99 4/5/6 ms errores=0 estados={200: 601}
+      web_seguimiento INUNDACION: n=600 p50/p95/p99 4/6/7 ms errores=0 estados={200: 600} descartes con aviso 0 -> PASA []
+      web_seguimiento RECUPERACION (sin los primeros 20 s): n=499 p50/p95/p99 4/5/7 ms errores=0 estados={200: 499}
+   inundacion de GET /salud: INUNDACION: n=18368 p50/p95/p99 2/2/3 ms errores=0 estados={200: 18368}; control de que la inundacion existe (al menos 17449 respuestas 200): True
+   sonda_salud p95 por fase: cal 3 ms, base 3 ms, carga 3 ms, recup 3 ms
+   senales del log en cal: ninguna
+   senales del log en base: ninguna
+   senales del log en carga: ninguna
+   senales del log en recup: ninguna
+   reloj de fases (H15): la carga empieza 0.00 s despues de lo programado
+   repeticion 3, l7: PASA
+   repeticion 3, h4 (informacion): NO EVALUADA (CPU media de la API en la INUNDACION 19 %; l7 PASA)
+=== control positivo final
+   PASA  limites del cgroup del control {'memory.max': '67108864', 'memory.swap.max': '67108864'}, esperados ('67108864', '67108864')
+   PASA  13 muestras crecientes en la primera encarnacion (minimo 5)
+   PASA  swap.current maximo 63004672 B (debe ser mayor que 0)
+   PASA  2 die con codigo 137 (esperados 2)
+   PASA  2 start (esperados 2: el inicial y el reinicio)
+   PASA  2 encarnaciones de cgroup (minimo 2)
+   PASA  la segunda encarnacion tiene inode nuevo y los contadores a 0
+   PASA  el contador oom del cgroup padre sube 2 veces durante el control (minimo 2). Informacion, no oraculo: oom_kill del hijo visto por encarnacion [False, False]; 2 eventos oom de Docker
+   anti-fuga: PASA: ningun valor sembrado en los ficheros guardados
+   franja de L7 (P-L7): empieza a las 13:38:17 UTC y termina a las 14:02:07 UTC (dentro de la franja: empezar entre las 13:00:00 y las 17:00:00 UTC y terminar antes de las 18:00:00 UTC)
+=== veredicto de l7 (3 repeticiones validas, A1)
+   repeticion 1, l7: PASA
+   repeticion 2, l7: PASA
+   repeticion 3, l7: PASA
+   victima denuncia (mediana de los p95): PASA []
+   victima seguimiento (mediana de los p95): PASA []
+   victima web_seguimiento (mediana de los p95): PASA []
+   h4 (informacion): NO EVALUADA (mediana de la CPU media de la API en la INUNDACION 18 %; l7 PASA)
+PASA  l7: PASA
+   resultados: C:\Users\ASUS\AppData\Local\Temp\canario_estres_salida_gn2ipegm\resultados.json
+=== limpieza
+down -v --rmi local -> codigo 0
+PASA  ningun contenedor, red, volumen ni imagen con prefijo canario_estres
+PASA  la prueba no ha modificado el repo (git status igual al del arranque)
+PASA  el commit no cambia durante la prueba (525f1f8cc0e5d989dccd49c1b1692838e5f463f2)
+Salida (CSV y panel de k6, logs, docker stats, resultados): C:\Users\ASUS\AppData\Local\Temp\canario_estres_salida_gn2ipegm
+RESULTADO GLOBAL: OK

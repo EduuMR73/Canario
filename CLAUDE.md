@@ -9,10 +9,12 @@ Canal de denuncias anónimo multi-empresa. Backend con API REST: FastAPI, Postgr
 - Cada cambio de seguridad lleva su prueba. Cada prueba negativa lleva su control positivo: si el control falla, el resultado es `SIN CONCLUSION`, nunca `PASA`. Los oráculos se escriben como literales, no se derivan del código que se prueba.
 - Si algo no se puede hacer como se pidió, o una suposición resulta falsa, PARA y explícalo. No sustituyas la comprobación ni ajustes la prueba para que cuadre. No reconstruyas de memoria lo que puedes leer en el repo.
 - Al terminar un bloque, escribe en `%TEMP%` un informe de máximo 30 líneas, sin código: suposiciones de memoria (confirmadas o falsas), desviaciones, paradas y lo que no se ejecutó.
+- Antes de proponer un commit que toque Python, pasa ruff en local con la misma versión y los mismos argumentos que el job `ruff` del CI (ruff 0.16.9, la de `IMAGEN_RUFF` en `tests/security/ejecutar_ci.py`, con el `ruff.toml` del repo) y copia su resultado en el informe del bloque: 0 hallazgos fuera de la deuda declarada, o la lista. Si no se puede ejecutar, el commit espera. Motivo: C3 entró con un ISC004 porque el informe decía "ruff no ejecutado" (run 48792560823).
 
 ## Prohibido
 - `git add`, `git commit`, `git push`, `git stash`, `git checkout` y `git restore`. Los commits los hace Eduardo. Propón un mensaje corto, en castellano, sin tildes ni eñes, con prefijo (`feat:`, `docs:`, `chore:`) y espera su confirmación.
 - Abrir, leer o imprimir ficheros de `secrets/`. Para saber si existen, usa `is_file()`. Los secretos reales solo se montan en contenedores con `--mount`, nunca con `-v`.
+  - Excepción acotada: tests/security/ejecutar_ci.py lee secrets/*.txt solo dentro de la VM efímera de GitHub Actions y solo los secretos que genera ahí scripts/generar_secretos.py en ese mismo proceso, para el detector de fugas del log, y nunca en el PC: si secrets/ contiene algo distinto de los dos ficheros versionados (.gitkeep y README.md, sin cambios respecto a git), PARADA. Claude sigue sin abrir, leer ni imprimir nada de secrets/.
 - Tocar ficheros que no sean los del bloque. Al terminar, comprueba con `git status --short -uall`.
 - Poner contraseñas o claves en el código, los logs, las variables de entorno o los mensajes de error.
 

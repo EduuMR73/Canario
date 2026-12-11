@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Batería de seguridad del login con Google y de los vínculos, de punta a
 punta (app/rutas_externo.py, app/externo.py, el login externo y los vínculos
 de app/personal.py, app/cliente_broker.py y app/avisos.py;
@@ -118,13 +117,16 @@ import concurrent.futures
 import hashlib
 import hmac
 import http.client
+import importlib.util
 import json
+import os
 import pathlib
 import re
 import secrets
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -133,6 +135,27 @@ import traceback
 import urllib.parse
 
 RAIZ = pathlib.Path.cwd()
+
+# C1: fija y comprueba con stat los modos de lo que se monta en los
+# contenedores (tests/security/modos_montaje.py). Se carga desde la ruta de
+# este mismo fichero, y no con un import normal, para que funcione también con
+# python -I (que no añade el directorio del script a sys.path) y no dependa del
+# directorio actual. Se enlaza por atributo, no por import. Si la ruta es un
+# enlace simbólico o no es un fichero normal, se para: se ejecutaría código de
+# otro sitio.
+_RUTA_MODOS = pathlib.Path(__file__).resolve().parent / "modos_montaje.py"
+try:
+    _MODO_RUTA_MODOS = os.lstat(_RUTA_MODOS).st_mode
+except OSError:
+    _MODO_RUTA_MODOS = 0
+if not stat.S_ISREG(_MODO_RUTA_MODOS):
+    # Aún no existe p(): SystemExit escribe el mensaje en stderr, que
+    # ejecutar_ci.py junta con stdout, y sale con 1 (K5c).
+    raise SystemExit("PARADA: modos_montaje.py no existe o no es un fichero normal")
+_espec = importlib.util.spec_from_file_location("modos_montaje", _RUTA_MODOS)
+_modulo = importlib.util.module_from_spec(_espec)
+_espec.loader.exec_module(_modulo)
+fijar_modos = _modulo.fijar_modos
 PROYECTO = "canario_loginext"
 SALIDA = pathlib.Path(tempfile.gettempdir()) / "verificacion_login_externo.txt"
 BASE = ["docker", "compose", "-p", PROYECTO, "-f", "docker-compose.yml", "--profile", "desarrollo"]
@@ -454,6 +477,9 @@ class Parada(Exception):
 
 
 def p(texto=""):
+    # Un salto de línea o un retorno de carro dentro de texto no puede crear
+    # otra línea en el log: el filtro del CI publica línea a línea (K5c).
+    texto = texto.replace("\r", "\\r").replace("\n", "\\n")
     print(texto, flush=True)
     lineas_salida.append(texto)
 
@@ -488,7 +514,12 @@ def sinc(texto):
 def negativo(nombre, cond, control_ok, detalle=""):
     """Prueba negativa con control: si el control falla, SIN CONCLUSION."""
     if not control_ok:
-        sinc(f"{nombre}: el control positivo fallo {detalle}".rstrip())
+        # El detalle va en una línea sangrada aparte, como en pasa(): el
+        # filtro del CI publica la línea SIN CONCLUSION y el detalle puede
+        # arrastrar la salida de una orden (tests/security/ejecutar_ci.py).
+        sinc(f"{nombre}: el control positivo fallo")
+        if detalle:
+            p(f"   {detalle}")
         return
     pasa(cond, nombre)
     if not cond and detalle:
@@ -513,7 +544,9 @@ def sup(sql):
 def valor(sql):
     r = sup(sql)
     if r.rc != 0:
-        raise Parada(f"consulta como superusuario fallida: {r.err.strip()[:300]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:300]!r}")
+        raise Parada("consulta como superusuario fallida")
     return r.out.strip()
 
 
@@ -540,6 +573,32 @@ TEMPORAL = None
 PRUEBA = None
 SECRETOS = None
 CA_LOCAL = None
+# Lo que genera CERTIFICADOS, escrito a mano: el oráculo de dueño de D14.
+GENERADOS = ("ca_bateria.pem", "correo_ca.pem", "google.key", "google.pem", "mailpit_certificado.pem",
+             "mailpit_clave.pem")
+
+
+def usuario_anfitrion():
+    """D14 (plan v6 §5 y v8, decisión 2): en POSIX, el contenedor que prepara
+    los certificados corre con el uid y gid del anfitrión, así que lo que
+    escribe es del anfitrión y no hace falta ningún directorio en 777. En
+    Windows (la misma rama que C1) Docker Desktop presenta el montaje con sus
+    propios permisos y no se pasa --user."""
+    if os.name == "nt":
+        return []
+    return ["--user", f"{os.getuid()}:{os.getgid()}"]
+
+
+def comprobar_duenos(directorio, esperados):
+    """Oráculo de D14: lo que generó el contenedor son exactamente los ficheros
+    esperados (literal) y todos son del uid del anfitrión (stat, sin leerlos)."""
+    if os.name == "nt":
+        p("   D14: Windows, el dueno de los certificados lo fija Docker Desktop (sin comprobar)")
+        return
+    generados = tuple(sorted(e.name for e in directorio.iterdir()))
+    duenos = sorted({(directorio / nombre).stat().st_uid for nombre in generados})
+    pasa(generados == esperados and duenos == [os.getuid()],
+         f"a) preparacion: los certificados generados {list(generados)} son del uid del anfitrion (duenos {duenos})")
 # Todo valor sensible que ha pasado por la batería: h) comprueba que ninguno
 # está en los logs.
 VISTOS = set()
@@ -930,6 +989,9 @@ def falso():
     """Arranca el Google falso con el alias oauth2.googleapis.com en salida."""
     esperado = {"client_id": CLIENT_ID, "client_secret": CLIENT_SECRET, "redirect_uri": REDIRECT,
                 "grant_type": "authorization_code", "prefijo": PREFIJO_CODE}
+    # C1: modos de prueba/ (falso.py y el certificado y la clave de Google que
+    # generó a), que el Google falso monta en /prueba.
+    fijar_modos([PRUEBA])
     r = ejecutar(["docker", "run", "-d", "--name", GOOGLE, "--network", RED_SALIDA,
                   "--network-alias", "oauth2.googleapis.com", "--read-only", "--cap-drop", "ALL",
                   "--security-opt", "no-new-privileges:true",
@@ -938,9 +1000,11 @@ def falso():
                   "--sysctl", "net.ipv4.ip_unprivileged_port_start=0",
                   "--mount", f"type=bind,src={PRUEBA},dst=/prueba,readonly",
                   "--entrypoint", "python", IMAGEN_BROKER, "-I", "/prueba/falso.py",
-                  "/prueba/google.pem", "/prueba/google.key", json.dumps(esperado)])
+                  "/prueba/certificados/google.pem", "/prueba/certificados/google.key", json.dumps(esperado)])
     if r.rc != 0:
-        raise Parada(f"no arranca el Google falso: {r.err.strip()[-300:]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-300:]!r}")
+        raise Parada("no arranca el Google falso")
     if not esperar(lambda: "LISTO" in ejecutar(["docker", "logs", GOOGLE]).out, 30):
         raise Parada("el Google falso no llega a escuchar")
 
@@ -952,7 +1016,9 @@ def buzon():
     try:
         return json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        raise Parada(f"no se pudo leer el buzon de Mailpit: {r.err.strip()[-400:]!r}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        raise Parada("no se pudo leer el buzon de Mailpit") from None
 
 
 def correos(email, asunto, cuantos, maximo=30):
@@ -1021,9 +1087,13 @@ def poner_acl(permisos):
     conectar sola (app/limitador.py, un reintento ante un error de conexión);
     Redis no persiste nada, así que se vacía."""
     (SECRETOS / "redis_acl").write_text(texto_acl(permisos), encoding="ascii", newline="\n")
+    # C1: modos de los dos secretos que monta Redis, tras reescribir su ACL.
+    fijar_modos([SECRETOS / "contrasena_redis", SECRETOS / "redis_acl"])
     r = dc("up", "-d", "--force-recreate", "--wait", "--wait-timeout", "60", "redis")
     if r.rc != 0:
-        raise Parada(f"Redis no arranca con la ACL pedida: {r.todo.strip()[-400:]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.todo.strip()[-400:]!r}")
+        raise Parada("Redis no arranca con la ACL pedida")
     if not esperar(proveedores_ok, 30):
         raise Parada("la API no vuelve a responder tras recrear Redis")
 
@@ -1056,18 +1126,31 @@ def seccion_a():
     r = dc("build")
     p(f"build -> codigo {r.rc}")
     if r.rc != 0:
-        p(r.todo.strip()[-1500:])
+        p(f"   {r.todo.strip()[-1500:]!r}")
         raise Parada("no se construyen las imagenes")
     (PRUEBA / "certificados.py").write_text(CERTIFICADOS, encoding="utf-8", newline="\n")
+    # C1: modos del guion (montado de solo lectura) y del subdirectorio propio
+    # de los certificados, el único que el contenedor puede escribir (D14).
+    fijar_modos([PRUEBA / "certificados.py", PRUEBA / "certificados"])
     r = ejecutar(["docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
-                  "--security-opt", "no-new-privileges:true", "--mount", f"type=bind,src={PRUEBA},dst=/salida",
-                  "--entrypoint", "python", IMAGEN_BROKER, "-I", "/salida/certificados.py", "/salida"])
+                  "--security-opt", "no-new-privileges:true", *usuario_anfitrion(),
+                  "--mount", f"type=bind,src={PRUEBA / 'certificados.py'},dst=/guion/certificados.py,readonly",
+                  "--mount", f"type=bind,src={PRUEBA / 'certificados'},dst=/salida",
+                  "--entrypoint", "python", IMAGEN_BROKER, "-I", "/guion/certificados.py", "/salida"])
     if "CERTIFICADOS" not in r.out:
-        raise Parada(f"no se generan los certificados de prueba: {r.err.strip()[-400:]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        raise Parada("no se generan los certificados de prueba")
+    comprobar_duenos(PRUEBA / "certificados", GENERADOS)
+    # C1: modos de db/, de los secretos falsos, de las CA y el TLS de Mailpit
+    # que monta el override y de los secretos de compose (secrets/ solo se comprueba).
+    fijar_modos([RAIZ / "db", RAIZ / "secrets", SECRETOS, PRUEBA / "certificados" / "ca_bateria.pem",
+                 PRUEBA / "certificados" / "correo_ca.pem", PRUEBA / "certificados" / "mailpit_certificado.pem",
+                 PRUEBA / "certificados" / "mailpit_clave.pem"], excluir=("secrets",))
     r = dc("up", "-d", "--wait", *SERVICIOS)
     p(f"up -d --wait {' '.join(SERVICIOS)} -> codigo {r.rc}")
     if r.rc != 0:
-        p(r.todo.strip()[-1500:])
+        p(f"   {r.todo.strip()[-1500:]!r}")
         raise Parada("no arranca la pila")
     config = json_de(dc("config", "--format", "json").out.encode()) or {}
     montaje = [v.get("target") for v in config.get("services", {}).get("broker", {}).get("volumes", [])]
@@ -1076,17 +1159,23 @@ def seccion_a():
     CA_LOCAL = TEMPORAL / "root.crt"
     r = dc("cp", f"caddy:{RAIZ_CA}", str(CA_LOCAL))
     if r.rc != 0 or not CA_LOCAL.is_file():
-        raise Parada(f"no se pudo copiar el certificado raiz del CA de Caddy: {r.err.strip()[:200]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:200]!r}")
+        raise Parada("no se pudo copiar el certificado raiz del CA de Caddy")
     falso()
     r = dc("run", "--rm", "-T", "gestion", "alta-empresa", "--nombre", NOMBRE_EMPRESA, "--zona", "Europe/Madrid")
     alta = PATRON_ALTA.search(r.out)
     if r.rc != 0 or alta is None:
-        raise Parada(f"no se pudo dar de alta la empresa de prueba: {r.rc} {r.err.strip()[-300:]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-300:]!r}")
+        raise Parada(f"no se pudo dar de alta la empresa de prueba: {r.rc}")
     EMPRESA_ID, IDENTIFICADOR = alta.group(1), alta.group(2)
     r = dc("run", "--rm", "-T", "gestion", "alta-admin", "--identificador", IDENTIFICADOR, "--email", A.email)
     invitacion = PATRON_INVITACION.search(r.out)
     if r.rc != 0 or invitacion is None:
-        raise Parada(f"no se pudo emitir la invitacion del admin: {r.rc} {r.err.strip()[-300:]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-300:]!r}")
+        raise Parada(f"no se pudo emitir la invitacion del admin: {r.rc}")
     A.usuario_id = invitacion.group(2)
     activar(A, invitacion.group(3))
     login(A)
@@ -1604,7 +1693,9 @@ def seccion_g():
     lineas = nuevas(desde)
     r = dc("up", "-d", "--wait", "--wait-timeout", "60", "broker")
     if r.rc != 0:
-        raise Parada(f"el broker no vuelve a arrancar: {r.todo.strip()[-300:]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.todo.strip()[-300:]!r}")
+        raise Parada("el broker no vuelve a arrancar")
     control = iniciar(B.nav)[1] is not None
     pasa(control, "g) control: con el broker de vuelta, el inicio da la URL")
     negativo(f"g) broker parado: el inicio, 503 con Retry-After, sin cookie del flujo y su EVENTO ({sin_broker[0]})",
@@ -1800,9 +1891,10 @@ def escribir_auxiliares():
     SECRETOS.mkdir()
     (PRUEBA / "falso.py").write_text(FALSO, encoding="utf-8", newline="\n")
     # El override y los secretos necesitan que existan antes de cualquier
-    # config; a) los escribe de verdad.
+    # config; a) los escribe de verdad, en su propio subdirectorio (D14).
+    (PRUEBA / "certificados").mkdir()
     for fichero in ("ca_bateria.pem", "correo_ca.pem", "mailpit_certificado.pem", "mailpit_clave.pem"):
-        (PRUEBA / fichero).write_bytes(b"")
+        (PRUEBA / "certificados" / fichero).write_bytes(b"")
     lineas = ["secrets:"]
     for nombre in ("clave_maestra", "clave_hmac_codigos", "clave_firma_tokens", "clave_hmac_identidades",
                    "clave_flujo_externo"):
@@ -1822,9 +1914,9 @@ def escribir_auxiliares():
     for nombre in ("contrasena_redis", "redis_acl", "google_client_id", "google_client_secret", "smtp_usuario",
                    "smtp_contrasena"):
         lineas += fichero_secreto(nombre, SECRETOS / nombre)
-    # El certificado y la clave de Mailpit los genera a) en PRUEBA.
+    # El certificado y la clave de Mailpit los genera a) en PRUEBA/certificados.
     for nombre in ("mailpit_certificado", "mailpit_clave"):
-        lineas += fichero_secreto(nombre, PRUEBA / f"{nombre}.pem")
+        lineas += fichero_secreto(nombre, PRUEBA / "certificados" / f"{nombre}.pem")
     adicional = TEMPORAL / "secretos_falsos.yml"
     adicional.write_text("\n".join(lineas) + "\n", encoding="utf-8", newline="\n")
     override = TEMPORAL / "override.yml"
@@ -1836,7 +1928,7 @@ def escribir_auxiliares():
         "  broker:\n"
         "    volumes:\n"
         "      - type: bind\n"
-        f"        source: \"{(PRUEBA / 'ca_bateria.pem').as_posix()}\"\n"
+        f"        source: \"{(PRUEBA / 'certificados' / 'ca_bateria.pem').as_posix()}\"\n"
         "        target: /usr/lib/ssl/cert.pem\n"
         "        read_only: true\n"
         # La CA del correo es el único almacén de confianza del cartero (compose
@@ -1844,7 +1936,7 @@ def escribir_auxiliares():
         "  cartero:\n"
         "    volumes:\n"
         "      - type: bind\n"
-        f"        source: \"{(PRUEBA / 'correo_ca.pem').as_posix()}\"\n"
+        f"        source: \"{(PRUEBA / 'certificados' / 'correo_ca.pem').as_posix()}\"\n"
         "        target: /usr/lib/ssl/cert.pem\n"
         "        read_only: true\n"
         "networks:\n"
@@ -1949,7 +2041,9 @@ def main():
     escribir_auxiliares()
     r = dc("config", "--quiet")
     if r.rc != 0:
-        p(f"PARADA: docker compose config falla (genere los secretos con scripts/generar_secretos.py): {r.err.strip()[:300]}")
+        p("PARADA: docker compose config falla (genere los secretos con scripts/generar_secretos.py)")
+        # La salida de la orden va aparte, sangrada y con !r: el filtro del CI no la publica (K5).
+        p(f"   {r.err.strip()[:300]!r}")
         shutil.rmtree(TEMPORAL, ignore_errors=True)
         terminar_con_parada()
     parada = None
@@ -1962,7 +2056,10 @@ def main():
         p(f"PARADA: {parada}")
     except Exception:  # noqa: BLE001 - error inesperado del propio test: se informa y se limpia
         parada = "error inesperado en el test"
-        p("ERROR INESPERADO:\n" + traceback.format_exc())
+        # La cabecera sola, para que el filtro la publique; la traza, con !r
+        # y sangrada en otra línea que no se publica (K5c).
+        p("ERROR INESPERADO:")
+        p(f"   {traceback.format_exc()!r}")
     finally:
         if parada is not None:
             ejecutar(["docker", "rm", "-f", GOOGLE])

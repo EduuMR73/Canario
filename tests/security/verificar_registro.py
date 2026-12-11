@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Batería de pruebas de seguridad del registro del personal, "primero el
 email" (app/solicitudes.py, app/correo.py y las rutas de app/rutas_personal.py),
 con la pila real: API, PostgreSQL, Redis, el cartero (app/cartero.py, que
@@ -112,11 +111,15 @@ Solo usa la biblioteca estándar.
 import base64
 import hashlib
 import hmac
+import importlib.util
 import json
+import math
+import os
 import pathlib
 import re
 import secrets
 import shutil
+import stat
 import statistics
 import subprocess
 import sys
@@ -127,6 +130,27 @@ from email import message_from_bytes
 from email import policy as politica_email
 
 RAIZ = pathlib.Path.cwd()
+
+# C1: fija y comprueba con stat los modos de lo que se monta en los
+# contenedores (tests/security/modos_montaje.py). Se carga desde la ruta de
+# este mismo fichero, y no con un import normal, para que funcione también con
+# python -I (que no añade el directorio del script a sys.path) y no dependa del
+# directorio actual. Se enlaza por atributo, no por import. Si la ruta es un
+# enlace simbólico o no es un fichero normal, se para: se ejecutaría código de
+# otro sitio.
+_RUTA_MODOS = pathlib.Path(__file__).resolve().parent / "modos_montaje.py"
+try:
+    _MODO_RUTA_MODOS = os.lstat(_RUTA_MODOS).st_mode
+except OSError:
+    _MODO_RUTA_MODOS = 0
+if not stat.S_ISREG(_MODO_RUTA_MODOS):
+    # Aún no existe p(): SystemExit escribe el mensaje en stderr, que
+    # ejecutar_ci.py junta con stdout, y sale con 1 (K5c).
+    raise SystemExit("PARADA: modos_montaje.py no existe o no es un fichero normal")
+_espec = importlib.util.spec_from_file_location("modos_montaje", _RUTA_MODOS)
+_modulo = importlib.util.module_from_spec(_espec)
+_espec.loader.exec_module(_modulo)
+fijar_modos = _modulo.fijar_modos
 PROYECTO = "canario_registro"
 SALIDA = pathlib.Path(tempfile.gettempdir()) / "verificacion_registro.txt"
 BASE = ["docker", "compose", "-p", PROYECTO, "-f", "docker-compose.yml", "--profile", "desarrollo",
@@ -252,8 +276,17 @@ EMPRESA_INEXISTENTE = "0" * 32
 
 # Cliente HTTP: corre con la imagen de la API en la red app, directo a la
 # API. Mide cada petición en milisegundos.
+#
+# "espera_cuerpo_ms" (C2a, condición C de QA; plan v3.1, §3.1): la petición
+# se envía en dos partes, las cabeceras y, tras esa espera, el cuerpo, con
+# TCP_NODELAY puesto de forma explícita (http.client ya lo intenta en
+# connect, pero se traga el error si el sistema no lo admite; aquí un fallo
+# es visible: la petición sale con error y sin ms). Sin TCP_NODELAY, Nagle
+# podría retener el cuerpo y la espera medida no sería la construida. Las
+# cabeceras son las mismas y en el mismo orden que las de request(): Host y
+# Accept-Encoding de putrequest, Content-Length y después las de la petición.
 CLIENTE_HTTP = r'''
-import base64, http.client, json, sys, time
+import base64, http.client, json, socket, sys, time
 
 def una(pt):
     conexion = None
@@ -263,8 +296,20 @@ def una(pt):
         conexion = http.client.HTTPConnection("api", 8000, timeout=30)
         conexion.connect()
         cuerpo = base64.b64decode(pt["cuerpo"]) if pt.get("cuerpo") is not None else None
+        espera = pt.get("espera_cuerpo_ms")
+        if espera is not None:
+            conexion.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         inicio = time.perf_counter()
-        conexion.request(pt["metodo"], pt["ruta"], body=cuerpo, headers=pt.get("cabeceras", {}))
+        if espera is None:
+            conexion.request(pt["metodo"], pt["ruta"], body=cuerpo, headers=pt.get("cabeceras", {}))
+        else:
+            conexion.putrequest(pt["metodo"], pt["ruta"])
+            conexion.putheader("Content-Length", str(len(cuerpo)))
+            for clave, valor in pt.get("cabeceras", {}).items():
+                conexion.putheader(clave, valor)
+            conexion.endheaders()
+            time.sleep(espera / 1000)
+            conexion.send(cuerpo)
         respuesta = conexion.getresponse()
         datos = respuesta.read()
         ms = (time.perf_counter() - inicio) * 1000
@@ -374,8 +419,101 @@ class Parada(Exception):
 
 
 def p(texto=""):
+    # Un salto de línea o un retorno de carro dentro de texto no puede crear
+    # otra línea en el log: el filtro del CI publica línea a línea (K5c).
+    texto = texto.replace("\r", "\\r").replace("\n", "\\n")
     print(texto, flush=True)
     lineas_salida.append(texto)
+
+
+# Funciones MEDIDA (plan v3.1, §3.1, C2a): copia literal de las de
+# tests/security/ejecutar_ci.py, que las prueba su autoprueba. verificar_ci.py
+# exige que sean iguales por AST: esta batería corre con -I y no puede
+# importarlas.
+def publicar_medida(nombre, valores):
+    """Una línea MEDIDA (plan v3.1, §3.1, C2a) con los datos de tiempo que
+    solo iban en líneas sangradas. El filtro solo la publica con su forma
+    cerrada: nombre y cada clave de NOMBRES_MEDIDA y CLAVES_MEDIDA, y cada
+    valor un número (enteros tal cual, reales con 3 decimales). Un valor que
+    falta (None) o no es finito (inf, nan) se salta (S2 de seguridad): con él
+    la línea no casaría con la forma y el filtro taparía la batería entera.
+    La clave saltada se anota en una línea sangrada, que no se publica, para
+    que no pase en silencio. Sin ningún par no hay línea MEDIDA: la forma
+    exige al menos uno. No decide nada: ningún oráculo la lee."""
+    pares = []
+    for clave, valor in valores.items():
+        if valor is None:
+            p(f"   MEDIDA {nombre}: sin {clave} (sin valor)")
+        elif isinstance(valor, float) and not math.isfinite(valor):
+            p(f"   MEDIDA {nombre}: sin {clave} (valor no finito)")
+        elif isinstance(valor, int):
+            pares.append(f"{clave}={valor}")
+        else:
+            pares.append(f"{clave}={valor:.3f}")
+    if pares:
+        p(f"MEDIDA {nombre} " + " ".join(pares))
+
+
+def resumen_muestras(muestras):
+    """Mediana, rango intercuartílico y n de unas muestras en ms. Cuartiles
+    de statistics.quantiles con method="inclusive" y riq = Q3 - Q1. La
+    mediana necesita una muestra y el rango dos: sin ellas, el valor es None
+    y publicar_medida lo anota sin publicarlo."""
+    resumen = {"mediana": None, "riq": None, "n": len(muestras)}
+    if muestras:
+        resumen["mediana"] = statistics.median(muestras)
+    if len(muestras) >= 2:
+        cuartiles = statistics.quantiles(muestras, n=4, method="inclusive")
+        resumen["riq"] = cuartiles[2] - cuartiles[0]
+    return resumen
+
+
+def intervalo_mediana(muestras):
+    """Intervalo de confianza de la mediana, al 95 % o más, por estadísticos
+    de orden y sin supuesto de distribución (binomial): con las muestras
+    ordenadas x(1) <= ... <= x(n), es [x(k), x(n-k+1)] con el k mayor tal que
+    P(B <= k-1) <= 0,025, B ~ Binomial(n, 1/2). La cuenta es exacta, en
+    enteros: P(B <= i) <= 1/40 equivale a 40 * suma(comb(n, j), j <= i) <=
+    2**n. Con menos de 6 muestras no existe (P(B <= 0) = 1/2**n pasa de
+    0,025) y devuelve None. Supone muestras independientes."""
+    ordenadas = sorted(muestras)
+    n = len(ordenadas)
+    k = 0
+    acumulada = 0
+    for i in range(n + 1):
+        acumulada += math.comb(n, i)
+        if acumulada * 40 > 2 ** n:
+            break
+        k = i + 1
+    if k == 0:
+        return None
+    return ordenadas[k - 1], ordenadas[n - k]
+
+
+def resumen_pareado(diferencias):
+    """Resumen de unas diferencias pareadas (condición B de QA): el de
+    resumen_muestras y los dos extremos del intervalo de la mediana (None si
+    no hay muestras suficientes)."""
+    resumen = resumen_muestras(diferencias)
+    intervalo = intervalo_mediana(diferencias)
+    resumen["ic_inf"] = intervalo[0] if intervalo else None
+    resumen["ic_sup"] = intervalo[1] if intervalo else None
+    return resumen
+
+
+def diferencia(mediana, a, b):
+    """mediana[a] - mediana[b], o None si falta alguna (publicar_medida lo
+    anota en una línea sangrada)."""
+    if a in mediana and b in mediana:
+        return mediana[a] - mediana[b]
+    return None
+
+
+def pareadas(bloques, a, b):
+    """Las diferencias a - b de los bloques que tienen las dos medidas: cada
+    par sale del mismo bloque intercalado, así que comparten el estado del
+    entorno en ese momento."""
+    return [bloque[a] - bloque[b] for bloque in bloques if a in bloque and b in bloque]
 
 
 def ejecutar(args, entrada=None, timeout=900):
@@ -397,7 +535,9 @@ def sup(sql):
 def valor(sql):
     r = sup(sql)
     if r.rc != 0:
-        raise Parada(f"consulta como superusuario fallida: {r.err.strip()[:300]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:300]!r}")
+        raise Parada("consulta como superusuario fallida")
     return r.out.strip()
 
 
@@ -415,7 +555,12 @@ def sinc(texto):
 def negativo(nombre, cond, control_ok, detalle=""):
     """Prueba negativa con control: si el control falla, SIN CONCLUSION."""
     if not control_ok:
-        sinc(f"{nombre}: el control positivo fallo {detalle}".rstrip())
+        # El detalle va en una línea sangrada aparte, como en pasa(): el
+        # filtro del CI publica la línea SIN CONCLUSION y el detalle puede
+        # arrastrar la salida de una orden (tests/security/ejecutar_ci.py).
+        sinc(f"{nombre}: el control positivo fallo")
+        if detalle:
+            p(f"   {detalle}")
         return
     pasa(cond, nombre)
     if not cond and detalle:
@@ -441,7 +586,9 @@ def contenedor(servicio):
 def inspeccionar(objeto, formato="{{json .}}"):
     r = ejecutar(["docker", "inspect", "--format", formato, objeto])
     if r.rc != 0:
-        raise Parada(f"docker inspect {objeto} fallo: {r.err.strip()[:200]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:200]!r}")
+        raise Parada(f"docker inspect {objeto} fallo")
     return json.loads(r.out)
 
 
@@ -470,12 +617,21 @@ IMAGEN_API = ""
 ESTADO_GIT_ARRANQUE = None
 # Lo que no debe aparecer en ningún log: emails y tokens de la batería.
 SENSIBLES = set()
+# Cupo del limitador (C2a, condición C de QA): la regla registro
+# (registro=1000/3600 por IP en LIMITES_PRUEBA y en los de h) se asigna por
+# scope["path"] antes de llegar a la ruta (app/limitador.py, regla_de y
+# RUTAS_REGISTRO), así que la gastan también los 422. Se cuentan todas las
+# peticiones que la batería envía a esa ruta, por cualquier método, y la
+# cuenta sale en la MEDIDA registro_cupo. Solo es un dato: no decide nada.
+RUTA_REGLA_REGISTRO = "/v1/personal/registro"
+CUPO_REGISTRO = {"peticiones": 0}
 
 
 # ---------------------------------------------------------------------------
 # HTTP, correo y TOTP de la batería
 # ---------------------------------------------------------------------------
 def http(peticiones):
+    CUPO_REGISTRO["peticiones"] += sum(1 for x in peticiones if x["ruta"].split("?")[0] == RUTA_REGLA_REGISTRO)
     r = ejecutar(["docker", "run", "--rm", "-i", "--network", f"{PROYECTO}_app", "--read-only",
                   "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
                   "--entrypoint", "python", IMAGEN_API, "-c", CLIENTE_HTTP],
@@ -483,7 +639,9 @@ def http(peticiones):
     try:
         respuestas = json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        raise Parada(f"el cliente HTTP no devolvio resultado: {r.err.strip()[-400:]!r}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        raise Parada("el cliente HTTP no devolvio resultado") from None
     for respuesta in respuestas:
         if "error" in respuesta:
             p(f"  [cliente HTTP] {respuesta['error']} en {respuesta['metodo']} {respuesta['ruta']}")
@@ -539,7 +697,9 @@ def buzon(orden="leer"):
     try:
         return json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        raise Parada(f"no se pudo leer el buzon de Mailpit: {r.err.strip()[-400:]!r}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        raise Parada("no se pudo leer el buzon de Mailpit") from None
 
 
 def correos_para(email):
@@ -674,7 +834,7 @@ def con_limites(limites):
                        encoding="utf-8", newline="\n")
     r = ejecutar(BASE + ["-f", str(fichero), "up", "-d", "--wait", "api"])
     if r.rc != 0:
-        p(r.todo.strip()[-1500:])
+        p(f"   {r.todo.strip()[-1500:]!r}")
         raise Parada("la API no arranca con los limites pedidos")
     return fichero
 
@@ -726,6 +886,8 @@ def generar_tls_prueba():
     (firmado por ella) y una CA ajena, generados con generar() de
     scripts/generar_tls_desarrollo.py en la imagen de la API (sin red)."""
     guion = RAIZ / "scripts" / "generar_tls_desarrollo.py"
+    # C1: modo del guion de scripts/ que el contenedor monta en solo lectura.
+    fijar_modos([guion])
     r = ejecutar(["docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
                   "--security-opt", "no-new-privileges:true", "--mount",
                   f"type=bind,src={guion},dst=/prueba/generar_tls_desarrollo.py,readonly",
@@ -734,7 +896,9 @@ def generar_tls_prueba():
     try:
         buena, ajena = json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        raise Parada(f"no se generan los certificados de prueba: {r.err.strip()[-400:]!r}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        raise Parada("no se generan los certificados de prueba") from None
     ca, certificado, clave = buena
     for nombre, contenido in (("correo_ca.pem", ca), ("mailpit_certificado.pem", certificado),
                               ("mailpit_clave.pem", clave), ("ca_ajena.pem", ajena[0])):
@@ -761,7 +925,9 @@ def correos_completos():
     try:
         lista = json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        raise Parada(f"no se pudieron leer las cabeceras del buzon: {r.err.strip()[-400:]!r}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        raise Parada("no se pudieron leer las cabeceras del buzon") from None
     for c in lista:
         c["cabeceras"] = {k.lower(): v for k, v in c["cabeceras"].items()}
         mensaje = message_from_bytes(base64.b64decode(c.pop("crudo")), policy=politica_email.default)
@@ -790,16 +956,20 @@ def seccion_a():
     r = dc("build", "api")
     p(f"build api -> codigo {r.rc}")
     if r.rc != 0:
-        p(r.todo.strip()[-1500:])
+        p(f"   {r.todo.strip()[-1500:]!r}")
         raise Parada("no se construye la imagen de la API")
     IMAGEN_API = f"{PROYECTO}-api"
     if ejecutar(["docker", "image", "inspect", IMAGEN_API]).rc != 0:
         raise Parada(f"no existe la imagen {IMAGEN_API} tras construirla")
     generar_tls_prueba()
+    # C1: modos de db/, de los secretos SMTP falsos, de la CA buena y el TLS de
+    # Mailpit (prueba/) y de los secretos de compose (secrets/ solo se comprueba).
+    fijar_modos([RAIZ / "db", RAIZ / "secrets", TEMPORAL / "secretos_compose", PRUEBA / "correo_ca.pem",
+                 PRUEBA / "mailpit_certificado.pem", PRUEBA / "mailpit_clave.pem"], excluir=("secrets",))
     r = ejecutar(BASE + ["-f", str(LIMITES_ACTUALES), "up", "-d", "--build", "--wait", "api", "mailpit", "cartero"])
     p(f"up -d --build --wait api mailpit cartero -> codigo {r.rc}")
     if r.rc != 0:
-        p(r.todo.strip()[-1500:])
+        p(f"   {r.todo.strip()[-1500:]!r}")
         raise Parada("no arranca la pila con el cartero y Mailpit")
     IMAGEN_API = inspeccionar(contenedor("api"), "{{json .Config.Image}}")
     pasa(TEXTO_ORIGEN in log_de("api"), f"a) la API registra el origen de la SPA ({TEXTO_ORIGEN!r})")
@@ -842,9 +1012,12 @@ def seccion_a():
                         "-c", PRUEBA_SALIDA])
     desde_correo = ejecutar(["docker", "run", "--rm", "--network", f"{PROYECTO}_correo", "--entrypoint", "python",
                              IMAGEN_API, "-c", PRUEBA_SALIDA])
-    negativo(f"a) desde la red correo no se llega a 1.1.1.1:443 ({desde_correo.out.strip()})",
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {desde_correo.out.strip()!r}")
+    p(f"   {control.out.strip()!r}")
+    negativo("a) desde la red correo no se llega a 1.1.1.1:443",
              desde_correo.out.startswith("SIN_SALIDA"), control.out.strip() == "CONECTA",
-             f"control en la red bridge: {control.out.strip()!r}")
+             "control en la red bridge")
 
 
 def seccion_b():
@@ -853,13 +1026,17 @@ def seccion_b():
         r = gestion("alta-empresa", "--nombre", f"Empresa Registro {clave}", "--zona", "Europe/Madrid")
         alta = PATRON_ALTA.search(r.out)
         if r.rc != 0 or alta is None:
-            raise Parada(f"no se pudo dar de alta la empresa {clave}: {r.err.strip()[-300:]!r}")
+            # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+            p(f"   {r.err.strip()[-300:]!r}")
+            raise Parada(f"no se pudo dar de alta la empresa {clave}")
         EMPRESAS[clave] = (alta.group(1), alta.group(2))
         admin = Cuenta(alta.group(2), f"admin.{clave.lower()}@registro.test")
         r = gestion("alta-admin", "--identificador", alta.group(2), "--email", admin.email)
         invitacion = PATRON_INVITACION_GESTION.search(r.out)
         if r.rc != 0 or invitacion is None or not activar(admin, invitacion.group(1)):
-            raise Parada(f"no se pudo activar el admin de {clave}: {r.err.strip()[-300:]!r}")
+            # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+            p(f"   {r.err.strip()[-300:]!r}")
+            raise Parada(f"no se pudo activar el admin de {clave}")
         ADMINS[clave] = admin
         SESIONES[clave] = iniciar_sesion(admin)
         if SESIONES[clave] is None:
@@ -880,7 +1057,9 @@ def seccion_c():
     ident = EMPRESAS["A"][1]
     email = "nueva.persona@registro.test"
     r = una(registro(ident, email))
-    pasa(es(r, 202, CUERPO_202), f"c) POST /registro -> 202 con el cuerpo fijo ({r.get('estado')}, {r.get('cuerpo')!r})")
+    pasa(es(r, 202, CUERPO_202), f"c) POST /registro -> 202 con el cuerpo fijo ({r.get('estado')})")
+    # El cuerpo, con !r, en una línea sangrada que el filtro del CI no publica (K5a).
+    p(f"   {r.get('cuerpo')!r}")
     correos = esperar_correos(email, 1)
     correo = correos[0] if correos else {}
     token = token_de(correo, PATRON_VERIFICACION)
@@ -982,20 +1161,49 @@ def seccion_d():
     caminos = ["inexistente", "cuenta", "nuevo", "sin_bd", "verificacion"]
     muestras = {k: [] for k in caminos}
     desconocido = f"{ident}.{'A' * 43}"
+    # Diagnóstico de C2a (condiciones B y C de QA), que no decide nada:
+    # bloques guarda, por vuelta e índice i, los ms de los 5 caminos y del
+    # brazo "espera" (el mismo 422 que sin_bd, enviado en dos partes con
+    # CONTROL_TIEMPO_MS entre las cabeceras y el cuerpo). Va el último de cada
+    # bloque para que los 5 caminos de los oráculos sigan en su orden, y sus
+    # ms nunca entran en muestras. Cupo: 40 peticiones más a la regla registro
+    # (los 422 también la gastan, limitador.py, regla_de); la cuenta de la
+    # batería entera sale en la MEDIDA registro_cupo.
+    bloques = []
+    validez = {"respuestas_422": 0, "excluidas": 0}
     for vuelta in range(10):
         tanda = []
         for i in range(4):
+            espera = pt("POST", "/v1/personal/registro", {"empresa": ident})
+            espera["espera_cuerpo_ms"] = CONTROL_TIEMPO_MS
             tanda += [registro(EMPRESA_INEXISTENTE, "tiempos@registro.test"),
                       registro(ident, ADMINS["A"].email),
                       registro(ident, f"tiempo.{vuelta}.{i}@registro.test"),
                       pt("POST", "/v1/personal/registro", {"empresa": ident}),
-                      verificacion(desconocido)]
+                      verificacion(desconocido),
+                      espera]
         for peticion in tanda:
             peticion["pausa"] = PAUSA_TIEMPOS
         res = http(tanda)
-        for j, nombre in enumerate(caminos * 4):
-            if "ms" in res[j]:
-                muestras[nombre].append(res[j]["ms"])
+        for i in range(4):
+            bloque = res[i * 6:(i + 1) * 6]
+            for nombre, respuesta in zip(caminos, bloque[:5]):
+                if "ms" in respuesta:
+                    muestras[nombre].append(respuesta["ms"])
+            medidas = {nombre: respuesta["ms"] for nombre, respuesta in zip(caminos, bloque[:5]) if "ms" in respuesta}
+            # El brazo y su pareja de sin_bd solo cuentan si los dos dan el
+            # 422 con el cuerpo literal: un 429 del limitador o un error
+            # medirían otra cosa que la espera construida. Si no, la pareja
+            # se excluye y se cuenta (MEDIDA registro_d_espera_validez).
+            espera_422 = len(bloque) == 6 and es(bloque[5], 422, CUERPO_422) and "ms" in bloque[5]
+            sin_bd_422 = len(bloque) == 6 and es(bloque[3], 422, CUERPO_422) and "ms" in bloque[3]
+            validez["respuestas_422"] += espera_422
+            if espera_422 and sin_bd_422:
+                medidas["espera"] = bloque[5]["ms"]
+                medidas["sin_bd_pareja"] = bloque[3]["ms"]
+            else:
+                validez["excluidas"] += 1
+            bloques.append(medidas)
     # La empresa inexistente no deja ni correo ni fila. Se mira aquí, tras
     # las muestras de tiempo (decenas de segundos): su tarea se hace después
     # de responder, y mirarlo antes podría dar 0 solo porque aún no ha
@@ -1006,6 +1214,40 @@ def seccion_d():
     negativo(f"d) ni se guarda nada ({filas} filas)", filas == "0", control)
     mediana = {k: statistics.median(v) for k, v in muestras.items() if v}
     p("   medianas en ms: " + ", ".join(f"{k}={v:.2f}" for k, v in mediana.items()))
+    # MEDIDA (plan v3.1, §3.1, C2a). Diagnóstico: ningún oráculo de abajo lo
+    # lee. Por camino, la mediana, el rango intercuartílico y n; después, cada
+    # diferencia de medianas que comparan los oráculos (camino - sin_bd, entre
+    # caminos y el control verificacion - sin_bd), con su signo (entre caminos
+    # el oráculo usa el valor absoluto). Por último, las diferencias pareadas
+    # por bloque (vuelta e índice i), con mediana, rango, n y el intervalo de
+    # la mediana al 95 % por estadísticos de orden (condición B de QA), y el
+    # efecto pareado del brazo de espera frente al 422 normal (condición C).
+    # Nombres y claves literales: verificar_ci.py los comprueba por AST.
+    publicar_medida("registro_d_inexistente", resumen_muestras(muestras["inexistente"]))
+    publicar_medida("registro_d_cuenta", resumen_muestras(muestras["cuenta"]))
+    publicar_medida("registro_d_nuevo", resumen_muestras(muestras["nuevo"]))
+    publicar_medida("registro_d_sin_bd", resumen_muestras(muestras["sin_bd"]))
+    publicar_medida("registro_d_verificacion", resumen_muestras(muestras["verificacion"]))
+    publicar_medida("registro_d_espera", resumen_muestras([b["espera"] for b in bloques if "espera" in b]))
+    publicar_medida("registro_d_diferencias", {
+        "inexistente_sin_bd": diferencia(mediana, "inexistente", "sin_bd"),
+        "cuenta_sin_bd": diferencia(mediana, "cuenta", "sin_bd"),
+        "nuevo_sin_bd": diferencia(mediana, "nuevo", "sin_bd"),
+        "inexistente_cuenta": diferencia(mediana, "inexistente", "cuenta"),
+        "inexistente_nuevo": diferencia(mediana, "inexistente", "nuevo"),
+        "cuenta_nuevo": diferencia(mediana, "cuenta", "nuevo"),
+        "verificacion_sin_bd": diferencia(mediana, "verificacion", "sin_bd")})
+    publicar_medida("registro_d_par_inexistente_sin_bd", resumen_pareado(pareadas(bloques, "inexistente", "sin_bd")))
+    publicar_medida("registro_d_par_cuenta_sin_bd", resumen_pareado(pareadas(bloques, "cuenta", "sin_bd")))
+    publicar_medida("registro_d_par_nuevo_sin_bd", resumen_pareado(pareadas(bloques, "nuevo", "sin_bd")))
+    publicar_medida("registro_d_par_inexistente_cuenta", resumen_pareado(pareadas(bloques, "inexistente", "cuenta")))
+    publicar_medida("registro_d_par_inexistente_nuevo", resumen_pareado(pareadas(bloques, "inexistente", "nuevo")))
+    publicar_medida("registro_d_par_cuenta_nuevo", resumen_pareado(pareadas(bloques, "cuenta", "nuevo")))
+    publicar_medida("registro_d_par_verificacion_sin_bd",
+                    resumen_pareado(pareadas(bloques, "verificacion", "sin_bd")))
+    publicar_medida("registro_d_par_espera_sin_bd", resumen_pareado(pareadas(bloques, "espera", "sin_bd_pareja")))
+    publicar_medida("registro_d_espera_validez", {"respuestas_422": validez["respuestas_422"],
+                                                  "excluidas": validez["excluidas"]})
     if len(mediana) != len(caminos):
         sinc("d) faltan muestras de tiempo")
         return
@@ -1031,7 +1273,10 @@ def seccion_e():
         correos = esperar_correos(email, 1)
         tokens[email] = token_de(correos[0], PATRON_VERIFICACION) if correos else None
     if None in tokens.values():
-        sinc(f"e) no llegaron los tres correos de verificacion ({tokens})")
+        # Los tokens de verificación son secretos de la prueba y el filtro del
+        # CI publica las líneas SIN CONCLUSION: solo se dice cuáles llegaron.
+        llegados = {email: token is not None for email, token in tokens.items()}
+        sinc(f"e) no llegaron los tres correos de verificacion ({llegados})")
         return
     uno, dos, tres = tokens.values()
     # Un token de verificación no sirve como invitación (etiquetas distintas).
@@ -1370,6 +1615,8 @@ def seccion_j():
     def arrancar(etiqueta, entorno):
         nombre = f"{PROYECTO}_api_{etiqueta}"
         variables = [a for k, v in entorno.items() for a in ("-e", f"{k}={v}")]
+        # C1: modos de los secretos falsos de falsos/ que se montan uno a uno.
+        fijar_modos([d])
         ejecutar(["docker", "run", "-d", "--name", nombre, "--network", f"{PROYECTO}_data", "--read-only",
                   "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", *montajes, *variables, IMAGEN_API])
         try:
@@ -1459,8 +1706,9 @@ def seccion_n():
     ids = [c["cabeceras"].get("message-id") or [""] for c in completos]
     pasa(all(len(i) == 1 and i[0].endswith(FIN_MESSAGE_ID) for i in ids),
          f"n) todos llevan un Message-ID con el dominio del remitente ({ids})")
-    pasa(all((c["cuerpo"] or "").endswith(PIE_CORREO) for c in completos),
-         f"n) todos terminan con el pie de Canario ({[(c['cuerpo'] or '')[-60:] for c in completos]!a})")
+    pasa(all((c["cuerpo"] or "").endswith(PIE_CORREO) for c in completos), "n) todos terminan con el pie de Canario")
+    # El final de cada cuerpo, con !a, en una línea sangrada que el filtro no publica (K5a).
+    p(f"   {[(c['cuerpo'] or '')[-60:] for c in completos]!a}")
 
 
 def seccion_o():
@@ -1475,7 +1723,9 @@ def seccion_o():
     try:
         res = json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        raise Parada(f"el cliente del cartero no devolvio resultado: {r.err.strip()[-400:]!r}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        raise Parada("el cliente del cartero no devolvio resultado") from None
     salud, correos_http = res["salud"], res["correos"]
 
     def cuerpo_json(respuesta):
@@ -1515,6 +1765,8 @@ def seccion_q():
     log_ajena = ""
     montaje = []
     try:
+        # C1: modo de la CA ajena, el montaje nuevo que añade ca_ajena.yml.
+        fijar_modos([PRUEBA / "ca_ajena.pem"])
         arranque = ejecutar(BASE + ["-f", str(CA_AJENA_YML), "up", "-d", "--force-recreate", "--wait", "cartero"])
         recreado = arranque.rc == 0
         montaje = montaje_ca("cartero") if recreado else []
@@ -1590,9 +1842,11 @@ def seccion_l():
         limpios = json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
         limpios = [None, None]
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[-200:]!r}")
     negativo(f"l) la limpieza cambia por ? cada caracter de control ({limpios[0]!a})",
              limpios[0] == LIMPIO, limpios[1] == SIN_CONTROL,
-             f"sin control: {limpios[1]!a}, error: {r.err.strip()[-200:]!r}")
+             f"sin control: {limpios[1]!a}, error")
     # Mailpit parado con la red correo en pie (la API sigue en ella): lo que
     # pasa al arrancar la pila sin el perfil desarrollo.
     dc("stop", "mailpit")
@@ -1600,10 +1854,12 @@ def seccion_l():
         sin = buzon_herramienta(PROYECTO)
     finally:
         dc("start", "mailpit")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {sin.err.strip()[:200]!r}")
     negativo("l) con Mailpit parado sale con 1 y un error claro, sin enlaces ni traza",
              sin.rc == 1 and sin.err.startswith(ERROR_BUZON) and "https://" not in sin.out
              and "Traceback" not in sin.todo, control,
-             f"(codigo {sin.rc}, {sin.err.strip()[:200]!r})")
+             f"(codigo {sin.rc})")
 
 
 def seccion_s():
@@ -1697,8 +1953,9 @@ def main():
     escribir_auxiliares()
     r = dc("config", "--quiet")
     if r.rc != 0:
-        p(f"PARADA: docker compose config falla (genere los secretos con scripts/generar_secretos.py): "
-          f"{r.err.strip()[:300]}")
+        p("PARADA: docker compose config falla (genere los secretos con scripts/generar_secretos.py)")
+        # La salida de la orden va aparte, sangrada y con !r: el filtro del CI no la publica (K5).
+        p(f"   {r.err.strip()[:300]!r}")
         shutil.rmtree(TEMPORAL, ignore_errors=True)
         terminar_con_parada()
     parada = None
@@ -1717,8 +1974,15 @@ def main():
         p(f"PARADA: {parada}")
     except Exception:  # noqa: BLE001 - error inesperado del propio test: se informa y se limpia
         parada = "error inesperado en el test"
-        p("ERROR INESPERADO:\n" + traceback.format_exc())
+        # La cabecera sola, para que el filtro la publique; la traza, con !r
+        # y sangrada en otra línea que no se publica (K5c).
+        p("ERROR INESPERADO:")
+        p(f"   {traceback.format_exc()!r}")
     finally:
+        # El límite se lee del literal de LIMITES_PRUEBA, no se copia.
+        limite = re.search(r"(?:^|,)registro=([0-9]+)/3600(?:,|$)", LIMITES_PRUEBA)
+        publicar_medida("registro_cupo", {"peticiones": CUPO_REGISTRO["peticiones"],
+                                          "limite": int(limite.group(1)) if limite else None})
         if parada is not None:
             dc("down", "-v", "--rmi", "local")
         else:

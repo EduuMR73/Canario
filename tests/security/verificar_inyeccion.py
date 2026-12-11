@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Batería de inyección SQL y de robustez de la frontera de entrada.
 
 Código probado: todo el SQL de app/ (consultas parametrizadas), las funciones
@@ -77,11 +76,14 @@ import ast
 import base64
 import hashlib
 import hmac
+import importlib.util
 import json
+import os
 import pathlib
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -91,6 +93,27 @@ import urllib.parse
 import uuid
 
 RAIZ = pathlib.Path.cwd()
+
+# C1: fija y comprueba con stat los modos de lo que se monta en los
+# contenedores (tests/security/modos_montaje.py). Se carga desde la ruta de
+# este mismo fichero, y no con un import normal, para que funcione también con
+# python -I (que no añade el directorio del script a sys.path) y no dependa del
+# directorio actual. Se enlaza por atributo, no por import. Si la ruta es un
+# enlace simbólico o no es un fichero normal, se para: se ejecutaría código de
+# otro sitio.
+_RUTA_MODOS = pathlib.Path(__file__).resolve().parent / "modos_montaje.py"
+try:
+    _MODO_RUTA_MODOS = os.lstat(_RUTA_MODOS).st_mode
+except OSError:
+    _MODO_RUTA_MODOS = 0
+if not stat.S_ISREG(_MODO_RUTA_MODOS):
+    # Aún no existe p(): SystemExit escribe el mensaje en stderr, que
+    # ejecutar_ci.py junta con stdout, y sale con 1 (K5c).
+    raise SystemExit("PARADA: modos_montaje.py no existe o no es un fichero normal")
+_espec = importlib.util.spec_from_file_location("modos_montaje", _RUTA_MODOS)
+_modulo = importlib.util.module_from_spec(_espec)
+_espec.loader.exec_module(_modulo)
+fijar_modos = _modulo.fijar_modos
 PROYECTO = "canario_inyeccion"
 SALIDA = pathlib.Path(tempfile.gettempdir()) / "verificacion_inyeccion.txt"
 BASE = ["docker", "compose", "-p", PROYECTO, "-f", "docker-compose.yml"]
@@ -390,6 +413,9 @@ class Parada(Exception):
 
 
 def p(texto=""):
+    # Un salto de línea o un retorno de carro dentro de texto no puede crear
+    # otra línea en el log: el filtro del CI publica línea a línea (K5c).
+    texto = texto.replace("\r", "\\r").replace("\n", "\\n")
     print(texto, flush=True)
     lineas_salida.append(texto)
 
@@ -417,7 +443,9 @@ def sup(sql):
 def valor(sql):
     r = sup(sql)
     if r.rc != 0:
-        raise Parada(f"consulta como superusuario fallida: {r.err.strip()[:300]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:300]!r}")
+        raise Parada("consulta como superusuario fallida")
     return r.out.strip()
 
 
@@ -434,7 +462,12 @@ def sinc(texto):
 
 def negativo(nombre, cond, control_ok, detalle=""):
     if not control_ok:
-        sinc(f"{nombre}: el control positivo fallo {detalle}".rstrip())
+        # El detalle va en una línea sangrada aparte, como en pasa(): el
+        # filtro del CI publica la línea SIN CONCLUSION y el detalle puede
+        # arrastrar la salida de una orden (tests/security/ejecutar_ci.py).
+        sinc(f"{nombre}: el control positivo fallo")
+        if detalle:
+            p(f"   {detalle}")
         return
     pasa(cond, nombre)
     if not cond and detalle:
@@ -507,7 +540,9 @@ def http(peticiones):
     try:
         respuestas = json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        raise Parada(f"el cliente HTTP no devolvio resultado: {r.err.strip()[-400:]!r}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        raise Parada("el cliente HTTP no devolvio resultado") from None
     for respuesta in respuestas:
         # Diagnóstico: una petición sin respuesta deja un control SIN
         # CONCLUSION; se imprime el tipo de error para que la causa sea
@@ -639,7 +674,9 @@ def alta_empresa(nombre):
     r = gestion("alta-empresa", "--nombre", nombre, "--zona", "Europe/Madrid")
     m = PATRON_ALTA.search(r.out)
     if r.rc != 0 or not m:
-        raise Parada(f"alta-empresa fallo: {r.todo.strip()[-300:]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.todo.strip()[-300:]!r}")
+        raise Parada("alta-empresa fallo")
     return m.group(1), m.group(2)
 
 
@@ -648,7 +685,9 @@ def admin_por_gestion(etiqueta, identificador, email):
     r = gestion("alta-admin", "--identificador", identificador, "--email", email)
     m = PATRON_INVITACION_GESTION.search(r.out)
     if r.rc != 0 or not m:
-        raise Parada(f"alta-admin de {etiqueta} fallo: {r.todo.strip()[-300:]!r}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.todo.strip()[-300:]!r}")
+        raise Parada(f"alta-admin de {etiqueta} fallo")
     cuenta.usuario_id, cuenta.invitacion = m.group(2), m.group(3)
     activar(cuenta)
     return cuenta
@@ -824,11 +863,19 @@ ESTADO = {}
 def seccion_b():
     global IMAGEN_API
     p("=== b) arranque y preparacion")
-    r = dc("up", "-d", "--build", "--wait")
-    p(f"up -d --build --wait -> codigo {r.rc}")
+    # C1: modos de db/ (binds de postgres), de los secretos falsos del fichero
+    # adicional y de los reales que monta compose (secrets/ solo se comprueba).
+    fijar_modos([RAIZ / "db", RAIZ / "secrets", TEMPORAL / "secretos_compose"], excluir=("secrets",))
+    r = dc("up", "-d", "--build", "--wait", "postgres", "redis", "api", "caddy")
+    p(f"up -d --build --wait postgres redis api caddy -> codigo {r.rc}")
     if r.rc != 0:
-        p(r.todo.strip()[-2000:])
+        p(f"   {r.todo.strip()[-2000:]!r}")
         raise Parada("no arranca el proyecto")
+    # El up de arriba nombra solo los servicios que usa la batería
+    # (docstring): sin lista levantaría también el broker y el cartero, y el
+    # cartero monta secrets/correo_ca.pem, que no existe en el CI ni en un
+    # clon limpio. El comentario va aquí para no mover la línea del up, que
+    # citan los mutantes 199 y 200 de verificar_ci.py.
     registro = "\n".join(lineas_log("api"))
     pasa(TEXTO_VERIFICADO in registro and TEXTO_BLOQUEADO not in registro, "b) la API arranca verificada")
     pasa(TEXTO_LIMITES_PRUEBA in registro, "b) las secciones usan los limites de prueba")
@@ -1152,7 +1199,9 @@ def seccion_e():
     try:
         modelos = json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        raise Parada(f"no se pudieron recorrer los modelos dentro de la API: {r.err.strip()[-400:]!r}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        raise Parada("no se pudieron recorrer los modelos dentro de la API") from None
     control_ok = modelos["control"] == CONTROL_MODELOS
     pasa(control_ok, f"e) control: un modelo sintetico con str sin validar se detecta ({modelos['control']})")
     reales = modelos["reales"]
@@ -1297,13 +1346,17 @@ def seccion_g():
     # deshace (no deja nada).
     r = sup("begin;\n" + "\n".join(s for _, s in SENTENCIAS_PRIVILEGIO) + "\nrollback;")
     control_ok = r.rc == 0
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.err.strip()[-200:]!r}")
     pasa(control_ok, f"g) control: como superusuario las {len(SENTENCIAS_PRIVILEGIO)} sentencias funcionan "
-                     f"(codigo {r.rc} {r.err.strip()[-200:]!r})")
+                     f"(codigo {r.rc})")
     for etiqueta, sentencia in SENTENCIAS_PRIVILEGIO:
         r = sup("\\set VERBOSITY sqlstate\nbegin;\nset local role aplicacion;\n" + sentencia + "\nrollback;")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-200:]!r}")
         negativo(f"g) {etiqueta} como aplicacion: {SQLSTATE_PRIVILEGIO}",
                  r.rc != 0 and f"ERROR:  {SQLSTATE_PRIVILEGIO}" in r.err, control_ok,
-                 f"codigo {r.rc}: {r.err.strip()[-200:]!r}")
+                 f"codigo {r.rc}")
 
 
 # ---------------------------------------------------------------------------
@@ -1402,7 +1455,10 @@ def main():
         p(f"PARADA: {parada}")
     except Exception:  # noqa: BLE001 - error inesperado del propio test: se informa y se limpia
         parada = "error inesperado en el test"
-        p("ERROR INESPERADO:\n" + traceback.format_exc())
+        # La cabecera sola, para que el filtro la publique; la traza, con !r
+        # y sangrada en otra línea que no se publica (K5c).
+        p("ERROR INESPERADO:")
+        p(f"   {traceback.format_exc()!r}")
     finally:
         if parada is not None:
             dc_con_gestion("down", "-v", "--rmi", "local")

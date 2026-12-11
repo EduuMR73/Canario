@@ -10,9 +10,9 @@ Reglas que el script impone por sí mismo:
   (UTC), y el script se niega fuera de esa franja;
 * topes fijos dentro del script (TOPE_*): se niega a superarlos;
 * nunca ejecuta sudo ni abre ssh hacia el VPS. Lo que necesita sudo (P4, la
-  relectura de la API antes de P6 y Q-12) se hace en modo manual: el autor
+  relectura de la API y el bloque C4 antes de P6, y Q-12) se hace en modo manual: el autor
   pega en su propia sesión el comando fijo del README y entrega el bloque con
-  --p4-entrada o --q12-entrada. De "ssh -G ovh" (que solo lee la
+  --p4-entrada, --c4-entrada o --q12-entrada. De "ssh -G ovh" (que solo lee la
   configuración local, sin conectar) se leen solo user y hostname, para el
   anti-fuga, y no se imprimen nunca;
 * ninguna credencial: las peticiones son seguimiento con códigos inexistentes
@@ -27,11 +27,14 @@ Solo biblioteca estándar. Las funciones puras están separadas de la E/S y
 las prueba tests/produccion/test_lanzar.py, sin red ni Docker.
 """
 import argparse
+import ast
 import base64
+import collections
 import csv
 import datetime
 import email.utils
 import hashlib
+import heapq
 import hmac
 import http.client
 import ipaddress
@@ -135,6 +138,11 @@ P5_P50_MS = 428.0
 P5_P95_MS = 634.4
 P5_MAX_MS = 961.7
 P6_P50_B_MAX_MS = 856.0          # 2 x P5_P50_MS, escrito como literal
+# P5 de control dentro de P6 (plan bloque 1 v4, §5.2): el p50 de B, medido la
+# misma noche justo antes de P6, no puede pasar de aquí. Literal, no derivado
+# de P5_P50_MS (un oráculo derivado se movería con lo que mide); la congelación
+# solo exige el orden P5_P50_MS < P5_CONTROL_P50_MAX_MS <= P6_P50_B_MAX_MS.
+P5_CONTROL_P50_MAX_MS = 642.0    # plan §5.2, P5 de control; literal, no derivado
 HMAC_VECINAS = "210d0bba62fb47aca06fded4221abf56685b24cf31f2c17c84740b040abd16d2"  # HMAC-SHA256(sal, bytes del fichero de vecinas), en hexadecimal
 
 # ---------------------------------------------------------------------------
@@ -191,8 +199,8 @@ REDES_XFF = (ipaddress.ip_network("192.0.2.0/24"), ipaddress.ip_network("198.51.
 # como literales: solo sirven para rechazar una línea fuera de formato.
 CAUSAS_EVENTO = ("pool_agotado", "permiso", "plazo", "conexion", "otra")
 ESPERAS_EVENTO = ("<0.25", "0.25-0.5", ">0.5")
-# Patrón de un código de seguimiento (tests/estres/lanzar.py:3322): el anti-fuga
-# lo busca en toda la salida.
+# Patrón de un código de seguimiento (PATRON_CODIGO de tests/estres/lanzar.py, igual
+# por ast: CopiasIgualesQueEstres): el anti-fuga lo busca en toda la salida.
 PATRON_CODIGO = re.compile(rb"(?i:[A-Z2-7]{4}(?:-[A-Z2-7]{4}){7})|[A-Z2-7]{32}")
 
 
@@ -201,26 +209,28 @@ PATRON_CODIGO = re.compile(rb"(?i:[A-Z2-7]{4}(?:-[A-Z2-7]{4}){7})|[A-Z2-7]{32}")
 # literales en las unitarias (plan §1).
 # ===========================================================================
 def ventana_de_peticion(inicio_s, fin_s, ventana_s):
-    """Copia de tests/estres/lanzar.py:3413-3420. (índice de ventana por la
-    hora de INICIO, ambigua). Una petición es ambigua si el intervalo
-    [inicio, fin] cruza una frontera de ventana: no se sabe en qué contador
-    cayó."""
+    """Copia de ventana_de_peticion de tests/estres/lanzar.py (igual por ast:
+    CopiasIgualesQueEstres). (índice de ventana por la hora de INICIO,
+    ambigua). Una petición es ambigua si el intervalo [inicio, fin] cruza una
+    frontera de ventana: no se sabe en qué contador cayó."""
     a, b = math.floor(inicio_s / ventana_s), math.floor(fin_s / ventana_s)
     return a, a != b
 
 
 def contar_por_ip_ventana(filas, ventana_s, aceptado):
-    """Copia de tests/estres/lanzar.py:3423-3455. Recuento por (IP, ventana).
-    filas: dicts con ip, inicio, fin (segundos desde 1970) y estado. Solo
+    """Copia de contar_por_ip_ventana de tests/estres/lanzar.py (igual por ast: CopiasIgualesQueEstres).
+    Recuento por (IP, ventana). filas: dicts con ip, inicio, fin (segundos desde 1970) y estado. Solo
     cuenta el estado ACEPTADO; los 503 van aparte y todo lo demás en "otros".
     Cada par lleva sus peticiones ordenadas por inicio, para el control
-    positivo, y las ambiguas que cruzan su frontera inicial."""
+    positivo, y las ambiguas que cruzan su frontera inicial. "hasta_ambiguas"
+    (B1(ii)): la ventana de fin de cada aceptada ambigua que empieza en el
+    par, para asignacion_factible."""
     pares = {}
 
     def par(clave):
         return pares.setdefault(clave, {"aceptadas": 0, "aceptadas_ambiguas": 0, "aceptadas_ambiguas_inicio": 0,
                                         "n429": 0, "n503": 0, "otros": 0, "ambiguas": 0, "ambiguas_inicio": 0,
-                                        "peticiones": []})
+                                        "peticiones": [], "hasta_ambiguas": []})
 
     for f in filas:
         ventana, ambigua = ventana_de_peticion(f["inicio"], f["fin"], ventana_s)
@@ -232,6 +242,7 @@ def contar_por_ip_ventana(filas, ventana_s, aceptado):
             siguiente["ambiguas_inicio"] += 1
             if f["estado"] == aceptado:
                 siguiente["aceptadas_ambiguas_inicio"] += 1
+                p_["hasta_ambiguas"].append(math.floor(f["fin"] / ventana_s))
         if f["estado"] == aceptado:
             p_["aceptadas_ambiguas" if ambigua else "aceptadas"] += 1
         elif f["estado"] == 429:
@@ -246,22 +257,69 @@ def contar_por_ip_ventana(filas, ventana_s, aceptado):
 
 
 def retry_after_valido(valor, ventana_s):
-    """Copia de tests/estres/lanzar.py:3458-3462. Retry-After de un 429: un
-    entero entre 1 y la ventana. El -1 que se anota cuando falta no vale."""
+    """Copia de retry_after_valido de tests/estres/lanzar.py (igual por ast: CopiasIgualesQueEstres).
+    Retry-After de un 429: un entero entre 1 y la ventana. El -1 que se anota cuando falta no vale."""
     return (isinstance(valor, (int, float)) and not isinstance(valor, bool) and float(valor).is_integer()
             and 1 <= valor <= ventana_s)
 
 
+def asignacion_factible(no_ambiguas, ambiguas, limite):
+    """Copia de asignacion_factible de tests/estres/lanzar.py (igual por ast: CopiasIgualesQueEstres).
+    B1(ii): None si las aceptadas ambiguas ([(a, b)]) se pueden repartir entre los contadores de a a b sin
+    que ninguno pase de `limite` junto con las no ambiguas ({ventana: n}); si
+    no, la ventana del primer conflicto. EDF con montón."""
+    ventanas = set(no_ambiguas) | {a for a, _ in ambiguas}
+    if not ventanas:
+        return None
+    por_nacer = sorted(ambiguas)
+    monton, i, w = [], 0, min(ventanas)
+    while True:
+        while i < len(por_nacer) and por_nacer[i][0] <= w:
+            heapq.heappush(monton, por_nacer[i][1])
+            i += 1
+        # Capacidad negativa: las no ambiguas ya pasan del límite (conflicto).
+        capacidad = limite - no_ambiguas.get(w, 0)
+        if capacidad < 0:
+            return w
+        while monton and capacidad > 0:
+            heapq.heappop(monton)
+            capacidad -= 1
+        if monton and monton[0] <= w:
+            return w
+        if monton:
+            w += 1
+            continue
+        siguientes = [x for x in no_ambiguas if x > w]
+        if i < len(por_nacer):
+            siguientes.append(por_nacer[i][0])
+        if not siguientes:
+            return None
+        w = min(siguientes)
+
+
 def veredicto_l3(pares, limite, retry_invalidos=0):
-    """Copia de tests/estres/lanzar.py:3472-3490. Oráculo por IP y ventana.
-    FALLA: algún par con más de `limite` aceptadas NO ambiguas, o algún 429
-    sin Retry-After válido. SIN CONCLUSION: solo se pasa de `limite` contando
-    las ambiguas. PASA en otro caso."""
+    """Copia de veredicto_l3 de tests/estres/lanzar.py (igual por ast: CopiasIgualesQueEstres).
+    Oráculo por IP y ventana, C1 en tres niveles (B1(ii)). FALLA: algún par con más de `limite` aceptadas
+    NO ambiguas, ninguna asignación factible de las ambiguas de una IP, o
+    algún 429 sin Retry-After válido. SIN CONCLUSION: una aceptada ambigua
+    cruza dos fronteras, o solo se pasa de `limite` contando las ambiguas.
+    PASA en otro caso."""
     pasan = sorted(((c, p_["aceptadas"]) for c, p_ in pares.items() if p_["aceptadas"] > limite))
     if pasan:
         return "FALLA", f"{len(pasan)} pares IP-ventana con mas de {limite} aceptadas no ambiguas (ejemplo {pasan[0]})"
+    por_ip = {}
+    for (ip, w), p_ in pares.items():
+        no_ambiguas, ambiguas = por_ip.setdefault(ip, ({}, []))
+        no_ambiguas[w] = p_["aceptadas"]
+        ambiguas.extend((w, b) for b in p_["hasta_ambiguas"])
+    for ip in sorted(por_ip, key=str):
+        conflicto = asignacion_factible(*por_ip[ip], limite)
+        if conflicto is not None:
+            return "FALLA", f"ninguna asignacion factible de las ambiguas (IP {ip}, ventana {conflicto})"
     if retry_invalidos:
         return "FALLA", f"{retry_invalidos} respuestas 429 sin Retry-After valido"
+    if any(b >= w + 2 for (_, w), p_ in pares.items() for b in p_["hasta_ambiguas"]):
+        return "SIN CONCLUSION", "una aceptada cruza dos fronteras: la regla de PASA no la cubre"
     # Cuentan tambien las aceptadas ambiguas de la ventana anterior, que pudieron
     # caer en esta (H11), igual que control_l3 con ambiguas_inicio.
     dudosos = [c for c, p_ in pares.items()
@@ -272,8 +330,8 @@ def veredicto_l3(pares, limite, retry_invalidos=0):
 
 
 def control_l3(pares, limite):
-    """Copia de tests/estres/lanzar.py:3493-3510. Control positivo: en cada par
-    no son 429 las primeras (limite - ambiguas al inicio del par - peticiones
+    """Copia de control_l3 de tests/estres/lanzar.py (igual por ast: CopiasIgualesQueEstres).
+    Control positivo: en cada par no son 429 las primeras (limite - ambiguas al inicio del par - peticiones
     previas del par con estado 0 o 503) peticiones NO ambiguas. Devuelve
     (ok, motivos)."""
     motivos = []
@@ -293,8 +351,8 @@ def control_l3(pares, limite):
 
 
 def maximo_deslizante(inicios_por_ip, tramo_s=60):
-    """Copia de tests/estres/lanzar.py:3513-3525. Máximo de peticiones
-    aceptadas por una IP en cualquier tramo de tramo_s segundos (el defecto de
+    """Copia de maximo_deslizante de tests/estres/lanzar.py (igual por ast: CopiasIgualesQueEstres).
+    Máximo de peticiones aceptadas por una IP en cualquier tramo de tramo_s segundos (el defecto de
     la ventana fija). Devuelve (máximo, ip)."""
     mejor = (0, None)
     for ip, inicios in inicios_por_ip.items():
@@ -309,8 +367,8 @@ def maximo_deslizante(inicios_por_ip, tramo_s=60):
 
 
 def percentil(ordenados, q):
-    """Copia de tests/estres/lanzar.py:599-604. Percentil por rango más
-    cercano sobre una lista ya ordenada."""
+    """Copia de percentil de tests/estres/lanzar.py (igual por ast: CopiasIgualesQueEstres).
+    Percentil por rango más cercano sobre una lista ya ordenada."""
     if not ordenados:
         return None
     rango = max(1, math.ceil(q / 100 * len(ordenados)))
@@ -318,8 +376,8 @@ def percentil(ordenados, q):
 
 
 def formas_codificadas(valor):
-    """Copia de tests/estres/lanzar.py:4069-4075. Un literal tal cual y en sus
-    formas codificadas: URL y JSON escapado. Sin duplicados."""
+    """Copia de formas_codificadas de tests/estres/lanzar.py (igual por ast: CopiasIgualesQueEstres, salvo el import
+    local de urllib.parse). Un literal tal cual y en sus formas codificadas: URL y JSON escapado. Sin duplicados."""
     import urllib.parse
     formas = {valor, urllib.parse.quote(valor, safe=""), urllib.parse.quote_plus(valor),
               json.dumps(valor)[1:-1], json.dumps(valor, ensure_ascii=False)[1:-1]}
@@ -327,8 +385,8 @@ def formas_codificadas(valor):
 
 
 def buscar_en_bytes(contenido, literales, patrones=()):
-    """Copia de tests/estres/lanzar.py:4078-4090. Literales (con sus formas
-    codificadas) y patrones (regex de bytes) que aparecen en contenido.
+    """Copia de buscar_en_bytes de tests/estres/lanzar.py (igual por ast: CopiasIgualesQueEstres).
+    Literales (con sus formas codificadas) y patrones (regex de bytes) que aparecen en contenido.
     Devuelve los nombres encontrados, sin repetir."""
     encontrados = []
     for nombre, valor in literales.items():
@@ -341,8 +399,8 @@ def buscar_en_bytes(contenido, literales, patrones=()):
 
 
 def escanear_fichero(ruta, literales, patrones=(), trozo=8 * 1024 * 1024, solape=512):
-    """Copia de tests/estres/lanzar.py:4093-4107: buscar_en_bytes por trozos
-    con solape."""
+    """Copia de escanear_fichero de tests/estres/lanzar.py (igual por ast: CopiasIgualesQueEstres):
+    buscar_en_bytes por trozos con solape."""
     encontrados = set()
     cola = b""
     with open(ruta, "rb") as fichero:
@@ -357,8 +415,8 @@ def escanear_fichero(ruta, literales, patrones=(), trozo=8 * 1024 * 1024, solape
 
 
 def veredicto_fuga(hallazgos, centinela_visto):
-    """Copia de tests/estres/lanzar.py:4133-4141. Si el escáner no encuentra
-    su centinela, no es de fiar (SIN CONCLUSION); si encuentra algo, SIN
+    """Copia de veredicto_fuga de tests/estres/lanzar.py (igual por ast: CopiasIgualesQueEstres).
+    Si el escáner no encuentra su centinela, no es de fiar (SIN CONCLUSION); si encuentra algo, SIN
     CONCLUSION; si no, PASA."""
     if not centinela_visto:
         return "SIN CONCLUSION", "el escaner no encontro su centinela: no es de fiar"
@@ -388,7 +446,7 @@ def es_429(respuesta, ventana):
 
 def segundos_para_frontera(ahora_servidor, ventana):
     """Adaptación de esperar_ventana (tests/security/verificar_denuncia.py:2369-2377
-    y tests/estres/lanzar.py:4642-4649): lo que queda hasta la frontera
+    y esperar_ventana de tests/estres/lanzar.py): lo que queda hasta la frontera
     siguiente de la ventana, pero en hora del SERVIDOR (local + d, A1) y no
     con el reloj del anfitrión, que en producción no es el del VPS."""
     return ventana - ahora_servidor % ventana
@@ -568,14 +626,33 @@ def construir_plan_a(tasa=TOPE_TASA_A, duracion=TOPE_DURACION_S, tope_peticiones
 
 
 def permite_guarda(t, d_min, d_max, ventana=VENTANA_SEGUIMIENTO_S):
-    """D10 (Q-1, N3, QA6). Se lanza en el instante local t solo si
-    t + d_min >= F_anterior y t + d_max + 1,0 s + 0,001 s <= F_siguiente, con
-    F las fronteras de minuto del servidor. F_anterior es la frontera de la
-    ventana en la que cae t + d_min."""
-    temprano = round(t + d_min, 6)
-    f_anterior = math.floor(temprano / ventana) * ventana
-    f_siguiente = f_anterior + ventana
-    return temprano >= f_anterior and round(t + d_max + GUARDA_DURACION_S + GUARDA_MARGEN_S, 6) <= f_siguiente
+    """D10 con la guarda de B1(i) (plan bloque 1, §3). Se lanza en el instante
+    local t, con [d_min, d_max] el A1 INICIAL, solo si el intervalo
+    [t + d_min - 1,5 ; t + d_max + 1,5 + 1,0 + 0,001] cae entero en una
+    ventana del servidor.
+
+    Por qué el 1,5 a cada lado: el veredicto clasifica con la envolvente del
+    A1 inicial y el final (combinar_a1). Cada A1 mide como mucho
+    ANCHURA_A1_MAX_S = 1,5 s (evaluar_a1) y el final tiene que solapar con el
+    inicial (si no, combinar_a1 da None y P6 queda SIN CONCLUSION). Así que la
+    envolvente cae dentro de [d_min_ini - 1,5 ; d_max_ini + 1,5], y una
+    petición de 1,0 s o menos lanzada con esta guarda no puede salir ambigua
+    con ella. La guarda vieja (t + d_max + 1,001 <= F_siguiente, con una
+    condición t + d_min >= F_anterior que era una tautología) usaba el A1
+    inicial sin margen: si el desfase derivaba, la envolvente fabricaba
+    ambiguas (las 2 de P6 del 25/11; B1 las atribuye a la deriva por el lado
+    del inicio).
+
+    Zona ciega: con d = [0; 0,3] se pierden 4,301 s por minuto, y con
+    d = [0; 1,5], 5,501 s (antes, unos 1,3 s). A sigue dando mucho más de 60
+    por ventana.
+
+    Con b exactamente en la frontera, la guarda rechaza: floor(b / ventana) ya
+    es la ventana siguiente, igual que en ventana_de_peticion. Los extremos se
+    redondean al microsegundo, como en intervalo_servidor."""
+    a = round(t + d_min - ANCHURA_A1_MAX_S, 6)
+    b = round(t + d_max + ANCHURA_A1_MAX_S + GUARDA_DURACION_S + GUARDA_MARGEN_S, 6)
+    return math.floor(a / ventana) == math.floor(b / ventana)
 
 
 def planificar_guarda(tiempos, t0, d_min, d_max, guarda=True):
@@ -800,6 +877,52 @@ def veredicto_p5(filas, retraso_ok, retraso_texto, previstas=None):
                   f"{stats['n']} respuestas, {errores} errores"), stats
 
 
+def veredicto_control_p5(filas, retraso_ok, retraso_texto, previstas):
+    """P5 de control dentro de P6 (plan bloque 1, §2, con C1, C8 y C13).
+    Devuelve (ok, texto). Más estricto que veredicto_p5, que solo es su
+    primer filtro: P5 tolera hasta 10 sin respuesta y publica los 5xx, y aquí
+    cualquiera de los dos da no ok, porque el control tiene que decir que B
+    está como en la línea base, no que se pueda medir. Por eso se cuenta en
+    las filas y no se fía del texto de veredicto_p5:
+    * un solo estado 0 (la red móvil de B) o un 5xx: no ok (C13);
+    * un 429: no ok (el limitador ya tenía a B contado);
+    * cualquier respuesta que no sea el 404 literal de seguimiento (J3: lo
+      que se espera de un código inexistente): no ok, aunque sea rápida. Un
+      421, un 403 o un 200 dicen que la petición no llegó a la ruta que P6
+      mide (C1);
+    * el p50 por encima de P5_CONTROL_P50_MAX_MS: no ok. Se compara sin
+      redondear y se publica con 3 decimales (C8), para que el texto no
+      diga "642,0" de un p50 de 642,04 que no pasa."""
+    v, texto, stats = veredicto_p5(filas, retraso_ok, retraso_texto, previstas)
+    if v != PASA:
+        return False, f"P5 de control {v}: {texto}"
+    n429 = sum(1 for f in filas if f["estado"] == 429)
+    errores = sum(1 for f in filas if es_error(f["estado"]))
+    if n429 > 0 or errores > 0:
+        return False, f"P5 de control: {errores} errores (estado 0 o 5xx) y {n429} respuestas 429; se exige 0 y 0"
+    otras = sum(1 for f in filas if not es_404_literal(f))
+    if otras:
+        return False, f"P5 de control: {otras} de {len(filas)} respuestas no son el 404 literal de seguimiento"
+    if stats["p50"] > P5_CONTROL_P50_MAX_MS:
+        return False, f"P5 de control: p50 {stats['p50']:.3f} ms > {P5_CONTROL_P50_MAX_MS:.1f}"
+    return True, f"P5 de control: p50 {stats['p50']:.3f} ms <= {P5_CONTROL_P50_MAX_MS:.1f}, sin errores ni 429"
+
+
+def comprobar_inicio_p5_control(ahora_local, a1):
+    """Comprobación previa del P5 de control (plan bloque 1, §2.4): si P5 no
+    puede terminar dentro de la franja de inicio de P6, no se gastan sus
+    11 min. Parada si, con d_min, P5 acabaría (TOPE_P5_S) antes de las
+    22:00:00 UTC del servidor, o si, con d_max, P5 y su margen
+    (DURACION_ESTIMADA_S["p5"]) acabarían después de las 22:47:00. No decide
+    nada de P6: la que decide sigue siendo comprobar_franja_p6, justo antes
+    de P6. Pura."""
+    d_min, d_max = a1
+    if (ahora_local + d_min) % 86400 + TOPE_P5_S < P6_INICIO_MIN_S:
+        raise Parada("el P5 de control acabaria antes de las 22:00:00 UTC: P6 no podria empezar")
+    if (ahora_local + d_max) % 86400 + DURACION_ESTIMADA_S["p5"] > P6_INICIO_MAX_S:
+        raise Parada("el P5 de control acabaria despues de las 22:47:00 UTC: P6 no podria empezar")
+
+
 # --- P4 (Q-6, Q-7, QA3) ----------------------------------------------------------
 PATRON_MARCA = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z")
 PATRON_LINEA_API = re.compile(r"API (\S+) (\d+) (sha256:[0-9a-f]{64})")
@@ -1021,19 +1144,23 @@ def evaluar_sondas(historial, p95_base):
 
 def valores_congelados():
     return {"P5_P50_MS": P5_P50_MS, "P5_P95_MS": P5_P95_MS, "P5_MAX_MS": P5_MAX_MS,
-            "P6_P50_B_MAX_MS": P6_P50_B_MAX_MS, "HMAC_VECINAS": HMAC_VECINAS}
+            "P6_P50_B_MAX_MS": P6_P50_B_MAX_MS, "P5_CONTROL_P50_MAX_MS": P5_CONTROL_P50_MAX_MS,
+            "HMAC_VECINAS": HMAC_VECINAS}
 
 
 def comprobar_congelacion(valores=None):
     """P6 exige las constantes congeladas (plan §4, punto 1) y coherentes: las
     cifras con un decimal y P6_P50_B_MAX_MS exactamente 2 x P5_P50_MS (los dos
-    a 0,1 ms, como los imprime texto_congelacion). valores, solo para las
-    unitarias; por defecto, las constantes del módulo."""
+    a 0,1 ms, como los imprime texto_congelacion). El umbral del P5 de control
+    entre el p50 de P5 (excluido) y el de B en P6 (incluido): por debajo
+    rechazaría la propia línea base, y por encima aceptaría un B que P6 ya da
+    por degradado. valores, solo para las unitarias; por defecto, las
+    constantes del módulo."""
     v = valores_congelados() if valores is None else valores
     faltan = [n for n, x in v.items() if x is None]
     if faltan:
         raise Parada(f"P6 sin congelar: {sorted(faltan)} valen None (commit de congelacion con push antes de medir)")
-    for nombre in ("P5_P50_MS", "P5_P95_MS", "P5_MAX_MS", "P6_P50_B_MAX_MS"):
+    for nombre in ("P5_P50_MS", "P5_P95_MS", "P5_MAX_MS", "P6_P50_B_MAX_MS", "P5_CONTROL_P50_MAX_MS"):
         x = v[nombre]
         if isinstance(x, bool) or not isinstance(x, (int, float)) or x <= 0 or round(x, 1) != x:
             raise Parada(f"{nombre} tiene que ser un numero positivo con un decimal como mucho")
@@ -1041,6 +1168,8 @@ def comprobar_congelacion(valores=None):
         raise Parada("P6_P50_B_MAX_MS no es 2 x P5_P50_MS")
     if not (v["P5_P50_MS"] <= v["P5_P95_MS"] <= v["P5_MAX_MS"]):
         raise Parada("las cifras de P5 no cumplen p50 <= p95 <= max")
+    if not (v["P5_P50_MS"] < v["P5_CONTROL_P50_MAX_MS"] <= v["P6_P50_B_MAX_MS"]):
+        raise Parada("P5_CONTROL_P50_MAX_MS no cumple P5_P50_MS < control <= P6_P50_B_MAX_MS")
     if not isinstance(v["HMAC_VECINAS"], str) or re.fullmatch(r"[0-9a-f]{64}", v["HMAC_VECINAS"]) is None:
         raise Parada("HMAC_VECINAS tiene que ser 64 hexadecimales en minusculas")
     return True
@@ -1086,9 +1215,22 @@ def veredicto_p6(filas_a, filas_b, d_min, d_max, parada, descartes, retraso_ok, 
         ventana, ambigua = ventana_de_peticion(inicio, fin, VENTANA_SEGUIMIENTO_S)
         filas_srv.append({"ip": "A", "inicio": inicio, "fin": fin, "estado": f["estado"], "ventana": ventana,
                           "ambigua": ambigua, "es_429": f.get("es_429", False), "retry_after": f.get("retry_after", -1)})
-    aceptadas_ambiguas = sum(1 for f in filas_srv if f["ambigua"] and f["estado"] == 404)
-    if aceptadas_ambiguas:
-        dudas.append(f"A: {aceptadas_ambiguas} aceptadas (404) ambiguas: veredicto_l3 las sumaria a dos ventanas")
+    # B1(i): con la guarda nueva, una aceptada de 1,0 s o menos no puede salir
+    # ambigua; si sale, falla el instrumento (la guarda o el A1). Una de más
+    # de 1,0 s sí puede, y es lo que D10 ya espera. Las dos son SIN
+    # CONCLUSION, pero con su causa. La duración es la LOCAL (fin - inicio de
+    # filas_a), sin el desfase.
+    largas = cortas = 0
+    for f, f_srv in zip(filas_a, filas_srv):
+        if f_srv["ambigua"] and f_srv["estado"] == 404:
+            if f["fin"] - f["inicio"] > GUARDA_DURACION_S:
+                largas += 1
+            else:
+                cortas += 1
+    if largas:
+        dudas.append(f"A: {largas} aceptadas (404) ambiguas de mas de 1,0 s: esperadas por D10")
+    if cortas:
+        dudas.append(f"A: {cortas} aceptadas (404) ambiguas de 1,0 s o menos: fallo del instrumento")
     ventanas = sorted({f["ventana"] for f in filas_srv})
     if parada is not None:
         limite = round(parada["instante"] + d_min, 6)
@@ -1156,6 +1298,395 @@ def veredicto_p6(filas_a, filas_b, d_min, d_max, parada, descartes, retraso_ok, 
     if dudas:
         return SIN_CONCLUSION, dudas, info
     return PASA, ["A como mucho 60 aceptadas por ventana, con 429; B sin errores y p50 dentro del umbral"], info
+
+
+# --- P3: comprobación previa de P6 (plan bloque 1, §5, punto 2) -----------------
+# No es la prueba P3 del 413. Antes de P6 se comprueba que, desde 5bd462a (el
+# código con el que se midió lo anterior), el diff no toca nada que cambie lo
+# que P6 mide salvo el mamparo de A2, y que app/principal.py solo añade esas
+# sentencias. Mecanismo: lista permitida LITERAL. Si alguien retoca una de
+# estas 9 sentencias, P3 da PARADA hasta que se actualice la lista: es
+# justo lo que se quiere vigilar.
+#
+# Supuesto declarado (plan tanda 4, C4): P3 lee el HEAD local (= origin/main y
+# árbol limpio por comprobar_push); que la imagen desplegada salga de ese HEAD
+# no lo comprueba nada: P4 y la relectura solo atan que la imagen no cambió
+# entre P4 y P6, no que imagen = HEAD. Lo cubre un paso manual de P0 (el
+# git rev-parse HEAD de la carpeta de construcción del VPS junto al ID de
+# docker image inspect de la imagen en marcha), sin código aquí.
+BASE_P3 = "5bd462a"
+# Las 9 sentencias que A2 (42cbd20) añadió a ciclo_de_vida, como fuente. Se
+# parsean dentro de un async def auxiliar (la 9 lleva await) y se comparan
+# por ast.dump, sin posiciones. Su sitio también es literal (SITIO_MAMPARO).
+MAMPARO_A2 = (
+    "tarea_resumen = None",
+    "semaforo_hash, limitador_hash = personal.crear_mamparo()",
+    ("if fallo := personal.comprobar_mamparo(semaforo_hash, limitador_hash):\n"
+     "    registro.error(\"ARRANQUE BLOQUEADO: mamparo_hashes: %s\", fallo)\n"
+     "    raise verificacion_arranque.ArranqueBloqueado(\"mamparo_hashes\")"),
+    "resumen_saturacion = personal.ResumenSaturacion()",
+    "tarea_resumen = resumen_saturacion.lanzar_tarea()",
+    "app.state.semaforo_hash = semaforo_hash",
+    "app.state.limitador_hash = limitador_hash",
+    "app.state.resumen_saturacion = resumen_saturacion",
+    ("if tarea_resumen is not None:\n"
+     "    await resumen_saturacion.parar_tarea(tarea_resumen)"),
+)
+# Sitio de cada huella: "cuerpo" (cuerpo de ciclo_de_vida, justo antes del
+# Try contenedor), "body" o "finalbody" de ese Try (app/principal.py:116).
+SITIO_MAMPARO = ("cuerpo", "body", "body", "body", "body", "body", "body", "body", "finalbody")
+# Lista de PERMITIDOS (plan tanda 4, §1): antes era de prohibidos, y un
+# fichero que nadie había previsto (una plantilla, el proxy, un módulo
+# importado por las víctimas) pasaba sin que P3 lo viera. Ahora, desde
+# BASE_P3, solo se admite cualquier estado (A, M, D o T) bajo tests/ y docs/,
+# que no entran en la imagen de la API, y M sobre los 3 ficheros que A2
+# cambió y que P3 compara uno a uno. Cualquier otra ruta o estado, también la
+# raíz, CLAUDE.md o una ruta que git cite entre comillas, es PARADA.
+LIBRES_P3 = ("tests/", "docs/")
+COMPARADOS_P3 = ("app/personal.py", "app/principal.py", "app/rutas_personal.py")
+# app/rutas_personal.py: lo único que A2 (42cbd20) cambió fuera de la cabecera
+# son estas 3 rutas, que pasan a async def por el mamparo. Literales copiados
+# a mano de cbc31d4:app/rutas_personal.py (l.496-502, 549-563 y 620-627, con el
+# decorador) y comparados por ast.dump, sin posiciones: los comentarios no
+# cuentan. Si alguien retoca una, PARADA hasta revisar y actualizar el literal.
+NOMBRES_RUTAS_A2 = ("activar", "iniciar_sesion", "cambiar_contrasena")
+RUTAS_A2 = (
+    '''@router.post("/activacion")
+async def activar(datos: Activacion, peticion: Request):
+    estado = peticion.app.state
+    # Calcula un Argon2: por el mamparo (ver la cabecera).
+    pendiente = await personal.en_mamparo(estado, personal.activar, estado.pool, estado.claves, datos.token,
+                                          datos.contrasena)
+    return JSONResponse(content={"secreto_totp": pendiente.secreto_totp, "uri_totp": pendiente.uri_totp})
+''',
+    '''@router.post("/sesiones", status_code=201)
+async def iniciar_sesion(datos: Login, peticion: Request):
+    estado = peticion.app.state
+    dispositivo = datos.token_dispositivo
+    if peticion.state.navegador:
+        # En el navegador el dispositivo viaja en su cookie; en el cuerpo
+        # sería un segundo sitio del que leerlo.
+        if dispositivo is not None:
+            return _error(422)
+        dispositivo = peticion.state.cookies.get(COOKIE_DISPOSITIVO) or None
+    # Por el mamparo (ver la cabecera): un 503 por falta de turno sale aquí,
+    # antes de resolver la empresa y de reservar el intento.
+    acceso = await personal.en_mamparo(estado, personal.iniciar_sesion, estado.pool, estado.claves, datos.empresa,
+                                       datos.email, datos.contrasena, datos.codigo_totp, dispositivo)
+    return respuesta_con_tokens(peticion, acceso, 201)
+''',
+    '''@router.post("/contrasena")
+async def cambiar_contrasena(datos: CambioContrasena, peticion: Request, sesion: SesionPersonal):
+    estado = peticion.app.state
+    # Dos Argon2 (verificar la actual y crear la nueva) con un solo turno del
+    # mamparo: dentro van uno detrás de otro (ver la cabecera).
+    acceso = await personal.en_mamparo(estado, personal.cambiar_contrasena, estado.pool, estado.claves, sesion,
+                                       datos.contrasena_actual, datos.contrasena_nueva, datos.codigo_totp)
+    return respuesta_con_tokens(peticion, acceso)
+''',
+)
+# app/personal.py se fija por su blob de cbc31d4 (git rev-parse
+# cbc31d4:app/personal.py), no por ast: lo importan app/principal.py y
+# app/rutas_personal.py, e instalar_errores (app/rutas_personal.py:960-988)
+# instala manejadores GLOBALES de sus clases (Saturado da 503 en cualquier
+# ruta), así que un cambio en él puede tocar lo que P6 mide aunque P6 no pase
+# por el login. Un literal por ast serían ~170 líneas; el blob es más simple y
+# más estricto. Si cambia, PARADA hasta revisar y actualizar el literal (la
+# misma filosofía que MAMPARO_A2).
+BLOB_PERSONAL_P3 = "452d2fb078fc8397ded9b7a297de5240be9686f4"
+# Control positivo del comparador, en ejecución: un lifespan mínimo con las 9
+# en su sitio (tiene que dar igual) y el mismo con un else colado en la
+# sentencia 3 (el mutante de python-async, que tiene que dar distinto).
+CONTROL_P3_VIEJO = """
+async def ciclo_de_vida(app):
+    pool = bd.crear_pool()
+    limitador_api = None
+    try:
+        app.state.pool = pool
+        yield
+    finally:
+        pool.close()
+"""
+CONTROL_P3_NUEVO = """
+async def ciclo_de_vida(app):
+    pool = bd.crear_pool()
+    limitador_api = None
+    tarea_resumen = None
+    try:
+        semaforo_hash, limitador_hash = personal.crear_mamparo()
+        if fallo := personal.comprobar_mamparo(semaforo_hash, limitador_hash):
+            registro.error("ARRANQUE BLOQUEADO: mamparo_hashes: %s", fallo)
+            raise verificacion_arranque.ArranqueBloqueado("mamparo_hashes")
+        resumen_saturacion = personal.ResumenSaturacion()
+        tarea_resumen = resumen_saturacion.lanzar_tarea()
+        app.state.pool = pool
+        app.state.semaforo_hash = semaforo_hash
+        app.state.limitador_hash = limitador_hash
+        app.state.resumen_saturacion = resumen_saturacion
+        yield
+    finally:
+        if tarea_resumen is not None:
+            await resumen_saturacion.parar_tarea(tarea_resumen)
+        pool.close()
+"""
+CONTROL_P3_ELSE = """
+async def ciclo_de_vida(app):
+    pool = bd.crear_pool()
+    limitador_api = None
+    tarea_resumen = None
+    try:
+        semaforo_hash, limitador_hash = personal.crear_mamparo()
+        if fallo := personal.comprobar_mamparo(semaforo_hash, limitador_hash):
+            registro.error("ARRANQUE BLOQUEADO: mamparo_hashes: %s", fallo)
+            raise verificacion_arranque.ArranqueBloqueado("mamparo_hashes")
+        else:
+            pool.max_size = 1
+        resumen_saturacion = personal.ResumenSaturacion()
+        tarea_resumen = resumen_saturacion.lanzar_tarea()
+        app.state.pool = pool
+        app.state.semaforo_hash = semaforo_hash
+        app.state.limitador_hash = limitador_hash
+        app.state.resumen_saturacion = resumen_saturacion
+        yield
+    finally:
+        if tarea_resumen is not None:
+            await resumen_saturacion.parar_tarea(tarea_resumen)
+        pool.close()
+"""
+# Control del comparador de app/rutas_personal.py, en ejecución como el de
+# principal.py: un módulo mínimo con su docstring, las 3 rutas (síncronas en
+# el viejo, las de A2 en el nuevo) y un instalar_errores de 2 líneas. El par
+# tiene que dar igual (cambian el docstring y las 3 rutas, nada más) y el
+# mutante, con una línea más en instalar_errores, distinto: si no, el
+# comparador no es de fiar y P3 da SIN CONCLUSION.
+CONTROL_RP_VIEJO = '''"""Rutas del personal. Las rutas son síncronas (def)."""
+from app import personal
+
+
+@router.post("/activacion")
+def activar(datos: Activacion, peticion: Request):
+    estado = peticion.app.state
+    pendiente = personal.activar(estado.pool, estado.claves, datos.token, datos.contrasena)
+    return JSONResponse(content={"secreto_totp": pendiente.secreto_totp, "uri_totp": pendiente.uri_totp})
+
+
+@router.post("/sesiones", status_code=201)
+def iniciar_sesion(datos: Login, peticion: Request):
+    estado = peticion.app.state
+    acceso = personal.iniciar_sesion(estado.pool, estado.claves, datos.empresa, datos.email, datos.contrasena,
+                                     datos.codigo_totp, None)
+    return respuesta_con_tokens(peticion, acceso, 201)
+
+
+@router.post("/contrasena")
+def cambiar_contrasena(datos: CambioContrasena, peticion: Request, sesion: SesionPersonal):
+    estado = peticion.app.state
+    return respuesta_con_tokens(peticion, personal.cambiar_contrasena(
+        estado.pool, estado.claves, sesion, datos.contrasena_actual, datos.contrasena_nueva, datos.codigo_totp))
+
+
+def instalar_errores(app):
+    app.add_exception_handler(personal.Saturado, _saturado)
+    app.add_exception_handler(personal.NoAutorizado, _no_autorizado)
+'''
+CONTROL_RP_NUEVO = '''"""Rutas del personal. Salvo las tres del mamparo, que son async def."""
+from app import personal
+
+
+@router.post("/activacion")
+async def activar(datos: Activacion, peticion: Request):
+    estado = peticion.app.state
+    pendiente = await personal.en_mamparo(estado, personal.activar, estado.pool, estado.claves, datos.token,
+                                          datos.contrasena)
+    return JSONResponse(content={"secreto_totp": pendiente.secreto_totp, "uri_totp": pendiente.uri_totp})
+
+
+@router.post("/sesiones", status_code=201)
+async def iniciar_sesion(datos: Login, peticion: Request):
+    estado = peticion.app.state
+    dispositivo = datos.token_dispositivo
+    if peticion.state.navegador:
+        if dispositivo is not None:
+            return _error(422)
+        dispositivo = peticion.state.cookies.get(COOKIE_DISPOSITIVO) or None
+    acceso = await personal.en_mamparo(estado, personal.iniciar_sesion, estado.pool, estado.claves, datos.empresa,
+                                       datos.email, datos.contrasena, datos.codigo_totp, dispositivo)
+    return respuesta_con_tokens(peticion, acceso, 201)
+
+
+@router.post("/contrasena")
+async def cambiar_contrasena(datos: CambioContrasena, peticion: Request, sesion: SesionPersonal):
+    estado = peticion.app.state
+    acceso = await personal.en_mamparo(estado, personal.cambiar_contrasena, estado.pool, estado.claves, sesion,
+                                       datos.contrasena_actual, datos.contrasena_nueva, datos.codigo_totp)
+    return respuesta_con_tokens(peticion, acceso)
+
+
+def instalar_errores(app):
+    app.add_exception_handler(personal.Saturado, _saturado)
+    app.add_exception_handler(personal.NoAutorizado, _no_autorizado)
+'''
+CONTROL_RP_ERRORES = CONTROL_RP_NUEVO.replace(
+    "    app.add_exception_handler(personal.NoAutorizado, _no_autorizado)\n",
+    "    app.add_exception_handler(personal.NoAutorizado, _no_autorizado)\n"
+    "    app.add_exception_handler(Exception, _no_autorizado)\n")
+
+
+def huellas_mamparo(sentencias=MAMPARO_A2):
+    """ast.dump (sin posiciones) de cada sentencia de la lista, parseada
+    dentro de un async def auxiliar para que el await de la 9 sea válido."""
+    huellas = []
+    for texto in sentencias:
+        envoltorio = "async def _p3():\n" + "\n".join("    " + linea for linea in texto.split("\n")) + "\n"
+        huellas.append(ast.dump(ast.parse(envoltorio).body[0].body[0]))
+    return huellas
+
+
+def _ciclo_de_vida(modulo):
+    """La definición de ciclo_de_vida del nivel superior del módulo, o None si
+    no hay exactamente una."""
+    defs = [n for n in modulo.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and n.name == "ciclo_de_vida"]
+    return defs[0] if len(defs) == 1 else None
+
+
+def quitar_mamparo(funcion, huellas):
+    """Quita de la función (se modifica) las 9 huellas, exigiendo cada una
+    exactamente una vez en toda la función y en su sitio (SITIO_MAMPARO):
+    la 1 en el cuerpo, seguida del Try contenedor; de la 2 a la 8 en el body
+    de ese Try, en orden; la 9 en su finalbody. Solo se quita una sentencia
+    si su ast.dump está en la lista. Sin el sitio, mover una huella a otro
+    bloque pasaba (python-async lo comprobó). Devuelve None si todo cuadra, o
+    el motivo."""
+    vistas = collections.Counter(ast.dump(n) for n in ast.walk(funcion) if isinstance(n, ast.stmt))
+    for i, h in enumerate(huellas, 1):
+        if vistas.get(h, 0) != 1:
+            return f"la sentencia {i} del mamparo aparece {vistas.get(h, 0)} veces (se espera 1)"
+    cuerpo = [ast.dump(n) for n in funcion.body]
+    if huellas[0] not in cuerpo:
+        return "la sentencia 1 del mamparo no esta en el cuerpo de ciclo_de_vida"
+    i1 = cuerpo.index(huellas[0])
+    if i1 + 1 >= len(funcion.body) or not isinstance(funcion.body[i1 + 1], ast.Try):
+        return "la sentencia 1 del mamparo no va justo antes del try contenedor"
+    contenedor = funcion.body[i1 + 1]
+    en_body = [ast.dump(n) for n in contenedor.body]
+    posiciones = []
+    for i, (h, sitio) in enumerate(zip(huellas, SITIO_MAMPARO), 1):
+        if sitio == "body":
+            if h not in en_body:
+                return f"la sentencia {i} del mamparo no esta en el body del try contenedor"
+            posiciones.append(en_body.index(h))
+        elif sitio == "finalbody" and h not in [ast.dump(n) for n in contenedor.finalbody]:
+            return f"la sentencia {i} del mamparo no esta en el finally del try contenedor"
+    if posiciones != sorted(posiciones):
+        return "las sentencias 2 a 8 del mamparo no van en orden"
+    conjunto = set(huellas)
+    contenedor.body = [n for n in contenedor.body if ast.dump(n) not in conjunto]
+    contenedor.finalbody = [n for n in contenedor.finalbody if ast.dump(n) not in conjunto]
+    funcion.body = [n for n in funcion.body if ast.dump(n) not in conjunto]
+    return None
+
+
+def comparar_principal(viejo, nuevo, sentencias=MAMPARO_A2):
+    """P3 sobre dos fuentes de app/principal.py. Devuelve (dentro, fuera,
+    motivo): dentro es True si ciclo_de_vida del nuevo, sin las 9 sentencias
+    del mamparo (en su sitio y una sola vez), es igual a la del viejo; fuera,
+    si el módulo sin ciclo_de_vida es igual. Todo por ast.dump, sin
+    posiciones (los comentarios no cuentan)."""
+    try:
+        m_viejo, m_nuevo = ast.parse(viejo), ast.parse(nuevo)
+    except SyntaxError as error:
+        return False, False, f"no se puede parsear: {type(error).__name__}"
+    f_viejo, f_nuevo = _ciclo_de_vida(m_viejo), _ciclo_de_vida(m_nuevo)
+    if f_viejo is None or f_nuevo is None:
+        return False, False, "no hay exactamente una ciclo_de_vida en cada fuente"
+    motivo = quitar_mamparo(f_nuevo, huellas_mamparo(sentencias))
+    dentro = motivo is None and ast.dump(f_nuevo) == ast.dump(f_viejo)
+    if motivo is None and not dentro:
+        motivo = "ciclo_de_vida cambia ademas de las 9 sentencias del mamparo"
+    m_viejo.body = [n for n in m_viejo.body if n is not f_viejo]
+    m_nuevo.body = [n for n in m_nuevo.body if n is not f_nuevo]
+    fuera = ast.dump(m_nuevo) == ast.dump(m_viejo)
+    if not fuera:
+        motivo = (motivo + "; " if motivo else "") + "el modulo cambia fuera de ciclo_de_vida"
+    return dentro, fuera, motivo or "solo cambian las 9 sentencias del mamparo, en su sitio"
+
+
+def _es_docstring(nodo):
+    return isinstance(nodo, ast.Expr) and isinstance(nodo.value, ast.Constant) and isinstance(nodo.value.value, str)
+
+
+def comparar_rutas_personal(viejo, nuevo, rutas=RUTAS_A2, nombres=NOMBRES_RUTAS_A2):
+    """P3 sobre dos fuentes de app/rutas_personal.py (plan tanda 4, §1).
+    Devuelve (igual, motivo). igual es True solo si:
+    * cada módulo tiene exactamente una definición de nivel superior con cada
+      nombre de las 3 rutas, síncrona en el viejo y async def en el nuevo;
+    * cada una del nuevo es, por ast.dump sin posiciones, su literal de A2;
+    * las 3 van en el mismo orden relativo en los dos módulos;
+    * y, cambiadas por ast.Pass() en su sitio en los dos y quitado el
+      docstring del módulo (solo body[0], y solo si es un docstring: la
+      cabecera de A2 no cambia la conducta), los dos módulos son iguales.
+    Lo último es lo que vigila instalar_errores, los imports y cualquier
+    ruta más: un cambio fuera de las 3 rutas de A2 es PARADA."""
+    try:
+        m_viejo, m_nuevo = ast.parse(viejo), ast.parse(nuevo)
+    except SyntaxError as error:
+        return False, f"no se puede parsear: {type(error).__name__}"
+    huellas = [ast.dump(ast.parse(texto).body[0]) for texto in rutas]
+    posiciones = {}
+    for etiqueta, modulo, tipo in (("viejo", m_viejo, ast.FunctionDef), ("nuevo", m_nuevo, ast.AsyncFunctionDef)):
+        posiciones[etiqueta] = []
+        for nombre in nombres:
+            indices = [i for i, n in enumerate(modulo.body)
+                       if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == nombre]
+            if len(indices) != 1:
+                return False, f"{etiqueta}: {len(indices)} definiciones de {nombre} (se espera 1)"
+            if type(modulo.body[indices[0]]) is not tipo:
+                return False, f"{etiqueta}: {nombre} no es {'def' if tipo is ast.FunctionDef else 'async def'}"
+            posiciones[etiqueta].append(indices[0])
+    for nombre, huella, i in zip(nombres, huellas, posiciones["nuevo"]):
+        if ast.dump(m_nuevo.body[i]) != huella:
+            return False, f"la ruta {nombre} no es la de A2"
+    # Con Pass en su sitio, dos rutas intercambiadas darían el mismo módulo:
+    # el orden se mira aparte.
+    orden_viejo = [n for _, n in sorted(zip(posiciones["viejo"], nombres))]
+    orden_nuevo = [n for _, n in sorted(zip(posiciones["nuevo"], nombres))]
+    if orden_viejo != orden_nuevo:
+        return False, "las 3 rutas de A2 cambian de orden"
+    for etiqueta, modulo in (("viejo", m_viejo), ("nuevo", m_nuevo)):
+        for i in posiciones[etiqueta]:
+            modulo.body[i] = ast.Pass()
+        if modulo.body and _es_docstring(modulo.body[0]):
+            modulo.body = modulo.body[1:]
+    if ast.dump(m_nuevo) != ast.dump(m_viejo):
+        return False, "rutas_personal cambia fuera de las 3 rutas de A2"
+    return True, "solo cambian las 3 rutas de A2 (y el docstring del modulo)"
+
+
+def ficheros_prohibidos(lineas):
+    """Motivos de PARADA en la salida de git diff --name-status --no-renames
+    (con --no-renames un renombrado sale como D + A, no hay R ni C). Lista
+    vacía si no hay ninguno. Lista de permitidos (plan tanda 4, §1): cualquier
+    estado bajo LIBRES_P3 y solo M en COMPARADOS_P3. Comparación exacta: la
+    ruta es uno de los comparados o empieza por "tests/" o "docs/"
+    ("docsx/a" no vale). Una ruta que git cita entre comillas (caracteres
+    raros) no casa con nada y es PARADA. Una línea con un estado desconocido
+    también."""
+    motivos = []
+    for linea in lineas:
+        if not linea.strip():
+            continue
+        partes = linea.split("\t")
+        if len(partes) != 2 or partes[0] not in ("A", "M", "D", "T"):
+            motivos.append(f"linea de git diff con un estado desconocido: {linea!r}")
+            continue
+        estado, ruta = partes
+        if ruta in COMPARADOS_P3:
+            if estado != "M":
+                motivos.append(f"{estado} {ruta}: solo se admite M")
+        elif not ruta.startswith(LIBRES_P3):
+            motivos.append(f"{estado} {ruta}: fuera de lo permitido desde {BASE_P3}")
+    return motivos
 
 
 # --- IP pública (S5), ssh -G (N6) y anti-fuga (§5.4) -----------------------------------
@@ -1259,7 +1790,7 @@ def escanear_directorio(directorio, literales, patrones):
 
 
 def escanear_con_centinela(salida, literales, patrones):
-    """Adaptación de escanear_con_centinela (tests/estres/lanzar.py:4148-4184):
+    """Adaptación de escanear_con_centinela (la de tests/estres/lanzar.py):
     planta en la salida un literal con acento (tal cual y en JSON), un código
     con el formato y una IP, y recorre TODA la salida con el mismo escáner.
     Devuelve (hallazgos reales, ficheros del centinela no encontrados). La
@@ -1336,6 +1867,63 @@ def comprobar_push():
     return head
 
 
+def comprobar_diff_p6(git_=None):
+    """P3 previa de P6 (plan bloque 1, §5, punto 2, y plan tanda 4, §1).
+    Parada si el diff desde BASE_P3 sale de la lista de permitidos, si
+    app/principal.py cambia algo más que las 9 sentencias del mamparo, si
+    app/rutas_personal.py cambia algo más que las 3 rutas de A2 o si
+    app/personal.py no es el blob de cbc31d4. Compara las versiones de HEAD
+    (git show y git rev-parse), no el árbol de trabajo: lo que se mide es lo
+    commiteado. git() no lanza: devuelve (rc, out, err), así que cada rc se
+    mira aquí. git_ solo existe para las unitarias. Devuelve el texto para la
+    salida.
+
+    Supuesto declarado (C4): P3 lee el HEAD local (= origin/main y árbol
+    limpio por comprobar_push); que la imagen desplegada salga de ese HEAD no
+    lo comprueba nada: P4 y la relectura solo atan que la imagen no cambió
+    entre P4 y P6. Eso queda para el paso manual de P0."""
+    git_ = git_ or git
+    # Controles positivos en ejecución, antes de los reales: si un comparador
+    # no distingue su par literal, no es de fiar.
+    igual = comparar_principal(CONTROL_P3_VIEJO, CONTROL_P3_NUEVO)[:2]
+    distinto = comparar_principal(CONTROL_P3_VIEJO, CONTROL_P3_ELSE)[:2]
+    if igual != (True, True) or distinto == (True, True):
+        raise Parada("SIN CONCLUSION del control de P3")
+    if (comparar_rutas_personal(CONTROL_RP_VIEJO, CONTROL_RP_NUEVO)[0] is not True
+            or comparar_rutas_personal(CONTROL_RP_VIEJO, CONTROL_RP_ERRORES)[0] is not False):
+        raise Parada("SIN CONCLUSION del control de P3")
+
+    def llamar(*args, vacio_es_fallo):
+        rc, out, err = git_(*args)
+        if rc != 0:
+            raise Parada(f"P3: git {args[0]} devolvio {rc}: {err[-300:]}")
+        # Una salida vacía solo es fallo en git show (el fichero tiene que
+        # existir); en git diff significa que no hay cambios (C2).
+        if vacio_es_fallo and not out.strip():
+            raise Parada(f"P3: git {args[0]} sin salida")
+        return out
+
+    diff = llamar("diff", "--name-status", "--no-renames", BASE_P3, "HEAD", vacio_es_fallo=False)
+    motivos = ficheros_prohibidos(diff.splitlines())
+    if motivos:
+        raise Parada(f"P3: el diff desde {BASE_P3} sale de lo permitido: {motivos[:5]}")
+    viejo = llamar("show", f"{BASE_P3}:app/principal.py", vacio_es_fallo=True)
+    nuevo = llamar("show", "HEAD:app/principal.py", vacio_es_fallo=True)
+    dentro, fuera, motivo = comparar_principal(viejo, nuevo)
+    if not (dentro and fuera):
+        raise Parada(f"P3: app/principal.py: {motivo}")
+    viejo_rp = llamar("show", f"{BASE_P3}:app/rutas_personal.py", vacio_es_fallo=True)
+    nuevo_rp = llamar("show", "HEAD:app/rutas_personal.py", vacio_es_fallo=True)
+    igual_rp, motivo_rp = comparar_rutas_personal(viejo_rp, nuevo_rp)
+    if not igual_rp:
+        raise Parada(f"P3: app/rutas_personal.py: {motivo_rp}")
+    blob = llamar("rev-parse", "HEAD:app/personal.py", vacio_es_fallo=True).strip()
+    if blob != BLOB_PERSONAL_P3:
+        raise Parada(f"P3: app/personal.py no es el blob de cbc31d4 ({BLOB_PERSONAL_P3}): revisar y actualizar")
+    return (f"P3 previa: diff desde {BASE_P3} dentro de lo permitido; app/principal.py: {motivo}; "
+            "rutas_personal: solo las 3 rutas de A2; personal.py: blob de cbc31d4")
+
+
 class ConexionFijada(http.client.HTTPSConnection):
     """HTTPS/1.1 keep-alive contra una IP fijada (resuelta una vez con AF_INET)
     y desde un origen local fijo (source_address): así A y B salen cada una
@@ -1351,11 +1939,15 @@ class ConexionFijada(http.client.HTTPSConnection):
         self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
 
 
-def peticion(conexion, reloj, metodo, ruta, cuerpo=None, cabeceras=(), leer_max=1_048_576):
+def peticion(conexion, reloj, metodo, ruta, cuerpo=None, cabeceras=(), leer_max=1_048_576, inicio=None):
     """Una petición por la conexión. Sin User-Agent ni cookies, y sin el
     Accept-Encoding que añade http.client. Devuelve estado (0 si no hubo
-    respuesta), cuerpo, cabeceras en minúsculas e instantes inicio y fin."""
-    r = {"estado": 0, "cuerpo": b"", "cabeceras": {}, "inicio": reloj.ahora(), "fin": None, "error": ""}
+    respuesta), cuerpo, cabeceras en minúsculas e instantes inicio y fin.
+    inicio (B1(i)): el instante en el que el trabajador de P6 comprobó la
+    guarda. Si se pasa, es el inicio de la petición: así la guarda y el
+    veredicto miran el MISMO instante y no dos lecturas del reloj."""
+    r = {"estado": 0, "cuerpo": b"", "cabeceras": {}, "inicio": reloj.ahora() if inicio is None else inicio,
+         "fin": None, "error": ""}
     try:
         conexion.putrequest(metodo, ruta, skip_accept_encoding=True)
         for nombre, valor in cabeceras:
@@ -1668,6 +2260,16 @@ def cuerpo_seguimiento():
     return json.dumps({"codigo": codigo_inexistente()}).encode("utf-8")
 
 
+def enviar_seguimiento(con, reloj, inicio):
+    """El envío de A en P6 (antes enviar_a, anidada en prueba_p6), a nivel de
+    módulo para poder probarlo (B1(i)). inicio es el instante en el que el
+    trabajador comprobó la guarda, y pasa a ser el inicio de la petición.
+    Añade es_429 y retry_after, que piden veredicto_p6 y control_l3."""
+    r = peticion(con, reloj, "POST", RUTA_SEGUIMIENTO, cuerpo_seguimiento(), [TIPO_JSON], inicio=inicio)
+    r["es_429"], r["retry_after"] = es_429(r, VENTANA_SEGUIMIENTO_S), retry_after_entero(r)
+    return r
+
+
 def filas_para_combinar(filas, d):
     """Para --combinar: las filas con los tiempos ya pasados a hora del
     servidor (cada máquina con su A1) y sin cuerpos ni cabeceras salvo lo
@@ -1677,6 +2279,378 @@ def filas_para_combinar(filas, d):
              "estado": f["estado"], "es_404": es_404_literal(f), "es_429": es_429(f, VENTANA_SEGUIMIENTO_S),
              "retry_after": retry_after_entero(f), "ms": f.get("ms"), "red": f.get("red", "")}
             for f in filas]
+
+
+# ===========================================================================
+# C4 (tanda 4b, O2 con la enmienda v2.1): lo que corre en el VPS es el HEAD
+# ===========================================================================
+# El repo es sha1; el mismo literal que tests/estres/lanzar.py
+# (CopiasIgualesQueEstres vigila que sean iguales).
+PATRON_HEAD = re.compile(r"[0-9a-f]{40}")
+INICIO_C4, FIN_C4 = "CANARIO_C4_INICIO", "CANARIO_C4_FIN"
+PATRON_LINEA_HEAD = re.compile(r"HEAD ([0-9a-f]{40})")
+PATRON_LINEA_PORCELANA = re.compile(r"PORCELANA_BYTES (0|[1-9][0-9]*)")
+PATRON_LINEA_IMAGEN = re.compile(r"IMAGEN (sha256:[0-9a-f]{64})")
+PATRON_LINEA_CMD = re.compile(r"CMD (.+)")
+PATRON_LINEA_CONTROL = re.compile(r"CONTROL_HASH_APP ([0-9a-f]{64})")
+PATRON_LINEA_HASH_APP = re.compile(r"HASH_APP (0|[1-9][0-9]*) ([0-9a-f]{64})")
+# sha256 de b"a.py\x002\x00x\n" + b"b/c.py\x003\x00\xc3\xb3\n", calculado a
+# mano (plan v2) y comprobado otra vez con hashlib. No autentica: detecta que
+# el bloque sale de otro script o de una versión vieja de este.
+CONTROL_HASH_APP = "eed2618e9f202072c6aeedfab339405f26c7f193e9bff181cf4f145d72db3c68"
+
+# Única definición de qué se hashea y cómo (S3: el lanzador no la duplica).
+# Se ejecuta siempre con python -I -B: en el contenedor de la API (raíz
+# /srv/app, la del COPY de Dockerfile:37), en el PC con --lista (los blobs de
+# git, para la referencia) y con --control. Solo ASCII (Q1: la "ó" del control
+# va escapada) y sin comillas simples, para ir entre '...' en bash. Excluye lo
+# mismo que .dockerignore dentro de app/ (un componente __pycache__, .gitkeep,
+# .env o .env.*, o acabado en .pyc, .pem, .key, .p12 o .pfx): si cambia
+# .dockerignore, hay que cambiar esto (lo fija la prueba de exclusiones).
+# Serializa ruta + NUL + longitud en decimal + NUL + contenido, ordenado por la
+# ruta en bytes: ni permisos ni fechas. S2: un enlace (también a directorio, y
+# una junction de Windows) o algo que no sea un fichero normal termina con
+# código distinto de 0 y el motivo en stderr, nunca con un hash.
+SCRIPT_HASH_APP = r"""import hashlib
+import os
+import stat
+import sys
+
+SUFIJOS = (b".pyc", b".pem", b".key", b".p12", b".pfx")
+NOMBRES = (b"__pycache__", b".gitkeep", b".env")
+
+
+def fallar(motivo):
+    sys.stderr.write("HASH_APP: " + motivo + "\n")
+    sys.exit(2)
+
+
+def excluido(ruta):
+    for c in ruta.split(b"/"):
+        if c in NOMBRES or c.startswith(b".env.") or c.endswith(SUFIJOS):
+            return True
+    return False
+
+
+def resumen(entradas):
+    vistas = sorted((e for e in entradas if not excluido(e[0])), key=lambda e: e[0])
+    h = hashlib.sha256()
+    for ruta, contenido in vistas:
+        h.update(ruta + b"\x00" + str(len(contenido)).encode("ascii") + b"\x00" + contenido)
+    return len(vistas), h.hexdigest()
+
+
+def es_enlace(p):
+    return os.path.islink(p) or os.path.isjunction(p)
+
+
+def no_se_puede_leer(error):
+    fallar("no se puede recorrer: " + type(error).__name__)
+
+
+def leer_arbol(raiz):
+    if es_enlace(raiz) or not os.path.isdir(raiz):
+        fallar("la raiz no es un directorio normal")
+    entradas = []
+    for actual, dirs, ficheros in os.walk(raiz, onerror=no_se_puede_leer):
+        for nombre in dirs:
+            p = os.path.join(actual, nombre)
+            if es_enlace(p):
+                fallar("enlace a directorio: " + os.path.relpath(p, raiz))
+        dirs[:] = [d for d in dirs if not excluido(os.fsencode(d))]
+        for nombre in ficheros:
+            p = os.path.join(actual, nombre)
+            if not stat.S_ISREG(os.lstat(p).st_mode) or es_enlace(p):
+                fallar("no es un fichero normal (enlace u otro tipo): " + os.path.relpath(p, raiz))
+            relativa = os.fsencode(os.path.relpath(p, raiz).replace(os.sep, "/"))
+            with open(p, "rb") as f:
+                entradas.append((relativa, f.read()))
+    return entradas
+
+
+def leer_lista(datos):
+    entradas, vistas, i = [], set(), 0
+    while i < len(datos):
+        fin_ruta = datos.find(b"\x00", i)
+        fin_longitud = datos.find(b"\x00", fin_ruta + 1) if fin_ruta >= 0 else -1
+        if fin_longitud < 0:
+            fallar("registro incompleto o bytes de mas")
+        ruta, texto = datos[i:fin_ruta], datos[fin_ruta + 1:fin_longitud]
+        if not texto.isdigit() or (texto != b"0" and texto.startswith(b"0")):
+            fallar("longitud que no es decimal canonico")
+        inicio, n = fin_longitud + 1, int(texto)
+        if inicio + n > len(datos):
+            fallar("registro incompleto o bytes de mas")
+        if not ruta or ruta.startswith(b"/") or any(c in (b"", b".", b"..") for c in ruta.split(b"/")):
+            fallar("ruta vacia, absoluta o con . o ..")
+        if ruta in vistas:
+            fallar("ruta duplicada")
+        vistas.add(ruta)
+        entradas.append((ruta, datos[inicio:inicio + n]))
+        i = inicio + n
+    return entradas
+
+
+def principal(argumentos):
+    if argumentos == ["--control"]:
+        n, h = resumen([(b"a.py", b"x\n"), (b"b/c.py", "\u00f3\n".encode("utf-8"))])
+        print("CONTROL_HASH_APP " + h)
+    elif argumentos == ["--lista"]:
+        n, h = resumen(leer_lista(sys.stdin.buffer.read()))
+        print("HASH_APP %d %s" % (n, h))
+    elif len(argumentos) == 1 and not argumentos[0].startswith("-"):
+        n, h = resumen(leer_arbol(argumentos[0]))
+        print("HASH_APP %d %s" % (n, h))
+    else:
+        fallar("uso: --control, --lista o la raiz que se hashea")
+
+
+if __name__ == "__main__":
+    principal(sys.argv[1:])
+"""
+
+
+def orden_c4_vps():
+    """La orden fija de la sesión ssh ovh (README, sección del bloque C4). Con
+    &&, cualquier fallo deja el bloque sin líneas y se rechaza. S1: ps -q api
+    tiene que dar exactamente un id. S1b: -uall, para no depender de
+    status.showUntrackedFiles. ${#p} cuenta caracteres: solo 0 es limpio. El
+    docker exec nunca lleva -u root (corre con el USER 10001 de la imagen) y la
+    raíz es siempre /srv/app."""
+    script = "'" + SCRIPT_HASH_APP + "'"
+    return ("cd ~/apps/canario && c=$(" + COMPOSE_VPS + " ps -q api)"
+            " && [ -n \"$c\" ] && [ \"$(printf '%s\\n' \"$c\" | wc -l)\" -eq 1 ]"
+            " && p=$(git status --porcelain -uall) && h=$(git rev-parse HEAD)"
+            " && l=$(sudo docker inspect --format 'API {{.State.StartedAt}} {{.RestartCount}} {{.Image}}' \"$c\")"
+            " && i=$(sudo docker inspect --format '{{.Image}}' \"$c\")"
+            " && m=$(sudo docker inspect --format 'CMD {{json .Config.Entrypoint}} {{json .Config.Cmd}}' \"$c\")"
+            " && k=$(sudo docker exec \"$c\" python -I -B -c " + script + " --control)"
+            " && a=$(sudo docker exec \"$c\" python -I -B -c " + script + " /srv/app)"
+            " && echo " + INICIO_C4 + " && echo \"HEAD $h\" && echo \"PORCELANA_BYTES ${#p}\" && echo \"$l\""
+            " && echo \"IMAGEN $i\" && echo \"$m\" && echo \"$k\" && echo \"$a\"; echo " + FIN_C4)
+
+
+def orden_ensayo_enlace_vps():
+    """Oráculo real de S2 en el VPS (ensayo, no en la campaña): con el
+    python3 del anfitrión (el contenedor es read_only y no tiene dónde crear
+    el enlace), un directorio temporal con un fichero y un enlace a él tiene
+    que dar el motivo en stderr y un código distinto de 0."""
+    return ("d=$(mktemp -d) && printf 'x\\n' > \"$d/f\" && ln -s f \"$d/l\" && python3 --version"
+            " && { python3 -I -B -c '" + SCRIPT_HASH_APP + "' \"$d\"; echo \"codigo $?\"; }; rm -rf \"$d\"")
+
+
+def lista_de_cadenas(valor):
+    return isinstance(valor, list) and all(isinstance(x, str) for x in valor)
+
+
+def leer_cmd(texto):
+    """'<json Entrypoint> <json Cmd>' -> (entrypoint, cmd), o None. Se leen
+    los dos JSON con raw_decode (S5b: listas, nunca textos), separados por un
+    solo espacio y sin nada detrás."""
+    decodificador = json.JSONDecoder()
+    try:
+        entrypoint, fin = decodificador.raw_decode(texto)
+        if texto[fin:fin + 1] != " ":
+            return None
+        cmd, fin = decodificador.raw_decode(texto, fin + 1)
+    except ValueError:
+        return None
+    if fin != len(texto) or not lista_de_cadenas(entrypoint) or not lista_de_cadenas(cmd):
+        return None
+    return entrypoint, cmd
+
+
+def analizar_bloque_c4(texto):
+    """El bloque C4: exactamente 7 líneas y en este orden: HEAD, PORCELANA_BYTES,
+    API (como en P4, S4), IMAGEN, CMD (S5a), CONTROL_HASH_APP y HASH_APP. Las
+    mismas reglas de lineas_del_bloque que P4 (ASCII imprimible, sin '?').
+    Devuelve un dict con formato_valido y motivo, y lo leído si es válido."""
+    res = {"formato_valido": False, "motivo": ""}
+    interiores, motivo = lineas_del_bloque(texto, INICIO_C4, FIN_C4)
+    if interiores is None:
+        res["motivo"] = motivo
+        return res
+    if len(interiores) != 7:
+        res["motivo"] = f"el bloque C4 tiene {len(interiores)} lineas, no las 7 de la orden"
+        return res
+    patrones = (PATRON_LINEA_HEAD, PATRON_LINEA_PORCELANA, PATRON_LINEA_API, PATRON_LINEA_IMAGEN, PATRON_LINEA_CMD,
+                PATRON_LINEA_CONTROL, PATRON_LINEA_HASH_APP)
+    encajes = [patron.fullmatch(linea) for patron, linea in zip(patrones, interiores, strict=True)]
+    malas = [n for n, encaje in enumerate(encajes, start=2) if encaje is None]
+    if malas:
+        res["motivo"] = f"lineas {malas} del bloque C4 fuera de formato o de orden"
+        return res
+    head, porcelana, api, imagen, cmd, control, hash_app = encajes
+    if leer_marca(api.group(1)) is None:
+        res["motivo"] = "StartedAt de la linea API fuera de formato"
+        return res
+    leido = leer_cmd(cmd.group(1))
+    if leido is None:
+        res["motivo"] = "la linea CMD no son dos listas JSON de cadenas"
+        return res
+    res.update(formato_valido=True, head=head.group(1), porcelana_bytes=int(porcelana.group(1)),
+               api=(api.group(1), int(api.group(2)), api.group(3)), imagen=imagen.group(1), entrypoint=leido[0],
+               cmd=leido[1], control=control.group(1), n=int(hash_app.group(1)), hash=hash_app.group(2))
+    return res
+
+
+def comparar_c4(bloque, head_local, hash_local, entrypoint_ref, cmd_ref, api_p4=None):
+    """(ok, motivo) de un bloque C4 válido frente a lo sacado de git en el PC.
+    api_p4 es (StartedAt, RestartCount, Image) de la relectura de P4, o None
+    (P0: no hay P4 con el que comparar). Pura. El n de HASH_APP se compara
+    aparte del hash (L2): un script que excluyera de más con el mismo número
+    no lo taparía, pero un fichero de más o de menos se ve con su causa."""
+    if bloque["control"] != CONTROL_HASH_APP:
+        return False, "C4: el control del script de hash no da el literal: el bloque no sale de este script"
+    if bloque["porcelana_bytes"] != 0:
+        return False, f"C4: el arbol del VPS no esta limpio (PORCELANA_BYTES {bloque['porcelana_bytes']})"
+    if not isinstance(head_local, str) or PATRON_HEAD.fullmatch(head_local) is None:
+        return False, "C4: el HEAD local no es un commit"
+    if bloque["head"] != head_local:
+        return False, "C4: el HEAD del VPS no es el HEAD local"
+    if bloque["imagen"] != bloque["api"][2]:
+        return False, "C4: la linea IMAGEN no es la {{.Image}} de la linea API del mismo bloque"
+    if api_p4 is not None:
+        if bloque["api"][2] != api_p4[2]:
+            return False, "C4: la imagen en marcha no es la {{.Image}} de P4"
+        if bloque["api"][:2] != tuple(api_p4[:2]):
+            return False, "C4: la linea API no es la de la relectura de P4 (StartedAt o RestartCount)"
+    if bloque["entrypoint"] != entrypoint_ref:
+        return False, "C4: el ENTRYPOINT del contenedor no es el del Dockerfile de HEAD"
+    if bloque["cmd"] != cmd_ref:
+        return False, "C4: el Cmd del contenedor no es el command de la API de docker compose config"
+    local = PATRON_LINEA_HASH_APP.fullmatch(hash_local or "")
+    if local is None:
+        return False, "C4: la referencia HASH_APP del PC esta fuera de formato"
+    if bloque["n"] != int(local.group(1)):
+        return False, (f"C4: el numero de ficheros de /srv/app ({bloque['n']}) no es el de app/ del HEAD "
+                       f"({local.group(1)})")
+    if bloque["hash"] != local.group(2):
+        return False, "C4: el codigo de /srv/app del contenedor no es el app/ del HEAD (hash distinto)"
+    return True, (f"C4: HEAD {head_local}, arbol del VPS limpio, ENTRYPOINT y Cmd como en HEAD y /srv/app igual "
+                  f"al app/ del HEAD ({bloque['n']} ficheros)")
+
+
+def git_bytes(*args, entrada=None):
+    """git con la salida en bytes (los blobs se hashean tal cual, sin decodificar)."""
+    r = subprocess.run(["git", "-C", str(RAIZ), *args], input=entrada, capture_output=True, timeout=120, check=False)
+    return r.returncode, r.stdout
+
+
+def registros_app_de_head(git_b=None):
+    """La entrada de --lista desde los blobs de app/ en HEAD (S3): git ls-tree
+    -r -z y git cat-file blob, sin tar ni sistema de ficheros, así que no
+    depende de export-ignore, export-subst ni de la conversión de eol. Cada
+    registro es exactamente la serialización que se hashea: ruta relativa a
+    app/ + NUL + longitud en decimal + NUL + contenido (binario e inequívoco:
+    la ruta la cierra un NUL y el contenido lleva su longitud delante). Un
+    enlace (120000) o un submódulo (160000) bajo app/ da Parada. git_b solo
+    existe para las unitarias."""
+    git_b = git_b or git_bytes
+    rc, salida = git_b("ls-tree", "-r", "-z", "HEAD", "--", "app")
+    if rc != 0:
+        raise Parada("C4: git ls-tree de app/ en HEAD falla")
+    datos = bytearray()
+    for registro in salida.split(b"\x00"):
+        if not registro:
+            continue
+        meta, _, ruta = registro.partition(b"\t")
+        partes = meta.split(b" ")
+        if len(partes) != 3 or not ruta.startswith(b"app/"):
+            raise Parada("C4: git ls-tree da una linea fuera de formato")
+        modo, tipo, sha = partes
+        if modo in (b"120000", b"160000"):
+            raise Parada(f"C4: app/ del HEAD tiene un enlace o un submodulo (modo {modo.decode('ascii')})")
+        if modo not in (b"100644", b"100755") or tipo != b"blob" or re.fullmatch(rb"[0-9a-f]{40}", sha) is None:
+            raise Parada("C4: git ls-tree da algo que no es un fichero normal bajo app/")
+        rc, contenido = git_b("cat-file", "blob", sha.decode("ascii"))
+        if rc != 0:
+            raise Parada("C4: git cat-file blob falla")
+        datos += ruta[len(b"app/"):] + b"\x00" + str(len(contenido)).encode("ascii") + b"\x00" + contenido
+    return bytes(datos)
+
+
+def ejecutar_script_hash(argumentos, entrada=None):
+    """SCRIPT_HASH_APP en local, con python -I -B y lista de argumentos.
+    Devuelve (código, stdout sin espacios a los lados, stderr)."""
+    r = subprocess.run([sys.executable, "-I", "-B", "-c", SCRIPT_HASH_APP, *argumentos], input=entrada,
+                       capture_output=True, timeout=120, check=False)
+    return r.returncode, r.stdout.decode("ascii", "replace").strip(), r.stderr.decode("utf-8", "replace").strip()
+
+
+def hash_app_de_head():
+    """La referencia de C4: "HASH_APP <n> <hex>" de app/ en HEAD, con el mismo
+    script (--lista) que corre en el contenedor."""
+    rc, linea, error = ejecutar_script_hash(["--lista"], registros_app_de_head())
+    if rc != 0 or PATRON_LINEA_HASH_APP.fullmatch(linea) is None:
+        raise Parada(f"C4: el script de hash falla en el PC con los blobs de git (codigo {rc}): {error[-200:]!r}")
+    return linea
+
+
+def comprobar_control_hash_local():
+    """El mismo script en el PC tiene que dar el literal: si no, la referencia
+    no sale de este script."""
+    rc, linea, _ = ejecutar_script_hash(["--control"])
+    if rc != 0 or linea != f"CONTROL_HASH_APP {CONTROL_HASH_APP}":
+        raise Parada("C4: el script de hash no da el literal en el PC")
+
+
+def entrypoint_de_head(git_=None):
+    """S5a: el ENTRYPOINT en forma exec de git show HEAD:Dockerfile (hoy
+    Dockerfile:64). --no-access-log (anonimato) viene de la imagen y el hash
+    de /srv/app no lo cubre. Exactamente una línea ENTRYPOINT y una lista JSON
+    de cadenas; si no, Parada. git_ solo existe para las unitarias."""
+    rc, texto, _ = (git_ or git)("show", "HEAD:Dockerfile")
+    if rc != 0:
+        raise Parada("C4: git show HEAD:Dockerfile falla")
+    lineas = [linea.strip() for linea in texto.splitlines() if re.match(r"\s*ENTRYPOINT\s", linea, re.IGNORECASE)]
+    if len(lineas) != 1:
+        raise Parada(f"C4: el Dockerfile de HEAD no tiene exactamente una linea ENTRYPOINT ({len(lineas)})")
+    try:
+        valor = json.loads(lineas[0].split(None, 1)[1])
+    except ValueError:
+        valor = None
+    if not lista_de_cadenas(valor):
+        raise Parada("C4: el ENTRYPOINT del Dockerfile de HEAD no esta en forma exec (lista JSON de cadenas)")
+    return valor
+
+
+def comando_api_compose(ejecutar=None):
+    """S5: el command de la API que resuelve docker compose con los dos
+    ficheros de producción, en el PC (árbol limpio e igual a origin/main, por
+    comprobar_push). --proxy-headers y --forwarded-allow-ips deciden la IP que
+    ve el limitador que mide C1, y un git pull sin recrear el contenedor la
+    dejaría vieja. S5c: solo se extrae services.api.command; la salida entera
+    ni se imprime ni se guarda (un env_file futuro metería secretos), y por eso
+    tampoco se cita su stderr. ejecutar solo existe para las unitarias."""
+    rc, salida, _ = (ejecutar or ejecutar_proceso)(["docker", "compose", "-f", str(RAIZ / "docker-compose.yml"), "-f",
+                                                     str(RAIZ / "compose.produccion.yaml"), "config", "--format",
+                                                     "json"])
+    if rc != 0:
+        raise Parada(f"C4: docker compose config falla en el PC (codigo {rc}): no se puede comparar el Cmd")
+    try:
+        comando = json.loads(salida)["services"]["api"]["command"]
+    except (ValueError, KeyError, TypeError):
+        raise Parada("C4: docker compose config no da services.api.command") from None
+    if not lista_de_cadenas(comando):
+        raise Parada("C4: services.api.command no es una lista de cadenas")
+    return comando
+
+
+def evaluar_c4(ctx, etiqueta, api_p4=None):
+    """Lee el bloque de --c4-entrada, lo publica (solo si su formato es el
+    exacto, como el de P4) y lo compara con lo sacado de git en el PC.
+    Devuelve (ok, motivo). Las Parada de la referencia (git, el script o
+    docker compose config) suben a quien llama."""
+    if not ctx.args.c4_entrada:
+        return False, "C4: falta --c4-entrada (el bloque C4 recien leido del VPS)"
+    texto = leer_bloque(ctx.args.c4_entrada)
+    bloque = analizar_bloque_c4(texto)
+    publicar_bloque_p4(ctx, texto, bloque, etiqueta)
+    if not bloque["formato_valido"]:
+        return False, f"C4: bloque rechazado ({bloque['motivo']})"
+    comprobar_control_hash_local()
+    return comparar_c4(bloque, head_git(), hash_app_de_head(), entrypoint_de_head(), comando_api_compose(), api_p4)
 
 
 # ===========================================================================
@@ -1704,15 +2678,32 @@ def prueba_p0(ctx):
         ctx.salida.veredicto("P0", SIN_CONCLUSION, motivo)
         return
     if ctx.args.p0_nota:
+        # Nota libre del autor (no solo de Traefik): solo ASCII imprimible y 300 caracteres.
         nota = re.sub(r"[^ -~]", "", ctx.args.p0_nota)[:300]
-        ctx.salida.p(f"   Traefik, nota del autor: {nota}")
+        ctx.salida.p(f"   P0, nota del autor: {nota}")
+    # C4 en P0 (O2): queda publicado como historia; el que decide antes de P6
+    # es el bloque nuevo de relectura_api (C-d). Sin bloque, o si no coincide,
+    # P0 no es HECHO: SIN CONCLUSION con el motivo.
+    try:
+        if ctx.args.c4_entrada:
+            # El bloque llega por el portapapeles, con las mismas precauciones que P4.
+            confirmar_portapapeles(ctx)
+        ok_c4, motivo_c4 = evaluar_c4(ctx, "C4 de P0 (historia)")
+    except Parada as e:
+        ok_c4, motivo_c4 = False, str(e)
+    ctx.salida.resumen["c4_p0"] = {"ok": ok_c4, "motivo": motivo_c4}
+    ctx.salida.p(f"   {motivo_c4}")
     if ctx.args.rol:
         ctx.salida.veredicto("P0", SIN_CONCLUSION, f"rol {ctx.args.rol}: A distinta de B sale de --combinar")
         return
     if not ctx.args.p0_revisado:
         ctx.salida.veredicto("P0", SIN_CONCLUSION, "falta la revision manual de Traefik (--p0-revisado)")
         return
-    ctx.salida.veredicto("P0", HECHO, "IP distintas y globales, /salud 200 literal, A1 valido y Traefik revisado")
+    if not ok_c4:
+        ctx.salida.veredicto("P0", SIN_CONCLUSION, motivo_c4)
+        return
+    ctx.salida.veredicto("P0", HECHO, "IP distintas y globales, /salud 200 literal, A1 valido, Traefik revisado y C4 "
+                                      "igual al HEAD")
 
 
 def rafaga(ctx, red, con, n, ruta, cuerpos, cabeceras_de=lambda i: ()):
@@ -1851,16 +2842,19 @@ def prueba_p3(ctx):
     ctx.salida.veredicto("P3", v, texto)
 
 
-def prueba_p5(ctx):
-    duracion = ctx.args.duracion_p5
-    if ctx.produccion and duracion != TOPE_P5_S:
-        raise Parada(f"en produccion P5 dura {TOPE_P5_S} s (las cifras se congelan para P6)")
-    if not 0 < duracion <= TOPE_P5_S:
-        raise Parada(f"--duracion-p5 entre 1 y {TOPE_P5_S} s")
-    validar_topes(TOPE_TASA_A, TOPE_DURACION_S, TOPE_PETICIONES_A, TOPE_EN_VUELO, tasa_b=1 / PERIODO_B_S)
+def medir_p5(ctx, duracion, control=False):
+    """La medida de P5, sin veredicto (plan tanda 4, §2): la usan prueba_p5 y
+    el P5 de control de P6, así que las dos miden exactamente igual. B a
+    0,5/s con reloj absoluto, A1 inicial y final, y las filas a la salida.
+    Con control=True, comprobar_inicio_p5_control va entre abrir_prueba("p5")
+    y la primera petición (C7): con el A1 ya medido y antes de gastar nada.
+    Devuelve None si abrir_prueba no da A1 (ya anotado como SIN CONCLUSION
+    de P5) o (filas, retraso_ok, retraso_texto, previstas, d, motivo)."""
     estado = abrir_prueba(ctx, "p5")
     if estado is None:
-        return
+        return None
+    if control:
+        comprobar_inicio_p5_control(ctx.reloj.ahora(), estado["a1"])
     con, filas, retrasos = ctx.conexion("B"), [], []
     t0 = ctx.reloj.ahora() + 1
     try:
@@ -1877,12 +2871,26 @@ def prueba_p5(ctx):
     d, motivo = cerrar_prueba(ctx, "p5", estado)
     for f in filas:
         ctx.salida.fila("p5", "B", RUTA_SEGUIMIENTO, f, d, VENTANA_SEGUIMIENTO_S, f["planeada"], f["real"])
+    retraso_ok, retraso_texto = control_retraso(retrasos)
+    return filas, retraso_ok, retraso_texto, int(duracion / PERIODO_B_S), d, motivo
+
+
+def prueba_p5(ctx):
+    duracion = ctx.args.duracion_p5
+    if ctx.produccion and duracion != TOPE_P5_S:
+        raise Parada(f"en produccion P5 dura {TOPE_P5_S} s (las cifras se congelan para P6)")
+    if not 0 < duracion <= TOPE_P5_S:
+        raise Parada(f"--duracion-p5 entre 1 y {TOPE_P5_S} s")
+    validar_topes(TOPE_TASA_A, TOPE_DURACION_S, TOPE_PETICIONES_A, TOPE_EN_VUELO, tasa_b=1 / PERIODO_B_S)
+    medida = medir_p5(ctx, duracion)
+    if medida is None:
+        return
+    filas, retraso_ok, retraso_texto, previstas, d, motivo = medida
     if d is None:
         ctx.salida.veredicto("P5", SIN_CONCLUSION, motivo)
         return
-    retraso_ok, retraso_texto = control_retraso(retrasos)
     ctx.salida.p(f"   retraso del planificador: {retraso_texto}")
-    v, texto, stats = veredicto_p5(filas, retraso_ok, retraso_texto, int(duracion / PERIODO_B_S))
+    v, texto, stats = veredicto_p5(filas, retraso_ok, retraso_texto, previstas)
     ctx.salida.resumen["p5"] = stats
     ctx.salida.veredicto("P5", v, texto)
     if v == PASA:
@@ -2040,10 +3048,27 @@ def ejecutar_a(llegadas, t0, reloj, fabrica, enviar, parada, duracion, en_vuelo,
     antes de cada envío. Una llegada sin conexión libre es un descarte; una
     que la guarda no deja lanzar se omite y no se reenvía. Devuelve
     (omitidas, descartes). conexiones recibe cada conexión creada; al salir
-    se cierran todas aquí, haya terminado su hilo o no."""
+    se cierran todas aquí, haya terminado su hilo o no.
+
+    La guarda (B1(i)) tiene la última palabra en el TRABAJADOR: toma
+    real = reloj.ahora(), comprueba permite(real) y, si pasa, envía con
+    enviar(con, reloj, real), de modo que ese mismo instante es el inicio de
+    la petición. Así una llegada que el despachador vio permitida pero que el
+    trabajador recoge tarde, ya dentro de la zona ciega, se omite en vez de
+    lanzarse.
+
+    La guarda del despachador se queda como prefiltro conservador, con la
+    misma permite: sin ella, una llegada de la zona ciega que coincide con los
+    `en_vuelo` trabajadores ocupados acabaría en descartes en vez de en
+    omitidas, y veredicto_p6 convierte cualquier descarte en SIN CONCLUSION.
+    El prefiltro solo puede omitir de más, nunca lanzar algo que el
+    trabajador rechace. La lista omitidas mezcla las de los dos sitios."""
     fin_mono = time.monotonic() + duracion
     permite = permite or (lambda t: True)
     libres, trabajadores, omitidas, descartes, propias = queue.Queue(), [], [], [], []
+    # Escriben en omitidas el despachador y varios trabajadores: candado
+    # explícito, sin fiarse de que list.append sea atómico en CPython.
+    candado_omitidas = threading.Lock()
     terminar = threading.Event()
 
     def trabajar(cola):
@@ -2063,7 +3088,12 @@ def ejecutar_a(llegadas, t0, reloj, fabrica, enviar, parada, duracion, en_vuelo,
                     libres.put(cola)
                     continue
                 real = reloj.ahora()
-                r = enviar(con, reloj)
+                if not permite(real):
+                    with candado_omitidas:
+                        omitidas.append((k, plan))
+                    libres.put(cola)
+                    continue
+                r = enviar(con, reloj, real)
                 r.update(k=k, planeada=plan, real=real)
                 registro.append(r)
                 if racha is not None and racha.anotar(es_error(r["estado"])):
@@ -2089,8 +3119,10 @@ def ejecutar_a(llegadas, t0, reloj, fabrica, enviar, parada, duracion, en_vuelo,
                 time.sleep(min(resto, 0.05))
             if time.monotonic() >= fin_mono or parada.evento.is_set() or enviadas >= tope:
                 break
+            # Prefiltro del despachador (ver la docstring); el trabajador decide.
             if not (permite(plan) and permite(reloj.ahora())):
-                omitidas.append((k, plan))
+                with candado_omitidas:
+                    omitidas.append((k, plan))
                 continue
             try:
                 cola = libres.get_nowait()
@@ -2200,18 +3232,62 @@ def relectura_api(ctx):
     if not iguales:
         raise Parada(motivo)
     ctx.salida.p(f"   Q-5: {motivo}")
+    # C4 (O2 y S4): un bloque nuevo, leído ahora y no el de P0, que es un
+    # fichero editable (C-d). Su línea API tiene que ser la de esta relectura.
+    # Si no coincide, Parada: P6 no se lanza contra un código distinto del HEAD.
+    ok_c4, motivo_c4 = evaluar_c4(ctx, "C4 antes de P6", (nuevo["started_at"], nuevo["restart_count"], nuevo["image"]))
+    ctx.salida.resumen["c4_p6"] = {"ok": ok_c4, "motivo": motivo_c4}
+    if not ok_c4:
+        raise Parada(motivo_c4)
+    ctx.salida.p(f"   {motivo_c4}")
 
 
 def prueba_p6(ctx):
     if not ctx.produccion:
         raise Parada("P6 solo contra produccion (no tiene ensayo local con un solo origen)")
     comprobar_congelacion()
+    ctx.salida.p(f"   {comprobar_diff_p6()}")
     llegadas = construir_plan_a()
     validar_topes(TOPE_TASA_A, TOPE_DURACION_S, TOPE_PETICIONES_A, TOPE_EN_VUELO, 1 / PERIODO_B_S, PERIODO_SONDA_S)
     rol = ctx.args.rol
+    if rol == "a":
+        # C6, plan B (dos máquinas): el P5 de control lo mide el rol b, y los
+        # roles solo se sincronizan a mano (la --frontera-utc que acuerdan sus
+        # autores). Así que la única forma de que A no inunde con un B
+        # degradado es otro paso manual: el autor del rol a mira en la salida
+        # del rol b la línea "P5 de control: ..." con ok, y lo declara con
+        # --p5-control-b-revisado ANTES de lanzar el rol a. Sin la
+        # declaración, el rol a no arranca; y --combinar la vuelve a exigir.
+        if not ctx.args.p5_control_b_revisado:
+            raise Parada("rol a: falta --p5-control-b-revisado (el P5 de control del rol b tiene que haber "
+                         "terminado en ok antes de lanzar A)")
+        ctx.salida.resumen["p5_control_b_revisado"] = True
     vecinas = preparar_vecinas(ctx) if rol in (None, "a") else []
     if rol in (None, "a"):
         relectura_api(ctx)
+    # P5 de control (plan tanda 4, §2): en el mismo proceso, con el mismo HEAD
+    # (ya pasó comprobar_push) y justo antes de P6, no leído de un resumen.json
+    # previo, que sería editable. Es una foto de los ~11 min anteriores a P6,
+    # no una vigilancia durante P6 (C14); --franja-autorizada tiene que
+    # cubrir P5 y P6, y abrir_prueba("p5") ya lo comprueba para P5. Si no da
+    # ok, P6 es SIN CONCLUSION y A no inunda: se sale antes de abrir P6.
+    if rol in (None, "b"):
+        medida = medir_p5(ctx, TOPE_P5_S, control=True)
+        if medida is None:
+            ok, texto = False, "P5 de control: A1 inicial sin intervalo valido"
+        else:
+            filas_c, retraso_ok_c, retraso_texto_c, previstas_c, d_c, motivo_c = medida
+            if d_c is None:
+                ok, texto = False, f"P5 de control: {motivo_c}"
+            else:
+                ok, texto = veredicto_control_p5(filas_c, retraso_ok_c, retraso_texto_c, previstas_c)
+        ctx.salida.resumen["p5_control"] = {"ok": ok, "texto": texto}
+        if not ok:
+            ctx.salida.veredicto("P6", SIN_CONCLUSION, texto)
+            return
+        ctx.salida.p(f"   {texto}")
+    else:
+        ctx.salida.p("   P5 de control: lo mide el rol b")
     estado = abrir_prueba(ctx, "p6")
     if estado is None:
         return
@@ -2251,13 +3327,9 @@ def prueba_p6(ctx):
         if rol in (None, "a"):
             racha_a = Racha(ERRORES_SEGUIDOS_A)
 
-            def enviar_a(con, reloj):
-                r = peticion(con, reloj, "POST", RUTA_SEGUIMIENTO, cuerpo_seguimiento(), [TIPO_JSON])
-                r["es_429"], r["retry_after"] = es_429(r, VENTANA_SEGUIMIENTO_S), retry_after_entero(r)
-                return r
-
+            # La guarda sigue con el A1 INICIAL: el final aún no existe.
             def correr_a():
-                o, d_ = ejecutar_a(llegadas, t0, ctx.reloj, lambda: ctx.conexion("A"), enviar_a, parada,
+                o, d_ = ejecutar_a(llegadas, t0, ctx.reloj, lambda: ctx.conexion("A"), enviar_seguimiento, parada,
                                    TOPE_DURACION_S, TOPE_EN_VUELO, TOPE_PETICIONES_A, filas_a, conexiones,
                                    lambda t: permite_guarda(t, a1[0], a1[1]), racha_a)
                 omitidas.extend(o)
@@ -2401,6 +3473,20 @@ def combinar(ctx):
         ctx.salida.veredicto("P1", v, texto + " (dos maquinas; B en la segunda mitad del minuto)")
     elif prueba == "p6":
         comprobar_congelacion()
+        # P5 de control (plan tanda 4, §2.5, y C6). --combinar confía en el
+        # resumen.json del rol b, como ya hace con sus filas y su A1: lo que
+        # comprueba aquí es que el control se midió y dio ok, no lo vuelve a
+        # medir. Y el rol a tiene que haber declarado que lo vio antes de
+        # lanzar su carga; sin esa declaración, P6 no concluye.
+        control_b = rb.get("p5_control") or {}
+        if control_b.get("ok") is not True:
+            ctx.salida.veredicto("P6", SIN_CONCLUSION, "P5 de control del rol b sin ok: "
+                                 + str(control_b.get("texto", "no consta en su resumen.json")) + " (dos maquinas)")
+            return
+        if ra.get("p5_control_b_revisado") is not True:
+            ctx.salida.veredicto("P6", SIN_CONCLUSION, "el rol a no declaro --p5-control-b-revisado: no consta que "
+                                 "A esperara al P5 de control del rol b (dos maquinas)")
+            return
         parada = ra.get("p6", {}).get("parada") or rb.get("p6", {}).get("parada")
         if parada is not None:
             # El instante de la parada se pasa también a hora del servidor.
@@ -2454,6 +3540,8 @@ def analizar_argumentos(argv=None):
     a.add_argument("--ips-b")
     a.add_argument("--p0-revisado", action="store_true")
     a.add_argument("--p0-nota")
+    a.add_argument("--p5-control-b-revisado", action="store_true",
+                   help="plan B, rol a de P6: el autor vio el P5 de control del rol b en ok antes de lanzar A")
     a.add_argument("--p4-entrada")
     a.add_argument("--p4-anterior")
     a.add_argument("--p4-control")
@@ -2463,6 +3551,7 @@ def analizar_argumentos(argv=None):
     a.add_argument("--ca-local")
     a.add_argument("--salidas", nargs="+")
     a.add_argument("--q12-entrada")
+    a.add_argument("--c4-entrada", help="bloque C4 pegado del VPS (P0, como historia, y P6)")
     return a.parse_args(argv)
 
 
