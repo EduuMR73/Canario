@@ -6,13 +6,16 @@ negativo(), la cadena prohibida del mecanismo de desactivar C1 y K5, lo que
 puede llegar a una línea que publica el filtro, y C5: el RUN chmod literal
 tras los COPY del contexto de las imágenes, y las dos invocaciones de ruff
 sin huecos ni solapes, y las líneas MEDIDA de las baterías: nombre y claves
-de las listas de ejecutar_ci.py y copias iguales de sus funciones). Después
-aplica 216 mutantes, cada uno sobre una copia en memoria, y exige que salga
+de las listas de ejecutar_ci.py y copias iguales de sus funciones, y C3:
+.gitleaksignore como lista literal con sus huellas atadas, y cómo lo usa b) de
+verificar_escaneos.py). Después aplica 230 mutantes, cada uno sobre una
+copia en memoria, y exige que salga
 su motivo literal entre los motivos (o entre los SIN CONCLUSION, en el
 mutante de la firma) (plan del CI, v3 §5.1 a v9, y oleada 1). Los de ejecución (MUTANTES_EJECUCION) se miden con
 la autoprueba de la copia mutada de ejecutar_ci.py, lanzada en un subproceso;
 entre ellos, 207 a 209 y 214 a 216 rompen la forma cerrada de las líneas
-MEDIDA o sus funciones (plan v3.1, §3.1, C2a).
+MEDIDA o sus funciones (plan v3.1, §3.1, C2a). 217 a 230 son los de
+gitleaks (plan v3.1, §3.3, C3, con las condiciones de seguridad y QA).
 Además, 6 casos de YAML fuera del subconjunto que se admite tienen que dar SIN
 CONCLUSION.
 
@@ -32,6 +35,7 @@ Uso (desde la raíz del repositorio): python3 tests/security/verificar_ci.py
 
 import ast
 import contextlib
+import hashlib
 import io
 import pathlib
 import re
@@ -127,8 +131,10 @@ TABLA_C1 = {
         "[RAIZ / 'db', RAIZ / 'secrets', RAIZ / 'despliegue' / 'traefik' / 'canario.yml']",
     ],
     "tests/security/verificar_escaneos.py": [
+        "[fichero]",
         "[espejo]",
         "[copia]",
+        "[fuente]",
         "[candidatos]",
         ("[guion.parent, control, RAIZ / 'requirements.txt', RAIZ / 'tests' / 'security' / 'requisitos_escaneos.txt', "
          "RAIZ / 'app']"),
@@ -1664,6 +1670,176 @@ def _reglas_medida(arbol, motivos, sin_conclusion):
                 motivos.append(f"MEDIDA con unas claves no literales: {ruta}:{nodo.lineno}")
 
 
+# C3 (plan v3.1, §3.3): .gitleaksignore y la parte de b) de
+# verificar_escaneos.py que lo usa, sin Docker. La batería comprueba lo mismo
+# al ejecutarse (y además que cada huella casa con un hallazgo real); esto lo
+# dice antes y es lo que miden los mutantes 217 a 230. Literales escritos a
+# mano, no leídos de la batería.
+IGNORE_GITLEAKS = ".gitleaksignore"
+CONFIG_GITLEAKS = ".gitleaks.toml"
+INFORME = "docs/informe-pruebas.md"
+LISTA_IGNORE = (
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l2_1_salida.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l2_1_utf8.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l3_1_salida.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l3_1_utf8.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l3b_1_salida.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l3b_1_utf8.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l6_1_salida.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l6_1_utf8.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l7_1_salida.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l7_1_utf8.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l7_2_salida.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l7_2_utf8.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_pico_1_salida.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_pico_1_utf8.txt:generic-api-key:13\n"
+    "eaae74463585272ca87a8053571cffe666a10e31:docs/informe-pruebas.md:generic-api-key:330\n"
+    "4ce49e0589768bbcaa29124a2157f29602be2a83:tests/security/verificar_copias.py:generic-api-key:1146\n"
+    "/c/docs/consolas-bloque1/canario_l2_1_salida.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l2_1_utf8.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l3_1_salida.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l3_1_utf8.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l3b_1_salida.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l3b_1_utf8.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l6_1_salida.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l6_1_utf8.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l7_1_salida.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l7_1_utf8.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l7_2_salida.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l7_2_utf8.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_pico_1_salida.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_pico_1_utf8.txt:generic-api-key:13\n"
+    "/c/docs/informe-pruebas.md:generic-api-key:330\n"
+)
+HUELLA_4 = re.compile(r"[0-9a-f]{40}:[^:]+:[a-z0-9-]+:[0-9]+")
+HUELLA_3 = re.compile(r"[^:]+:[a-z0-9-]+:[0-9]+")
+# Las consolas selladas (informe-pruebas, l.1371-1377): la copia y el tee
+# convertido, con el mismo sha256.
+SHA256_CONSOLAS = {
+    "l2_1": "e9d9b5a2bc27234e1097ba5ae6490cea68b45f828a2f3d9badf2f2598487c713",
+    "pico_1": "58c66bfe2937b7339e32a190df3e72572bac1d34d60bbaff4128a69ad8c2cb05",
+    "l3_1": "be9643770ffdc3ab7d2992f5d644deac7f05c205fe49c3be9c72cf310aa359d5",
+    "l3b_1": "d99e1194b6b4d626b5d72bf557f62d0854c2d5ae1ec2c9a9882279f0965d0888",
+    "l7_1": "873a6463f5bebac8878b6e35401f841266c60f76abac6146445f232711dd6a5b",
+    "l7_2": "f801a503c52a0ba132eeacdf54d1b2df142fb2ef21bac105afe6edf223528211",
+    "l6_1": "b28af454c653c55cf18a68ac0c4da0415dc12e3f6bf4dd4393d1926adddb10b4",
+}
+SHA256_RUTAS = {f"docs/consolas-bloque1/canario_{c}_{tipo}.txt": sha
+                for c, sha in SHA256_CONSOLAS.items() for tipo in ("salida", "utf8")}
+# La l.330 de informe-pruebas, partida para que la regla generic-api-key no
+# la encuentre en este fichero (como en la batería).
+LINEA_330 = ("     repeticion 1: imagenes de referencia, api "
+             "sha256:74c1cbee7b2fb474348b67edaaac75599a845c297322e81b0e511fa0eec890e6 y caddy "
+             "sha256:e7bf10a352168a760df9006f9e0318ae26681013bee23cbac21f02e92e786ad9")
+# Lo que la copia de candidatos de b) no lleva, y las dos líneas de la batería
+# que hacen que el ignore entre solo por --gitleaks-ignore-path.
+FUERA_DE_LA_COPIA = (IGNORE_GITLEAKS, CONFIG_GITLEAKS)
+LINEA_EXCLUSION = '        if not ruta or ruta.startswith("secrets/") or ruta.split("/")[-1] in FUERA_DE_LA_COPIA:\n'
+RETORNO_IGNORE = ('    return montaje(fichero, RUTA_IGNORE_CONTENEDOR), ["--gitleaks-ignore-path", '
+                  'RUTA_IGNORE_CONTENEDOR]\n')
+USO_IGNORE = "    montaje_ignore, opciones = opciones_ignore(ignore)\n"
+
+
+COPIAS_SHUTIL = ("copy", "copy2", "copyfile", "copyfileobj", "copytree")
+
+
+def _orden_gitleaks(funcion):
+    """La lista de la orden de gitleaks de una función de la batería: la
+    única List con la constante "--redact"; None si no hay una sola."""
+    listas = [n for n in ast.walk(funcion) if isinstance(n, ast.List)
+              and any(isinstance(e, ast.Constant) and e.value == "--redact" for e in n.elts)]
+    return listas[0] if len(listas) == 1 else None
+
+
+def _reglas_gitleaks(arbol, motivos):
+    """C3: el .gitleaksignore es la lista literal; cada entrada tiene 3 o 4
+    campos; las de 3 (globales en gitleaks v8.30.1) llevan el prefijo /c/ del
+    modo dir y apuntan a una consola con su sha256 publicado o a la l.330
+    literal de informe-pruebas; ningún .gitleaks.toml en el árbol (un
+    allowlist por ruta); y en la batería, la copia de candidatos no lleva ni
+    .gitleaksignore ni .gitleaks.toml y las dos órdenes de gitleaks pasan el
+    ignore por --gitleaks-ignore-path, con --ignore-gitleaks-allow, y la
+    copia de candidatos reales usa copiar_candidatos."""
+    if IGNORE_GITLEAKS not in arbol:
+        motivos.append(f"{IGNORE_GITLEAKS} ausente")
+        entradas = []
+    else:
+        texto = arbol[IGNORE_GITLEAKS].decode("utf-8", "replace")
+        if texto != LISTA_IGNORE:
+            motivos.append(f"{IGNORE_GITLEAKS} distinto de la lista literal")
+        entradas = texto.split("\n")
+        entradas = entradas[:-1] if entradas[-1:] == [""] else entradas
+    for numero, entrada in enumerate(entradas, 1):
+        if not (HUELLA_4.fullmatch(entrada) or HUELLA_3.fullmatch(entrada)):
+            motivos.append(f"{IGNORE_GITLEAKS} con una entrada mal formada (ni 3 ni 4 campos): linea {numero}")
+            continue
+        ruta, _, linea = entrada.split(":")[-3:]
+        if entrada.count(":") == 3:
+            continue
+        if not ruta.startswith("/c/"):
+            motivos.append(f"{IGNORE_GITLEAKS} con una huella del modo dir sin el prefijo /c/: {ruta}")
+            continue
+        relativa = ruta[len("/c/"):]
+        if relativa in SHA256_RUTAS:
+            if hashlib.sha256(arbol.get(relativa, b"")).hexdigest() != SHA256_RUTAS[relativa]:
+                motivos.append(f"{IGNORE_GITLEAKS} con una huella sobre una consola con otro sha256: {relativa}")
+        elif relativa != INFORME or linea != "330":
+            motivos.append(f"{IGNORE_GITLEAKS} con una huella global sobre un fichero sin sha256 ni linea literal: "
+                           f"{relativa}")
+    # 3.ª vuelta de seguridad: la l.330 es la única guardiana de su huella.
+    lineas = arbol.get(INFORME, b"").decode("utf-8", "replace").split("\n")
+    if len(lineas) < 330 or lineas[329] != LINEA_330:
+        motivos.append(f"{INFORME}:330 distinta de la linea literal de su huella")
+    for ruta in sorted(arbol):
+        if ruta.split("/")[-1] == CONFIG_GITLEAKS:
+            motivos.append(f"gitleaks con configuracion propia en el arbol (allowlist): {ruta}")
+    if ESCANEOS not in arbol:
+        motivos.append(f"gitleaks sin la bateria: {ESCANEOS}")
+        return
+    fuente = arbol[ESCANEOS].decode("utf-8", "replace")
+    valor = None
+    try:
+        cuerpo = ast.parse(fuente).body
+    except SyntaxError:
+        cuerpo = []  # Lo informa _reglas_codigo como SIN CONCLUSION.
+    for nodo in cuerpo:
+        if (isinstance(nodo, ast.Assign) and len(nodo.targets) == 1 and isinstance(nodo.targets[0], ast.Name)
+                and nodo.targets[0].id == "FUERA_DE_LA_COPIA"):
+            try:
+                valor = ast.literal_eval(nodo.value)
+            except ValueError:
+                valor = None
+    funciones = {n.name: n for n in cuerpo if isinstance(n, ast.FunctionDef)}
+    # Condiciones de seguridad y QA sobre C3: cada orden de gitleaks lleva
+    # --ignore-gitleaks-allow (si no, un comentario en línea de un candidato
+    # taparía su hallazgo) y *opciones (el ignore por --gitleaks-ignore-path).
+    for nombre in ("gitleaks", "gitleaks_git"):
+        orden = _orden_gitleaks(funciones[nombre]) if nombre in funciones else None
+        constantes = [e.value for e in orden.elts if isinstance(e, ast.Constant)] if orden else []
+        estrellas = [ast.unparse(e) for e in orden.elts if isinstance(e, ast.Starred)] if orden else []
+        if "--ignore-gitleaks-allow" not in constantes:
+            motivos.append(f"gitleaks sin --ignore-gitleaks-allow en la orden: {nombre}")
+        if "*opciones" not in estrellas:
+            motivos.append(f"gitleaks sin *opciones en la orden: {nombre}")
+    # La copia de candidatos reales pasa por copiar_candidatos (la misma
+    # función que mide el control), y seccion_b no copia nada con shutil.
+    # Residual declarado: un bucle propio que copie sin shutil
+    # (read_bytes y write_bytes) no lo ve esta regla.
+    seccion = funciones.get("seccion_b")
+    llamadas = [c for c in ast.walk(seccion) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)
+                and c.func.id == "copiar_candidatos" and c.args and isinstance(c.args[0], ast.Name)
+                and c.args[0].id == "RAIZ"] if seccion else []
+    copias = [c for c in ast.walk(seccion) if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
+              and c.func.attr in COPIAS_SHUTIL] if seccion else []
+    if len(llamadas) != 1 or copias:
+        motivos.append(f"la copia de candidatos de b) no usa copiar_candidatos: {ESCANEOS}")
+    for nombre in FUERA_DE_LA_COPIA:
+        if not isinstance(valor, tuple) or nombre not in valor or fuente.count(LINEA_EXCLUSION) != 1:
+            motivos.append(f"la copia de candidatos de b) no excluye {nombre}: {ESCANEOS}")
+    if fuente.count(RETORNO_IGNORE) != 1 or fuente.count(USO_IGNORE) != 2:
+        motivos.append(f"gitleaks sin --gitleaks-ignore-path en la orden: {ESCANEOS}")
+
+
 def revisar(arbol):
     """Devuelve (motivos, sin_conclusion)."""
     motivos, sin_conclusion = [], []
@@ -1690,6 +1866,7 @@ def revisar(arbol):
             sin_conclusion.append(f"yaml fuera del subconjunto en {DEPENDABOT}: {error}")
     _reglas_codigo(arbol, motivos, sin_conclusion)
     _reglas_medida(arbol, motivos, sin_conclusion)
+    _reglas_gitleaks(arbol, motivos)
     return motivos, sin_conclusion
 
 
@@ -2248,11 +2425,67 @@ MUTANTES = [
     (216, en_fichero(EJECUTAR_CI, 'NUMERO_MEDIDA = r"[+-]?[0-9]{1,7}(?:\\.[0-9]{1,3})?"',
                      'NUMERO_MEDIDA = r"[+-]?[0-9]+(?:\\.[0-9]+)?"'),
      "FALLA medida: una MEDIDA con 8 cifras enteras da la linea del filtro"),
+    # Plan v3.1, §3.3 (C3), gitleaks. 217, una huella global (3 campos) sobre
+    # un fichero sin sha256; 218, una entrada mal formada; 219, una línea de
+    # más, bien formada; 220, .gitleaksignore dentro de la copia de
+    # candidatos; 221, la orden sin --gitleaks-ignore-path; 222, un allowlist
+    # por ruta (un .gitleaks.toml en el árbol, que gitleaks dir cargaría como
+    # configuración); 223, la huella del modo dir sin el prefijo /c/ (global
+    # también en el modo git). 224 y 225 (3.ª vuelta de seguridad), la l.330
+    # de informe-pruebas distinta del literal o desplazada una línea.
+    (217, en_fichero(IGNORE_GITLEAKS, "/c/docs/informe-pruebas.md:generic-api-key:330\n",
+                     "/c/docs/informe-pruebas.md:generic-api-key:330\n"
+                     "/c/tests/security/verificar_copias.py:generic-api-key:1307\n"),
+     f"{IGNORE_GITLEAKS} con una huella global sobre un fichero sin sha256 ni linea literal: "
+     "tests/security/verificar_copias.py"),
+    (218, nuevo_al_final(IGNORE_GITLEAKS, "docs/informe-pruebas.md:330\n"),
+     f"{IGNORE_GITLEAKS} con una entrada mal formada (ni 3 ni 4 campos): linea 32"),
+    (219, nuevo_al_final(IGNORE_GITLEAKS, "4ce49e0589768bbcaa29124a2157f29602be2a83:"
+                                          "tests/security/verificar_copias.py:generic-api-key:1173\n"),
+     f"{IGNORE_GITLEAKS} distinto de la lista literal"),
+    (220, en_fichero(ESCANEOS, 'FUERA_DE_LA_COPIA = (".gitleaksignore", ".gitleaks.toml")',
+                     'FUERA_DE_LA_COPIA = (".gitleaks.toml",)'),
+     f"la copia de candidatos de b) no excluye .gitleaksignore: {ESCANEOS}"),
+    (221, en_fichero(ESCANEOS, RETORNO_IGNORE, "    return montaje(fichero, RUTA_IGNORE_CONTENEDOR), []\n"),
+     f"gitleaks sin --gitleaks-ignore-path en la orden: {ESCANEOS}"),
+    (222, nuevo_fichero(CONFIG_GITLEAKS, b'[extend]\nuseDefault = true\n\n[allowlist]\npaths = ["docs/"]\n'),
+     f"gitleaks con configuracion propia en el arbol (allowlist): {CONFIG_GITLEAKS}"),
+    (223, en_fichero(IGNORE_GITLEAKS, "/c/docs/informe-pruebas.md:generic-api-key:330\n",
+                     "docs/informe-pruebas.md:generic-api-key:330\n"),
+     f"{IGNORE_GITLEAKS} con una huella del modo dir sin el prefijo /c/: docs/informe-pruebas.md"),
+    (224, en_fichero(INFORME, "     repeticion 1: imagenes de referencia, ",
+                     "     repeticion 1: imagenes de referencia ; "),
+     f"{INFORME}:330 distinta de la linea literal de su huella"),
+    (225, en_fichero(INFORME, "La referencia de la repetición 1 (línea 16) es:\n",
+                     "La referencia de la repetición 1 (línea 16) es:\n\n"),
+     f"{INFORME}:330 distinta de la linea literal de su huella"),
+    # Condiciones de seguridad y QA sobre C3. 226 y 227, una orden sin
+    # --ignore-gitleaks-allow (git y dir); 228 y 229, una orden sin *opciones
+    # (con USO_IGNORE solo, quitarlo de una sobrevivía); 230, la copia de
+    # candidatos reales con un bucle propio en vez de copiar_candidatos.
+    (226, en_fichero(ESCANEOS, '"/repo", "--redact", "--no-banner", "--ignore-gitleaks-allow",',
+                     '"/repo", "--redact", "--no-banner",'),
+     "gitleaks sin --ignore-gitleaks-allow en la orden: gitleaks_git"),
+    (227, en_fichero(ESCANEOS, '[modo, origen, "--redact", "--no-banner", "--ignore-gitleaks-allow",',
+                     '[modo, origen, "--redact", "--no-banner",'),
+     "gitleaks sin --ignore-gitleaks-allow en la orden: gitleaks"),
+    (228, en_fichero(ESCANEOS, 'f"/out/{informe}", *opciones]\n', 'f"/out/{informe}"]\n'),
+     "gitleaks sin *opciones en la orden: gitleaks_git"),
+    (229, en_fichero(ESCANEOS, 'f"/out/{informe}", *opciones],', 'f"/out/{informe}"],'),
+     "gitleaks sin *opciones en la orden: gitleaks"),
+    (230, en_fichero(ESCANEOS, '    copiados = copiar_candidatos(RAIZ, r.out.split("\\0"), candidatos)\n',
+                     '    copiados = []\n'
+                     '    for ruta in r.out.split("\\0"):\n'
+                     '        if ruta and not ruta.startswith("secrets/") and (RAIZ / ruta).is_file():\n'
+                     '            (candidatos / ruta).parent.mkdir(parents=True, exist_ok=True)\n'
+                     '            shutil.copyfile(RAIZ / ruta, candidatos / ruta)\n'
+                     '            copiados.append(ruta)\n'),
+     f"la copia de candidatos de b) no usa copiar_candidatos: {ESCANEOS}"),
 ]
 # El mutante cuyo motivo esperado sale como SIN CONCLUSION, no como motivo.
 MUTANTES_SIN_CONCLUSION = {93}
 # Los de K5, que dependen del control positivo de K5 (estático y de ejecución).
-MUTANTES_K5 = {*range(71, 76), *range(82, 217)}
+MUTANTES_K5 = {*range(71, 76), *range(82, 231)}
 # Los que se miden también con la autoprueba de la copia mutada de
 # ejecutar_ci.py; dependen del control de ejecución.
 MUTANTES_EJECUCION = {190, 191, 207, 208, 209, 214, 215, 216}
@@ -2421,8 +2654,8 @@ def bateria(arbol):
         for motivo in sin_conclusion:
             p(f"SIN CONCLUSION control: {motivo}")
     numeros = [n for n, _, _ in MUTANTES]
-    if numeros != list(range(1, 217)):
-        p(f"FALLA la lista de mutantes no es 1-216: {numeros}")
+    if numeros != list(range(1, 231)):
+        p(f"FALLA la lista de mutantes no es 1-230: {numeros}")
         mal = True
     control_k5 = control_k5_estatico(arbol) and control_k5_ejecucion(arbol)
     if not control_k5:

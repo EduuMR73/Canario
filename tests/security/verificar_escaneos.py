@@ -7,7 +7,10 @@ Qué prueba:
   b) gitleaks sobre el historial de Git y sobre lo que se podría commitear (lo
      seguido más lo nuevo no ignorado, sin secrets/), con el secreto
      enmascarado en la salida, y que en secrets/ Git solo sigue .gitkeep y
-     README.md;
+     README.md; los falsos positivos conocidos se ignoran por huella exacta
+     con .gitleaksignore, que tiene que ser una lista literal atada a commits,
+     a sha256 publicados o a una línea literal, y entra solo por
+     --gitleaks-ignore-path (nunca desde la copia de candidatos);
   c) pip-audit sobre requirements.txt (sin vulnerabilidades conocidas) y que
      sus hashes coinciden con los ficheros que publica PyPI;
   d) bandit sobre app/ (sin hallazgos de severidad media o alta y sin # nosec);
@@ -241,6 +244,104 @@ REGISTRO_NPM = "https://registry.npmjs.org/"
 DOCKERFILE_CONTROL = "FROM alpine:3.20\nRUN echo hola\n"
 SEGUIDOS_EN_SECRETS = ["secrets/.gitkeep", "secrets/README.md"]
 SBOM_API_CONTROL = ("fastapi", "0.143.0")
+
+# b), C3 (plan v3.1, §3.3): .gitleaksignore de la raíz. Los 16 hallazgos
+# generic-api-key del historial (gitleaks v8.30.1 local, 279 commits) son
+# falsos positivos leídos uno a uno: la palabra api seguida del digest sha256
+# de una imagen (las 14 consolas selladas de 053146a y la l.330 de
+# informe-pruebas, de eaae744) y una llamada sin literales (verificar_copias.py
+# en 4ce49e0, que ya no está en el árbol). En gitleaks v8.30.1
+# (detect/detect.go) una huella de 4 campos (commit:ruta:regla:línea) solo vale
+# en ese commit, y una de 3 (ruta:regla:línea) es global: vale en cualquier
+# commit y en el modo dir. Por eso las de 3 solo se escriben con el prefijo del
+# montaje del modo dir (/c/, que el modo git nunca da) y solo sobre lo que no
+# puede cambiar sin que b) lo vea: una consola con su sha256 publicado o la
+# línea 330 literal de informe-pruebas. Lista literal, escrita a mano: el
+# fichero tiene que ser exactamente esto, sin comentarios ni líneas vacías.
+FICHERO_IGNORE = ".gitleaksignore"
+IGNORE_GITLEAKS = (
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l2_1_salida.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l2_1_utf8.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l3_1_salida.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l3_1_utf8.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l3b_1_salida.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l3b_1_utf8.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l6_1_salida.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l6_1_utf8.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l7_1_salida.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l7_1_utf8.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l7_2_salida.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_l7_2_utf8.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_pico_1_salida.txt:generic-api-key:13\n"
+    "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_pico_1_utf8.txt:generic-api-key:13\n"
+    "eaae74463585272ca87a8053571cffe666a10e31:docs/informe-pruebas.md:generic-api-key:330\n"
+    "4ce49e0589768bbcaa29124a2157f29602be2a83:tests/security/verificar_copias.py:generic-api-key:1146\n"
+    "/c/docs/consolas-bloque1/canario_l2_1_salida.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l2_1_utf8.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l3_1_salida.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l3_1_utf8.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l3b_1_salida.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l3b_1_utf8.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l6_1_salida.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l6_1_utf8.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l7_1_salida.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l7_1_utf8.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l7_2_salida.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_l7_2_utf8.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_pico_1_salida.txt:generic-api-key:13\n"
+    "/c/docs/consolas-bloque1/canario_pico_1_utf8.txt:generic-api-key:13\n"
+    "/c/docs/informe-pruebas.md:generic-api-key:330\n"
+)
+# Forma de una entrada: 4 campos con un commit de 40 hex, o 3 campos.
+PATRON_HUELLA_4 = re.compile(r"[0-9a-f]{40}:[^:]+:[a-z0-9-]+:[0-9]+")
+PATRON_HUELLA_3 = re.compile(r"[^:]+:[a-z0-9-]+:[0-9]+")
+# Prefijo de las rutas en el modo dir: la copia de candidatos se monta en /c
+# (lista cerrada de escaneos v2, l.73: '/c/docs/informe-pruebas.md').
+PREFIJO_DIR = "/c/"
+# sha256 publicados de las consolas del bloque 1 (informe-pruebas, l.1371-1377;
+# la copia y el tee convertido son idénticos byte a byte). Tabla literal.
+SHA256_CONSOLAS = {
+    "l2_1": "e9d9b5a2bc27234e1097ba5ae6490cea68b45f828a2f3d9badf2f2598487c713",
+    "pico_1": "58c66bfe2937b7339e32a190df3e72572bac1d34d60bbaff4128a69ad8c2cb05",
+    "l3_1": "be9643770ffdc3ab7d2992f5d644deac7f05c205fe49c3be9c72cf310aa359d5",
+    "l3b_1": "d99e1194b6b4d626b5d72bf557f62d0854c2d5ae1ec2c9a9882279f0965d0888",
+    "l7_1": "873a6463f5bebac8878b6e35401f841266c60f76abac6146445f232711dd6a5b",
+    "l7_2": "f801a503c52a0ba132eeacdf54d1b2df142fb2ef21bac105afe6edf223528211",
+    "l6_1": "b28af454c653c55cf18a68ac0c4da0415dc12e3f6bf4dd4393d1926adddb10b4",
+}
+SHA256_RUTAS_CONSOLAS = {f"docs/consolas-bloque1/canario_{consola}_{tipo}.txt": sha
+                         for consola, sha in SHA256_CONSOLAS.items() for tipo in ("salida", "utf8")}
+# La línea 330 de informe-pruebas, literal (S1): informe-pruebas cambia en cada
+# errata, así que su huella de 3 campos no se ata al sha256 del fichero sino a
+# esta línea. Si cambia o se desplaza, la huella deja de casar o taparía otra
+# cosa, y b) da FALLA: es la única guardiana de esa huella. Va partida en dos
+# trozos a propósito: entera, la regla generic-api-key la encontraría también
+# en este fichero (la palabra api seguida de un digest) y los candidatos de b)
+# darían FALLA.
+RUTA_INFORME = "docs/informe-pruebas.md"
+LINEA_INFORME = 330
+TEXTO_LINEA_330 = ("     repeticion 1: imagenes de referencia, api "
+                   "sha256:74c1cbee7b2fb474348b67edaaac75599a845c297322e81b0e511fa0eec890e6 y caddy "
+                   "sha256:e7bf10a352168a760df9006f9e0318ae26681013bee23cbac21f02e92e786ad9")
+# Ruta propia del ignore dentro del contenedor (§3.3, punto 4): fuera de lo que
+# se escanea, de solo lectura, y pasada con --gitleaks-ignore-path.
+RUTA_IGNORE_CONTENEDOR = "/ignorar/gitleaksignore"
+# Lo que la copia de candidatos no lleva nunca. gitleaks v8.30.1 (cmd/root.go)
+# carga por su cuenta <origen>/.gitleaksignore y, si no hay --config ni
+# GITLEAKS_CONFIG ni GITLEAKS_CONFIG_TOML, <origen>/.gitleaks.toml como
+# configuración: un candidato podría taparse a sí mismo con una huella o con
+# un allowlist por ruta (lo primero lo mide un control de seccion_b). El ignore válido entra solo por --gitleaks-ignore-path, después de
+# compararlo con la lista literal.
+FUERA_DE_LA_COPIA = (".gitleaksignore", ".gitleaks.toml")
+# Controles de C3 en el modo dir: la huella exacta del token sintético en la
+# copia de control (config.py, línea 1, con el prefijo /c/).
+HUELLA_CONTROL = "/c/config.py:github-pat:1"
+# Comentario en línea con el que gitleaks salta un hallazgo de esa línea.
+# gitleaks v8.30.1 lo respeta salvo con --ignore-gitleaks-allow (cmd/root.go,
+# por defecto false): sin la opción, un candidato podría taparse a sí mismo
+# con él. Va partido para que este fichero no lo lleve entero.
+COMENTARIO_PERMITIR = "gitleaks" + ":allow"
+REGLA_GENERICA = "generic-api-key"
 
 # Postgres
 GOSU = "/usr/local/bin/gosu"
@@ -623,6 +724,19 @@ def token_sintetico():
     return "ghp_" + "".join(secrets.choice(alfabeto) for _ in range(36))
 
 
+def clave_generica_sintetica():
+    """Valor para la regla generic-api-key (control de C3), aleatorio en cada
+    ejecución y nunca impreso: una permutación de 20 símbolos distintos, así
+    que su entropía de Shannon es siempre log2(20) = 4,32 bits. Sin verificar
+    en la configuración de v8.30.1 (de memoria): el umbral de la regla es 3,5,
+    descarta los valores de solo letras y los que contienen una palabra de su
+    lista; por eso lleva cifras y letras sin vocales. Si la regla no lo
+    encuentra, el control falla y lo que depende de él queda SIN CONCLUSION."""
+    simbolos = list("0123456789QXZJVKWPGH")
+    secrets.SystemRandom().shuffle(simbolos)
+    return "".join(simbolos)
+
+
 def json_de(ruta):
     try:
         return json.loads(pathlib.Path(ruta).read_text(encoding="utf-8"))
@@ -744,13 +858,38 @@ def entorno_git():
     return entorno
 
 
-def gitleaks(modo, origen, informe, montaje_origen):
+def preparar_ignore(contenido, nombre):
+    """Copia de un ignore (bytes) en un directorio propio del temporal, para
+    montarla sola (§3.3, punto 4). Nunca se monta el fichero del checkout:
+    C1 tendría que cambiarle el modo."""
+    fichero = TEMPORAL / "ignores" / nombre / "gitleaksignore"
+    fichero.parent.mkdir(parents=True)
+    fichero.write_bytes(contenido)
+    return fichero
+
+
+def opciones_ignore(fichero):
+    """Montaje y opciones de gitleaks para un ignore: el fichero en solo
+    lectura, en RUTA_IGNORE_CONTENEDOR (fuera de lo que se escanea), y
+    --gitleaks-ignore-path a esa ruta. Sin fichero, nada. Es el único camino
+    por el que un ignore llega a gitleaks, igual en el modo git y en el dir."""
+    if fichero is None:
+        return [], []
+    # C1: modos del ignore que se monta.
+    fijar_modos([fichero])
+    return montaje(fichero, RUTA_IGNORE_CONTENEDOR), ["--gitleaks-ignore-path", RUTA_IGNORE_CONTENEDOR]
+
+
+def gitleaks(modo, origen, informe, montaje_origen, ignore=None):
     """gitleaks sin red, con el secreto enmascarado (--redact) y el informe en
-    JSON, escrito en el volumen de salida de gitleaks (D14)."""
+    JSON, escrito en el volumen de salida de gitleaks (D14). Con ignore, el
+    fichero se pasa por opciones_ignore."""
     volumen = NOMBRES["salida_gitleaks"]
-    r = herramienta(IMG_GITLEAKS, [modo, origen, "--redact", "--no-banner", "--report-format", "json",
-                                   "--report-path", f"/out/{informe}"],
-                    montajes=[montaje_origen, ["-v", f"{volumen}:/out"]])
+    montaje_ignore, opciones = opciones_ignore(ignore)
+    # --ignore-gitleaks-allow: el comentario COMENTARIO_PERMITIR no tapa nada.
+    r = herramienta(IMG_GITLEAKS, [modo, origen, "--redact", "--no-banner", "--ignore-gitleaks-allow",
+                                   "--report-format", "json", "--report-path", f"/out/{informe}", *opciones],
+                    montajes=[montaje_origen, ["-v", f"{volumen}:/out"], *([montaje_ignore] if montaje_ignore else [])])
     return r, json_volumen(volumen, informe)
 
 
@@ -822,9 +961,10 @@ def commits_con_diff(espejo):
     return n
 
 
-def crear_control_git(ctl, token):
+def crear_control_git(ctl, token, token_permitido):
     """Repositorio de control de 6 commits (plan v9): (1) config.py con el
-    token sintético, dos.txt y borrar.txt; (2) rama.txt en una rama; (3)
+    token sintético, permitido.py con otro token y el comentario
+    COMENTARIO_PERMITIR (C3), dos.txt y borrar.txt; (2) rama.txt en una rama; (3)
     dos.txt pierde una línea sin añadir nada; (4) git rm borrar.txt; (5) git mv
     puro; (6) merge --no-ff de la rama. gitleaks cuenta 3 (1, 2 y 3), la orden
     de commits_con_diff también y rev-list --all --count da 6."""
@@ -832,11 +972,12 @@ def crear_control_git(ctl, token):
         if git_control(*args, cwd=ctl).rc != 0:
             raise Parada("no se pudo crear el repositorio de control con git")
     escribir(ctl / "config.py", f'token = "{token}"\n')
+    escribir(ctl / "permitido.py", f'valor = "{token_permitido}"  # {COMENTARIO_PERMITIR}\n')
     escribir(ctl / "dos.txt", "uno\ndos\n")
     escribir(ctl / "borrar.txt", "borrar\n")
     git("init", "-q", "-b", "principal")
-    git("add", "config.py", "dos.txt", "borrar.txt")
-    git("commit", "-qm", "control 1: config.py, dos.txt y borrar.txt")
+    git("add", "config.py", "permitido.py", "dos.txt", "borrar.txt")
+    git("commit", "-qm", "control 1: config.py, permitido.py, dos.txt y borrar.txt")
     git("switch", "-q", "-c", "rama")
     escribir(ctl / "rama.txt", "rama\n")
     git("add", "rama.txt")
@@ -851,18 +992,21 @@ def crear_control_git(ctl, token):
     git("merge", "-q", "--no-ff", "-m", "control 6: merge --no-ff", "rama")
 
 
-def gitleaks_git(origen, nombre):
+def gitleaks_git(origen, nombre, ignore=None):
     """gitleaks git sobre el espejo de origen, montado de solo lectura y como
-    65534. Devuelve (resultado, informe, commits que tiene que contar gitleaks,
+    65534; con ignore, el fichero se pasa por opciones_ignore (en el modo git
+    solo se monta /repo/.git, así que no hay ningún /repo/.gitleaksignore).
+    Devuelve (resultado, informe, commits que tiene que contar gitleaks,
     commits del espejo)."""
     espejo, commits, total = espejo_git(origen, nombre)
     volumen = NOMBRES["salida_gitleaks"]
     informe = f"{nombre}.json"
+    montaje_ignore, opciones = opciones_ignore(ignore)
     orden = ["docker", "run", "--rm", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
              "--user", "65534:65534", "--network", "none", *GIT_SEGURO,
-             *montaje(espejo, "/repo/.git"), "-v", f"{volumen}:/out",
-             IMG_GITLEAKS, "git", "/repo", "--redact", "--no-banner", "--report-format", "json",
-             "--report-path", f"/out/{informe}"]
+             *montaje(espejo, "/repo/.git"), "-v", f"{volumen}:/out", *montaje_ignore,
+             IMG_GITLEAKS, "git", "/repo", "--redact", "--no-banner", "--ignore-gitleaks-allow",
+             "--report-format", "json", "--report-path", f"/out/{informe}", *opciones]
     # C1: modos del espejo que se escanea (el informe va al volumen de salida).
     fijar_modos([espejo])
     r = ejecutar(orden)
@@ -880,21 +1024,141 @@ def git_control(*args, cwd):
     return ejecutar(base + list(args), cwd=cwd, entorno=entorno_git())
 
 
+def copiar_candidatos(origen, rutas, destino):
+    """Copia a destino las rutas (relativas a origen) que existen como
+    fichero, salvo secrets/ (no se abre nada de ese directorio) y lo de
+    FUERA_DE_LA_COPIA en cualquier nivel. La usan los candidatos reales y el
+    control de C3, para que el control pruebe esta misma función. Devuelve
+    las rutas copiadas."""
+    copiados = []
+    for ruta in rutas:
+        if not ruta or ruta.startswith("secrets/") or ruta.split("/")[-1] in FUERA_DE_LA_COPIA:
+            continue
+        fichero = origen / ruta
+        if not fichero.is_file():  # borrado en el árbol de trabajo
+            continue
+        copia = destino / ruta
+        copia.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(fichero, copia)
+        copiados.append(ruta)
+    return copiados
+
+
+def fuera_de_la_copia(destino):
+    """Lo de FUERA_DE_LA_COPIA que haya en destino, en cualquier nivel."""
+    return sorted(c.relative_to(destino).as_posix() for c in destino.rglob("*") if c.name in FUERA_DE_LA_COPIA)
+
+
+def entradas_ignore(contenido):
+    """Las líneas de un .gitleaksignore (bytes), sin el salto final."""
+    lineas = contenido.decode("utf-8", "replace").split("\n")
+    return lineas[:-1] if lineas[-1:] == [""] else lineas
+
+
+def linea_literal_informe(fichero):
+    """True si la línea LINEA_INFORME de fichero es exactamente TEXTO_LINEA_330."""
+    try:
+        lineas = fichero.read_bytes().decode("utf-8").split("\n")
+    except (OSError, UnicodeDecodeError):
+        return False
+    return len(lineas) >= LINEA_INFORME and lineas[LINEA_INFORME - 1] == TEXTO_LINEA_330
+
+
+def consolas_selladas(candidatos):
+    """Las consolas de SHA256_RUTAS_CONSOLAS cuyo sha256 en la copia de
+    candidatos no es el publicado (o que no están)."""
+    malas = []
+    for ruta, sha in sorted(SHA256_RUTAS_CONSOLAS.items()):
+        fichero = candidatos / ruta
+        if not fichero.is_file() or hashlib.sha256(fichero.read_bytes()).hexdigest() != sha:
+            malas.append(ruta)
+    return malas
+
+
+def oraculos_ignore(contenido, candidatos):
+    """Oráculos de .gitleaksignore sobre la copia de candidatos (§3.3, punto
+    5): el contenido es la lista literal, solo hay entradas de 3 o de 4
+    campos, y cada huella de 3 campos lleva el prefijo del modo dir y apunta a
+    una consola con su sha256 publicado o a la línea 330 literal de
+    informe-pruebas. Que cada huella case con un hallazgo real y que con el
+    ignore no quede ninguno lo comprueban los escaneos de seccion_b."""
+    pasa(contenido == IGNORE_GITLEAKS.encode("utf-8"),
+         "b) .gitleaksignore es exactamente la lista literal (16 huellas de 4 campos y 15 de 3)")
+    entradas = entradas_ignore(contenido)
+    malformadas = [n for n, e in enumerate(entradas, 1)
+                   if not (PATRON_HUELLA_4.fullmatch(e) or PATRON_HUELLA_3.fullmatch(e))]
+    pasa(bool(entradas) and not malformadas,
+         "b) .gitleaksignore: solo entradas de 3 campos o de 4 con un commit de 40 hex")
+    if malformadas:
+        p(f"   lineas mal formadas: {malformadas!r}")
+    malas = consolas_selladas(candidatos)
+    pasa(not malas, "b) las 14 consolas de docs/consolas-bloque1 tienen el sha256 publicado en informe-pruebas")
+    if malas:
+        p(f"   {malas!r}")
+    # 3.ª vuelta de seguridad: la única guardiana de la huella de la l.330.
+    linea_ok = linea_literal_informe(candidatos / RUTA_INFORME)
+    pasa(linea_ok, "b) docs/informe-pruebas.md:330 es la linea literal que ata su huella")
+    sueltas = []
+    for entrada in entradas:
+        campos = entrada.split(":")
+        if len(campos) != 3:
+            continue
+        ruta, _, linea = campos
+        relativa = ruta[len(PREFIJO_DIR):] if ruta.startswith(PREFIJO_DIR) else None
+        if relativa in SHA256_RUTAS_CONSOLAS:
+            atada = relativa not in malas
+        elif relativa == RUTA_INFORME and linea == str(LINEA_INFORME):
+            atada = linea_ok
+        else:
+            atada = False
+        if not atada:
+            sueltas.append(ruta)
+    pasa(not sueltas, "b) cada huella de 3 campos lleva el prefijo /c/ y apunta a una consola con su sha256 "
+                      "publicado o a la linea 330 literal de informe-pruebas")
+    if sueltas:
+        p(f"   {sueltas!r}")
+
+
+def reglas_y_ficheros(rep):
+    """(RuleID, File) de cada hallazgo de un informe de gitleaks."""
+    return sorted((x.get("RuleID"), x.get("File")) for x in rep or [])
+
+
+def huellas(rep):
+    """Fingerprint de cada hallazgo de un informe de gitleaks."""
+    return sorted(str(x.get("Fingerprint")) for x in rep or [])
+
+
 def seccion_b():
     p("=== b) secretos en Git (gitleaks)")
     # Control: un repositorio temporal, fuera del proyecto, con un token
     # sintético commiteado. gitleaks debe encontrarlo en el historial y en el
     # directorio, y la salida no debe contener el token.
     token = token_sintetico()
+    # C3: otro token, en una línea con COMENTARIO_PERMITIR. Con
+    # --ignore-gitleaks-allow tiene que salir en los dos modos.
+    token_permitido = token_sintetico()
+    generica = clave_generica_sintetica()
     ctl = TEMPORAL / "control_git"
     ctl.mkdir()
-    crear_control_git(ctl, token)
+    crear_control_git(ctl, token, token_permitido)
     # Los informes de gitleaks van a un volumen con nombre como 65534 (D14),
     # no a un directorio del anfitrión.
     volumen_salida("salida_gitleaks")
-    r_ch, rep_ch, commits_ch, total_ch = gitleaks_git(ctl, "control_historial")
-    control_historial = r_ch.rc == 1 and bool(rep_ch) and rep_ch[0].get("RuleID") == REGLA_GITLEAKS
+    # C3: el .gitleaksignore real, copiado al temporal. Los controles pasan
+    # con él, por el mismo camino que los escaneos reales: así se ve que no
+    # tapa un token sintético (§3.3, punto 6). Si no existe, uno vacío: los
+    # escaneos siguen y los oráculos de abajo dan FALLA.
+    origen_ignore = RAIZ / FICHERO_IGNORE
+    contenido_ignore = origen_ignore.read_bytes() if origen_ignore.is_file() else b""
+    ignore_real = preparar_ignore(contenido_ignore, "real")
+    r_ch, rep_ch, commits_ch, total_ch = gitleaks_git(ctl, "control_historial", ignore_real)
+    hallazgos_ch = reglas_y_ficheros(rep_ch)
+    control_historial = r_ch.rc == 1 and (REGLA_GITLEAKS, "config.py") in hallazgos_ch
     pasa(control_historial, f"b) control: gitleaks git encuentra el token sintetico con la regla {REGLA_GITLEAKS}")
+    permitido_git = r_ch.rc == 1 and (REGLA_GITLEAKS, "permitido.py") in hallazgos_ch
+    pasa(permitido_git, "b) control: gitleaks git encuentra un token sintetico con el comentario de permitir "
+                        "(--ignore-gitleaks-allow)")
     # Control del oráculo de commits, con literales: en el repositorio de
     # control de 6 commits, gitleaks dice "3 commits scanned", la orden de
     # commits_con_diff da 3 y rev-list --all --count da 6. Si falla
@@ -907,21 +1171,76 @@ def seccion_b():
     else:
         sinc(f"b) control del oraculo de commits: gitleaks informa {escaneados_ch}, git log --numstat da "
              f"{commits_ch} y rev-list --all --count da {total_ch} (se esperan 3, 3 y 6)")
+    # Control del modo dir (C3, §3.3, punto 6): una fuente con el token
+    # sintético (sin palabra clave delante, para que solo lo vea github-pat),
+    # el token con COMENTARIO_PERMITIR, una clave genérica sintética y su
+    # propio .gitleaksignore, que tapa el token con su huella exacta. Se
+    # copia con copiar_candidatos, la misma función que los candidatos reales.
+    fuente = TEMPORAL / "control_candidato"
+    escribir(fuente / "config.py", f'valor = "{token}"\n')
+    escribir(fuente / "permitido.py", f'valor = "{token_permitido}"  # {COMENTARIO_PERMITIR}\n')
+    escribir(fuente / "generico.py", f'clave_api = "{generica}"\n')
+    escribir(fuente / FICHERO_IGNORE, HUELLA_CONTROL + "\n")
     copia = TEMPORAL / "control_dir"
     copia.mkdir()
-    shutil.copyfile(ctl / "config.py", copia / "config.py")
+    copiar_candidatos(fuente, ["config.py", "permitido.py", "generico.py", FICHERO_IGNORE], copia)
     # C1: modos de la copia de control (el informe va al volumen de salida).
     fijar_modos([copia])
-    r_cd, rep_cd = gitleaks("dir", "/c", "control_dir.json", montaje(copia, "/c"))
-    control_dir = r_cd.rc == 1 and bool(rep_cd) and rep_cd[0].get("RuleID") == REGLA_GITLEAKS
+    # Con el ignore real: salen los dos tokens y la clave genérica.
+    r_cd, rep_cd = gitleaks("dir", "/c", "control_dir.json", montaje(copia, "/c"), ignore_real)
+    hallazgos_cd = reglas_y_ficheros(rep_cd)
+    control_dir = r_cd.rc == 1 and (REGLA_GITLEAKS, "/c/config.py") in hallazgos_cd
     pasa(control_dir, f"b) control: gitleaks dir encuentra el token sintetico con la regla {REGLA_GITLEAKS}")
-    textos = r_ch.todo + r_cd.todo + json.dumps(rep_ch) + json.dumps(rep_cd)
+    permitido_dir = r_cd.rc == 1 and (REGLA_GITLEAKS, "/c/permitido.py") in hallazgos_cd
+    pasa(permitido_dir, "b) control: gitleaks dir encuentra un token sintetico con el comentario de permitir "
+                        "(--ignore-gitleaks-allow)")
+    # Lo que tiene que quedar cuando solo se tapa el token de config.py.
+    sin_el_token = sorted([(REGLA_GENERICA, "/c/generico.py"), (REGLA_GITLEAKS, "/c/permitido.py")])
+    # Control del mecanismo: la huella del candidato, pasada por
+    # --gitleaks-ignore-path, tapa el token y nada más. Prueba que el camino
+    # del ignore funciona con huellas del modo dir con el prefijo /c/, y que
+    # esa huella habría tapado el token si el .gitleaksignore del candidato
+    # hubiera llegado a la copia.
+    ignore_control = preparar_ignore((HUELLA_CONTROL + "\n").encode("utf-8"), "control")
+    r_cm, rep_cm = gitleaks("dir", "/c", "control_mecanismo.json", montaje(copia, "/c"), ignore_control)
+    control_mecanismo = r_cm.rc == 1 and reglas_y_ficheros(rep_cm) == sin_el_token
+    pasa(control_mecanismo, f"b) control: por --gitleaks-ignore-path, la huella {HUELLA_CONTROL} tapa el token "
+                            "sintetico y solo ese hallazgo")
+    # Control de por qué la copia excluye .gitleaksignore: gitleaks dir lo
+    # carga por su cuenta desde la raíz de lo que escanea. La fuente, que sí
+    # lo lleva, escaneada sin --gitleaks-ignore-path, tapa el token.
+    # C1: modos de la fuente de control (el informe va al volumen de salida).
+    fijar_modos([fuente])
+    r_ca, rep_ca = gitleaks("dir", "/c", "control_autocarga.json", montaje(fuente, "/c"))
+    control_autocarga = r_ca.rc == 1 and reglas_y_ficheros(rep_ca) == sin_el_token
+    pasa(control_autocarga, "b) control: gitleaks dir carga por su cuenta el .gitleaksignore de lo que escanea: "
+                            "en una fuente que lo lleva, tapa el token sintetico")
+    negativo("b) un candidato con su propio .gitleaksignore no se tapa: la copia no lo lleva y el token sigue saliendo",
+             control_dir and fuera_de_la_copia(copia) == [] and (fuente / FICHERO_IGNORE).is_file(),
+             control_mecanismo and control_autocarga)
+    negativo(f"b) con el .gitleaksignore real, por el mismo camino, una huella ajena no tapa un {REGLA_GENERICA} "
+             "sintetico", r_cd.rc == 1 and (REGLA_GENERICA, "/c/generico.py") in hallazgos_cd, control_mecanismo,
+             f"rc={r_cd.rc} hallazgos={hallazgos_cd}")
+    informes_control = (rep_ch or []) + (rep_cd or []) + (rep_cm or []) + (rep_ca or [])
+    textos = r_ch.todo + r_cd.todo + r_cm.todo + r_ca.todo + json.dumps(informes_control)
     negativo("b) --redact: el token no aparece en la salida ni en los informes (Secret y Match = REDACTED)",
-             token not in textos and all(x.get("Secret") == "REDACTED" for x in (rep_ch or []) + (rep_cd or [])),
-             control_historial and control_dir)
+             token not in textos and token_permitido not in textos and generica not in textos
+             and all(x.get("Secret") == "REDACTED" for x in informes_control),
+             control_historial and control_dir and control_mecanismo and permitido_git and permitido_dir)
 
-    # Historial real: un espejo propio del repositorio, en solo lectura.
-    r, rep, commits, total = gitleaks_git(RAIZ, "historial")
+    # Historial real: un espejo propio del repositorio, en solo lectura. Primero
+    # sin el ignore: cada huella de 4 campos tiene que casar con un hallazgo
+    # real, y no puede haber otros (§3.3, punto 5). Es además el control del
+    # escaneo con el ignore: ve los hallazgos que el ignore tiene que tapar.
+    r_sin, rep_sin, commits_sin, _ = gitleaks_git(RAIZ, "historial_sin_ignore")
+    cobertura_sin = control_commits and re.findall(r"(\d+) commits scanned", r_sin.todo) == [str(commits_sin)]
+    # Las huellas esperadas salen de la lista literal, no del fichero que se prueba.
+    huellas_4 = sorted(e for e in entradas_ignore(IGNORE_GITLEAKS.encode("utf-8")) if e.count(":") == 3)
+    huellas_git = huellas(rep_sin)
+    negativo("b) historial sin el ignore: los hallazgos son exactamente las huellas de 4 campos de .gitleaksignore",
+             r_sin.rc == 1 and huellas_git == huellas_4, control_historial and cobertura_sin and permitido_git,
+             f"sobran={sorted(set(huellas_git) - set(huellas_4))} faltan={sorted(set(huellas_4) - set(huellas_git))}")
+    r, rep, commits, total = gitleaks_git(RAIZ, "historial", ignore_real)
     # Oráculo de cobertura: gitleaks tiene que decir que escaneó los commits
     # con diff del espejo (commits_con_diff). Si dice otra cosa (o nada),
     # "ningún hallazgo" no prueba nada: SIN CONCLUSION, nunca PASA.
@@ -933,34 +1252,38 @@ def seccion_b():
         sinc(f"b) gitleaks no informa los {commits} commits con diff del espejo (informa {escaneados})")
     else:
         pasa(True, f"b) gitleaks escanea los {commits} commits con diff del espejo, de {total} (git log --numstat)")
-    negativo("b) historial de Git: ningun hallazgo", r.rc == 0 and rep == [], control_historial and cobertura,
+    negativo("b) historial de Git: ningun hallazgo", r.rc == 0 and rep == [],
+             control_historial and cobertura and control_mecanismo and permitido_git,
              f"rc={r.rc} reglas={[x.get('RuleID') for x in rep or []]} ficheros={[x.get('File') for x in rep or []]}")
 
     # Candidatos a commit: lo seguido y lo nuevo no ignorado, copiado a un
-    # directorio temporal SIN secrets/ (no se abre nada de ese directorio).
+    # directorio temporal SIN secrets/ (no se abre nada de ese directorio) y
+    # sin FUERA_DE_LA_COPIA.
     r = ejecutar(["git", "ls-files", "-co", "--exclude-standard", "-z"], cwd=RAIZ)
     if r.rc != 0:
         raise Parada("git ls-files falla")
     candidatos = TEMPORAL / "candidatos"
-    copiados = []
-    for ruta in r.out.split("\0"):
-        if not ruta or ruta.startswith("secrets/"):
-            continue
-        origen = RAIZ / ruta
-        if not origen.is_file():  # borrado en el árbol de trabajo
-            continue
-        destino = candidatos / ruta
-        destino.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(origen, destino)
-        copiados.append(ruta)
+    copiados = copiar_candidatos(RAIZ, r.out.split("\0"), candidatos)
     en_secrets = [c.relative_to(candidatos).as_posix() for c in candidatos.rglob("*")
                   if c.relative_to(candidatos).as_posix().startswith("secrets")]
     pasa(copiados and not en_secrets, f"b) copia de candidatos: {len(copiados)} ficheros, ninguno bajo secrets/ {en_secrets if en_secrets else ''}".strip())
+    fuera = fuera_de_la_copia(candidatos)
+    pasa(not fuera,
+         f"b) la copia de candidatos no lleva .gitleaksignore ni .gitleaks.toml {fuera if fuera else ''}".strip())
+    oraculos_ignore(contenido_ignore, candidatos)
     # C1: modos de la copia de candidatos (el informe va al volumen de salida).
     fijar_modos([candidatos])
-    r, rep = gitleaks("dir", "/c", "candidatos.json", montaje(candidatos, "/c"))
+    # Sin el ignore: cada huella de 3 campos casa con un hallazgo real, y no
+    # hay otros. Es además el control del escaneo con el ignore.
+    r_sin, rep_sin = gitleaks("dir", "/c", "candidatos_sin_ignore.json", montaje(candidatos, "/c"))
+    huellas_3 = sorted(e for e in entradas_ignore(IGNORE_GITLEAKS.encode("utf-8")) if e.count(":") == 2)
+    huellas_dir = huellas(rep_sin)
+    negativo("b) candidatos sin el ignore: los hallazgos son exactamente las huellas de 3 campos de .gitleaksignore",
+             r_sin.rc == 1 and huellas_dir == huellas_3, control_dir and permitido_dir,
+             f"sobran={sorted(set(huellas_dir) - set(huellas_3))} faltan={sorted(set(huellas_3) - set(huellas_dir))}")
+    r, rep = gitleaks("dir", "/c", "candidatos.json", montaje(candidatos, "/c"), ignore_real)
     negativo("b) candidatos a commit (seguidos y nuevos no ignorados, sin secrets/): ningun hallazgo",
-             r.rc == 0 and rep == [], control_dir,
+             r.rc == 0 and rep == [], control_dir and control_mecanismo and permitido_dir,
              f"rc={r.rc} reglas={[x.get('RuleID') for x in rep or []]} ficheros={[x.get('File') for x in rep or []]}")
 
     # secrets/: Git solo sigue los dos ficheros públicos y nada más es candidato.

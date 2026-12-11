@@ -1298,13 +1298,18 @@ def seccion_h():
     r = correr("base", sv, bd=IDS["bd"], temporal=temporal_base)
     ficheros = [f for f in temporal_base.rglob("*") if f.is_file()]
     control_t = r.rc == 0 and len(ficheros) >= 1 and all(f.stat().st_size > 0 for f in ficheros)
-    api = f"{PROYECTO}_api3"
-    crear_api_falsa(api)
-    escribir_log(api, [EV_REDACCION, EV_NO_VERAZ, EV_MARCADO])
+    # C3 (plan v3.1, §3.3): la variable del contenedor no se llama api.
+    # gitleaks (regla generic-api-key) leía como una clave el nombre de la
+    # variable pasado a api= seguido del argumento cursor= de esta llamada
+    # (hallazgo de 4ce49e0, l.1146 de entonces). Era un falso positivo, y se
+    # quita en la causa (el nombre) en vez de ignorarlo.
+    contenedor_ev = f"{PROYECTO}_api3"
+    crear_api_falsa(contenedor_ev)
+    escribir_log(contenedor_ev, [EV_REDACCION, EV_NO_VERAZ, EV_MARCADO])
     temporal_ev = TEMPORAL / "tmp_eventos"
     temporal_ev.mkdir()
     sv_ev = ServidorB2()
-    r2 = correr("eventos", sv_ev, api=api, cursor=TEMPORAL / "cursor3.txt", temporal=temporal_ev)
+    r2 = correr("eventos", sv_ev, api=contenedor_ev, cursor=TEMPORAL / "cursor3.txt", temporal=temporal_ev)
     ficheros_ev = [f for f in temporal_ev.rglob("*") if f.is_file()]
     control_e = r2.rc == 0 and len(ficheros_ev) >= 1
     if sv_ev.subidas:
