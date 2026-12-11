@@ -8,14 +8,19 @@ tras los COPY del contexto de las imágenes, y las dos invocaciones de ruff
 sin huecos ni solapes, y las líneas MEDIDA de las baterías: nombre y claves
 de las listas de ejecutar_ci.py y copias iguales de sus funciones, y C3:
 .gitleaksignore como lista literal con sus huellas atadas, y cómo lo usa b) de
-verificar_escaneos.py). Después aplica 230 mutantes, cada uno sobre una
-copia en memoria, y exige que salga
+verificar_escaneos.py, y la auditoría de dependencias: solo por
+ejecutar_ci.py, con C1 y en modo hostil, y literales_dependencias.py solo con
+constantes literales). Después aplica 237 mutantes, cada
+uno sobre una copia en memoria, y exige que salga
 su motivo literal entre los motivos (o entre los SIN CONCLUSION, en el
 mutante de la firma) (plan del CI, v3 §5.1 a v9, y oleada 1). Los de ejecución (MUTANTES_EJECUCION) se miden con
 la autoprueba de la copia mutada de ejecutar_ci.py, lanzada en un subproceso;
 entre ellos, 207 a 209 y 214 a 216 rompen la forma cerrada de las líneas
 MEDIDA o sus funciones (plan v3.1, §3.1, C2a). 217 a 230 son los de
-gitleaks (plan v3.1, §3.3, C3, con las condiciones de seguridad y QA).
+gitleaks (plan v3.1, §3.3, C3, con las condiciones de seguridad y QA). 231 a
+237 son los de la auditoría de dependencias (plan de dependencias v3, §3, C5,
+commit 1, con las condiciones de seguridad y QA); 234 y 235 se miden con la
+autoprueba de la copia mutada de auditar_dependencias.py, sin Docker ni red.
 Además, 6 casos de YAML fuera del subconjunto que se admite tienen que dar SIN
 CONCLUSION.
 
@@ -96,11 +101,15 @@ RUTAS_RUFF = ("app", "tests", "scripts")
 RUTAS_DEUDA_RUFF = ("tests/estres", "tests/produccion")
 LINEA_TOKEN = "GH_TOKEN: ${{ github.token }}"
 
-# Los 18 ficheros con llamadas a fijar_modos: una justo antes de cada
-# montaje, así que puede haber varias por fichero (v6 §4, v8 enmienda E).
+# Los 19 ficheros con llamadas a fijar_modos: una justo antes de cada
+# montaje, así que puede haber varias por fichero (v6 §4, v8 enmienda E). El
+# 19.º es la auditoría de dependencias (C5, commit 1), que monta lo que
+# audita en contenedores de nobody.
 OBLIGADOS_C1 = {f"tests/security/verificar_{b}.py": b for b in BATERIAS}
 OBLIGADOS_C1["tests/funcionales/lanzar.py"] = "funcionales"
 OBLIGADOS_C1["tests/security/ejecutar_ci.py"] = "ruff"
+AUDITAR = "tests/security/auditar_dependencias.py"
+OBLIGADOS_C1[AUDITAR] = "auditoria"
 # K6: por fichero, el primer argumento (el árbol) de cada llamada a
 # fijar_modos, en el orden del fichero (línea y columna), tal como lo da
 # ast.unparse. Literales escritos a mano (plan v8); C8a desactiva exactamente
@@ -210,6 +219,11 @@ TABLA_C1 = {
     "tests/security/ejecutar_ci.py": [
         "[RAIZ / 'app', RAIZ / 'tests', RAIZ / 'scripts', RAIZ / 'ruff.toml']",
     ],
+    "tests/security/auditar_dependencias.py": [
+        ("[guion.parent, control, RAIZ / 'requirements.txt', RAIZ / 'tests' / 'security' / 'requisitos_escaneos.txt', "
+         "RAIZ / 'tests' / 'funcionales' / 'requisitos.txt']"),
+        "[directorio]",
+    ],
 }
 # K6 (plan v8, decisión 5): llamadas de los ficheros reales con IfExp o
 # Starred, que tienen que pasar la gramática cerrada (control del mutante 79).
@@ -247,8 +261,11 @@ AYUDANTES = ("pasa", "sinc", "falla", "negativo", "caso", "p", "solo_terminal")
 _FIRMAS_BATERIA = {"p": ("texto",), "pasa": ("cond", "texto"), "sinc": ("texto",),
                    "negativo": ("nombre", "cond", "control_ok", "detalle")}
 FIRMAS_K5 = {
+    "tests/security/auditar_dependencias.py": _FIRMAS_BATERIA,
     "tests/security/ejecutar_ci.py": {"p": ("texto",), "caso": ("cond", "texto"),
                                       "negativo": ("cond", "control", "texto")},
+    # Solo constantes: ningún ayudante que imprima.
+    "tests/security/literales_dependencias.py": {},
     "tests/security/modos_montaje.py": {"p": ("texto",), "caso": ("cond", "texto"),
                                         "negativo": ("cond", "control", "texto")},
     "tests/security/verificar_arranque.py": _FIRMAS_BATERIA,
@@ -643,6 +660,12 @@ def _reglas_run(run, motivos):
             motivos.append(f"bateria sin filtro: {bateria}")
     if "tests/funcionales/lanzar.py" in run:
         motivos.append("lanzador sin filtro: tests/funcionales/lanzar.py")
+    # C5 de dependencias, commit 1: la auditoría solo entra por
+    # ejecutar_ci.py auditoria pip|npm, que filtra el log. Lanzada a mano en un
+    # run, sus líneas sangradas (los avisos y los paquetes) irían al log
+    # público sin filtro.
+    if "auditar_dependencias.py" in run:
+        motivos.append("auditoria sin filtro: auditar_dependencias.py")
     for expresion in _expresiones(run):
         if "github.event" in expresion:
             motivos.append("expresion prohibida en run: github.event")
@@ -1472,9 +1495,11 @@ def _reglas_codigo(arbol, motivos, sin_conclusion):
                         if c.args and isinstance(c.args[0], ast.Constant) and c.args[0].value == 0o077]
     if not hostil or not umask or not _llamadas(hostil, "cerrar_checkout") or not _llamadas(hostil, "evaluar_precontrol"):
         motivos.append("modo hostil ausente")
-    for suborden in ("suborden_pila", "suborden_ruff", "suborden_vitest", "suborden_c5"):
+    for suborden in ("suborden_pila", "suborden_ruff", "suborden_vitest", "suborden_c5", "suborden_auditoria"):
         if suborden not in funciones or not _llamadas(funciones[suborden], "modo_hostil"):
+            # El motivo general y el que nombra la suborden (mutante 233).
             motivos.append("modo hostil ausente")
+            motivos.append(f"modo hostil ausente: {suborden}")
     _reglas_ruff(funciones.get("suborden_ruff"), motivos)
     # C5: suborden_c5 usa el resultado del control temporal antes de informar
     # de las imágenes. Por forma, no basta con que la llamada exista: un if
@@ -1867,7 +1892,44 @@ def revisar(arbol):
     _reglas_codigo(arbol, motivos, sin_conclusion)
     _reglas_medida(arbol, motivos, sin_conclusion)
     _reglas_gitleaks(arbol, motivos)
+    _reglas_literales(arbol, motivos)
     return motivos, sin_conclusion
+
+
+# C5 de dependencias, commit 1: literales_dependencias.py lo cargan por ruta,
+# y lo ejecutan, verificar_escaneos.py y auditar_dependencias.py. Solo puede
+# tener su docstring y asignaciones NOMBRE = literal (ast.literal_eval): una
+# llamada, un import o una función ahí se ejecutaría en las dos baterías sin
+# que lo viera nadie, y un valor calculado dejaría de ser un oráculo literal.
+LITERALES = "tests/security/literales_dependencias.py"
+PATRON_CONSTANTE = re.compile(r"[A-Z][A-Z0-9_]*")
+
+
+def _reglas_literales(arbol, motivos):
+    if LITERALES not in arbol:
+        motivos.append(f"falta {LITERALES}")
+        return
+    try:
+        modulo = ast.parse(arbol[LITERALES].decode("utf-8"))
+    except (SyntaxError, UnicodeDecodeError):
+        motivos.append(f"{LITERALES} no se puede analizar")
+        return
+    for indice, nodo in enumerate(modulo.body):
+        if (indice == 0 and isinstance(nodo, ast.Expr) and isinstance(nodo.value, ast.Constant)
+                and isinstance(nodo.value.value, str)):
+            continue
+        nombre = type(nodo).__name__
+        literal = False
+        if (isinstance(nodo, ast.Assign) and len(nodo.targets) == 1 and isinstance(nodo.targets[0], ast.Name)
+                and PATRON_CONSTANTE.fullmatch(nodo.targets[0].id)):
+            nombre = nodo.targets[0].id
+            try:
+                ast.literal_eval(nodo.value)
+                literal = True
+            except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+                literal = False
+        if not literal:
+            motivos.append(f"{LITERALES} con algo distinto de una constante literal: {nombre}")
 
 
 # ---------------------------------------------------------------------------
@@ -2481,14 +2543,49 @@ MUTANTES = [
                      '            shutil.copyfile(RAIZ / ruta, candidatos / ruta)\n'
                      '            copiados.append(ruta)\n'),
      f"la copia de candidatos de b) no usa copiar_candidatos: {ESCANEOS}"),
+    # Plan de dependencias v3, §3 (C5, commit 1), auditoría de dependencias.
+    # 231, auditar_dependencias.py lanzado en un run sin ejecutar_ci.py (sin
+    # filtro); 232, su primera llamada a fijar_modos comentada (C1); 233,
+    # suborden_auditoria sin el modo hostil.
+    (231, _run_ruff("python3 tests/security/auditar_dependencias.py pip"),
+     "auditoria sin filtro: auditar_dependencias.py"),
+    (232, c1(AUDITAR, "menos"), "C1 ausente o duplicado: auditoria"),
+    (233, en_fichero(EJECUTAR_CI, '    modo_hostil(RAIZ, temporal)\n    p(f"=== {nombre} [UTC {hora_utc()}]")\n',
+                     '    p(f"=== {nombre} [UTC {hora_utc()}]")\n'),
+     "modo hostil ausente: suborden_auditoria"),
+    # Condiciones de seguridad y QA sobre el commit 1. 234 y 235 se miden con
+    # la autoprueba de la copia mutada de auditar_dependencias.py
+    # (MUTANTES_AUDITORIA): 234, pip-audit con un aviso deja de dar FALLA; 235,
+    # npm audit ignora los avisos low. 236 y 237, literales_dependencias.py con
+    # un valor calculado o con un import.
+    (234, en_fichero(AUDITAR, "    if avisos:\n        afectadas", "    if avisos and False:\n        afectadas"),
+     "FALLA a) control: pip-audit con un aviso da FALLA con su identificador en una linea sangrada"),
+    (235, en_fichero(AUDITAR, '    if avisos is None:\n        return "SIN CONCLUSION", "informe de npm audit con una forma '
+                              'desconocida", []\n',
+                     '    if avisos is None:\n        return "SIN CONCLUSION", "informe de npm audit con una forma '
+                     'desconocida", []\n    avisos = {k: v for k, v in avisos.items() if v["severity"] != "low"}\n'),
+     "FALLA a) un aviso low con arreglo da FALLA (ninguna severidad se ignora)"),
+    (236, nuevo_al_final(LITERALES, "\nDIAS_ESPERA = int('14')\n"),
+     f"{LITERALES} con algo distinto de una constante literal: DIAS_ESPERA"),
+    (237, nuevo_al_final(LITERALES, "\nimport os\n"),
+     f"{LITERALES} con algo distinto de una constante literal: Import"),
 ]
 # El mutante cuyo motivo esperado sale como SIN CONCLUSION, no como motivo.
 MUTANTES_SIN_CONCLUSION = {93}
 # Los de K5, que dependen del control positivo de K5 (estático y de ejecución).
-MUTANTES_K5 = {*range(71, 76), *range(82, 231)}
+MUTANTES_K5 = {*range(71, 76), *range(82, 238)}
 # Los que se miden también con la autoprueba de la copia mutada de
 # ejecutar_ci.py; dependen del control de ejecución.
 MUTANTES_EJECUCION = {190, 191, 207, 208, 209, 214, 215, 216}
+# Los que se miden con la autoprueba de la copia mutada de
+# auditar_dependencias.py; dependen del control de la auditoría.
+MUTANTES_AUDITORIA = {234, 235}
+# Control de la auditoría: su autoprueba real tiene que dar OK y contener
+# estas líneas, las de los casos que rompen los mutantes 234 y 235.
+LINEAS_CONTROL_AUDITORIA = (
+    "PASA  a) control: pip-audit con un aviso da FALLA con su identificador en una linea sangrada",
+    "PASA  a) un aviso low con arreglo da FALLA (ninguna severidad se ignora)",
+)
 # Control de ejecución: la autoprueba real tiene que dar OK y contener estas
 # líneas, las de los casos que los mutantes de ejecución tienen que romper.
 LINEAS_CONTROL_EJECUCION = (
@@ -2613,6 +2710,37 @@ def autoprueba_de(arbol):
     return r.returncode, r.stdout.decode("utf-8", "replace").splitlines()
 
 
+def autoprueba_auditoria_de(arbol):
+    """La autoprueba de la copia de auditar_dependencias.py del árbol, sin
+    Docker ni red, en un subproceso con -I y en un temporal con sus dos
+    módulos al lado (los carga desde su propia ruta). Devuelve (código,
+    líneas). Nunca se imprime la salida. Deja auditoria_autoprueba.txt en el
+    directorio temporal del sistema, como cualquier ejecución de la
+    autoprueba."""
+    with tempfile.TemporaryDirectory() as temporal:
+        base = pathlib.Path(temporal)
+        for ruta in (AUDITAR, LITERALES, MODOS):
+            (base / ruta.rsplit("/", 1)[1]).write_bytes(arbol[ruta])
+        r = subprocess.run([sys.executable, "-I", str(base / "auditar_dependencias.py"), "autoprueba"], cwd=base,
+                           capture_output=True, timeout=600, check=False)
+    return r.returncode, r.stdout.decode("utf-8", "replace").splitlines()
+
+
+def control_auditoria(arbol):
+    """Control de los mutantes 234 y 235: la autoprueba real de la auditoría
+    da OK y contiene los casos que esos mutantes rompen."""
+    try:
+        codigo, lineas = autoprueba_auditoria_de(arbol)
+    except Exception:  # noqa: BLE001
+        # Cualquier fallo del propio control: SIN CONCLUSION, no un PASA.
+        codigo, lineas = None, []
+    ok = (codigo == 0 and lineas[-1:] == ["RESULTADO GLOBAL: OK"]
+          and all(linea in lineas for linea in LINEAS_CONTROL_AUDITORIA))
+    p(("PASA  " if ok else "SIN CONCLUSION ") + "control de la auditoria: la autoprueba real de auditar_dependencias "
+      "da OK con su caso de pip-audit y el de un aviso low")
+    return ok
+
+
 def guarda_publicada(arbol):
     """S2: lo que publica publicar_bateria de la copia de ejecutar_ci.py del
     árbol con el token sintético en la línea 1. El módulo se ejecuta solo
@@ -2654,8 +2782,8 @@ def bateria(arbol):
         for motivo in sin_conclusion:
             p(f"SIN CONCLUSION control: {motivo}")
     numeros = [n for n, _, _ in MUTANTES]
-    if numeros != list(range(1, 231)):
-        p(f"FALLA la lista de mutantes no es 1-230: {numeros}")
+    if numeros != list(range(1, 238)):
+        p(f"FALLA la lista de mutantes no es 1-237: {numeros}")
         mal = True
     control_k5 = control_k5_estatico(arbol) and control_k5_ejecucion(arbol)
     if not control_k5:
@@ -2674,9 +2802,12 @@ def bateria(arbol):
     control_ej = control_ejecucion(arbol)
     if not control_ej:
         mal = True
+    control_aud = control_auditoria(arbol)
+    if not control_aud:
+        mal = True
     for n, aplicar, esperado in MUTANTES:
         if (not control or (n == 79 and not control_k6) or (n in MUTANTES_K5 and not control_k5)
-                or (n in MUTANTES_EJECUCION and not control_ej)):
+                or (n in MUTANTES_EJECUCION and not control_ej) or (n in MUTANTES_AUDITORIA and not control_aud)):
             # mal ya es True: lo marcó el control que falló.
             p(f"SIN CONCLUSION mutante {n}: el control positivo fallo")
             continue
@@ -2705,6 +2836,16 @@ def bateria(arbol):
                 p(f"FALLA mutante {n}: la guarda no publica {LINEA_TOKEN_GUARDA!r} o el token sale")
                 mal = True
                 continue
+        if n in MUTANTES_AUDITORIA:
+            try:
+                _, lineas_m = autoprueba_auditoria_de(copia)
+            except Exception as error:  # noqa: BLE001
+                p(f"SIN CONCLUSION mutante {n}: la copia mutada no se pudo ejecutar ({type(error).__name__})")
+                mal = True
+                continue
+            # Como en los de ejecución: sus motivos son las líneas FALLA y SIN
+            # CONCLUSION de la autoprueba de la copia mutada.
+            motivos_m = motivos_m + [linea for linea in lineas_m if linea.startswith(("FALLA ", "SIN CONCLUSION"))]
         if n in MUTANTES_SIN_CONCLUSION:
             # Su resultado esperado es justamente un SIN CONCLUSION literal, y
             # solo ese: otro SIN CONCLUSION o un motivo de más lo enmascararían.

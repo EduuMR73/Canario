@@ -13,6 +13,10 @@ Subórdenes:
     vitest              las pruebas unitarias de la SPA, sin red
     c5                  C5: los modos de los COPY del contexto en las imágenes
                         de la API y del proxy, con su control temporal
+    auditoria pip|npm   tests/security/auditar_dependencias.py: pip-audit o
+                        npm audit (C5 de dependencias, commit 1), con la
+                        salida a un fichero y el log filtrado, como una
+                        batería, en modo hostil y sin pila ni secretos
     diagnostico         solo las precondiciones del runner
     comprobar <fichero> <codigo> [--vitest]
                         el comprobador de resultado sobre una salida guardada
@@ -281,7 +285,11 @@ ESPERADO_PRECONTROL = {"umask": "0077", "checkout": "700", "app/cripto.py": "600
 # runner no puede aparecer.
 PATRON_LINEA_C1 = re.compile(r"C1: ([0-9]+) entradas comprobadas")
 LINEA_C1_WINDOWS = "C1: Windows, los modos los fija Docker Desktop (sin comprobar)"
-OBLIGADOS_C1 = (*BATERIAS, "funcionales", "ruff")
+# Auditoría de dependencias (C5, commit 1): una suborden por lenguaje, que
+# lanza tests/security/auditar_dependencias.py con ese modo. Monta lo que
+# audita en contenedores de nobody, así que también exige la línea C1.
+MODOS_AUDITORIA = ("pip", "npm")
+OBLIGADOS_C1 = (*BATERIAS, "funcionales", "ruff", *(f"auditoria {modo}" for modo in MODOS_AUDITORIA))
 
 # C8a (v7 §3, W1): marcador literal por batería del motivo de permisos. Se
 # fijan con la lectura de la rama de C8a, con la batería ya verde con C1; hasta
@@ -911,6 +919,27 @@ def suborden_pila(nombre, guion):
     p(f"=== fin de {nombre} [UTC {hora_utc()}]")
     disco_y_memoria()
     return publicar_y_comprobar(nombre, codigo, datos, marcas, formas)
+
+
+def suborden_auditoria(modo):
+    """auditoria pip|npm: tests/security/auditar_dependencias.py con la salida
+    a un fichero y el log filtrado, igual que una batería: al log solo pasan
+    las líneas de la lista blanca, así que los identificadores de los avisos y
+    los paquetes, que la auditoría escribe sangrados, no se publican. Sin pila
+    ni secretos: no los necesita, así que no se generan y el detector exacto va
+    vacío, como en ruff. En modo hostil, por lo mismo que las baterías: lo que
+    se monta lo lee nobody y C1 tiene que fijarlo."""
+    comprobar_runner(os.environ)
+    diagnostico(RAIZ)
+    nombre = f"auditoria {modo}"
+    temporal = temporal_del_runner(f"auditoria_{modo}")
+    modo_hostil(RAIZ, temporal)
+    p(f"=== {nombre} [UTC {hora_utc()}]")
+    codigo, datos, marcas = ejecutar_a_fichero(
+        [sys.executable, "-I", str(RAIZ / "tests" / "security" / "auditar_dependencias.py"), modo],
+        temporal / f"auditoria_{modo}.salida", RAIZ)
+    p(f"=== fin de {nombre} [UTC {hora_utc()}]")
+    return publicar_y_comprobar(nombre, codigo, datos, marcas, frozenset())
 
 
 def suborden_ruff():
@@ -1641,6 +1670,47 @@ def autoprueba():
     negativo(informe_c5("api", 1, salida_api) == (False, ["FALLA C5 api: stat salio con 1"]), control_c5,
              "C5: stat con un codigo distinto de 0 da FALLA")
 
+    # -- Auditoría de dependencias (C5, commit 1) -----------------------------
+    # La salida de auditar_dependencias.py pasa por el mismo filtro que una
+    # batería. Oráculo literal, escrito a mano con las líneas del negativo N2
+    # (fast-uri): la línea FALLA, con las severidades y las fechas, se
+    # publica; el identificador del aviso y el paquete, sangrados, no.
+    salida_auditoria = (
+        b"=== c) npm audit sobre spa/package-lock.json\n"
+        b"   C1: 2 entradas comprobadas\n"
+        b"PASA  c) control: npm audit detecta GHSA-39pv-4j6c-2g6v en un lock con @angular/common 22.0.0 y da "
+        b"FALLA con su fecha\n"
+        b"FALLA c) spa/package-lock.json: 4 avisos de npm audit: low x2 arreglo elegible el 2026-11-02; "
+        b"moderate x2 arreglo elegible el 2026-11-02\n"
+        b"   GHSA-xhq7-xmqj-769h fast-uri 3.1.8 low: arreglo elegible el 2026-11-02 (primera arreglada 3.1.9, "
+        b"publicada el 2026-10-19)\n"
+        b"RESULTADO GLOBAL: NO OK (hay FALLA o SIN CONCLUSION)\n")
+    publicadas_auditoria, filtrada_auditoria = publicar_bateria("auditoria npm", filtrar(salida_auditoria), frozenset())
+    control_auditoria = not filtrada_auditoria and publicadas_auditoria == [
+        "=== c) npm audit sobre spa/package-lock.json",
+        ("PASA  c) control: npm audit detecta GHSA-39pv-4j6c-2g6v en un lock con @angular/common 22.0.0 y da FALLA "
+         "con su fecha"),
+        ("FALLA c) spa/package-lock.json: 4 avisos de npm audit: low x2 arreglo elegible el 2026-11-02; moderate x2 "
+         "arreglo elegible el 2026-11-02"),
+        "RESULTADO GLOBAL: NO OK (hay FALLA o SIN CONCLUSION)"]
+    caso(control_auditoria, "auditoria: la salida de npm audit publica sus lineas PASA, FALLA y RESULTADO y ningun "
+                            "detector salta")
+    negativo(not any("GHSA-xhq7-xmqj-769h" in linea or "fast-uri" in linea for linea in publicadas_auditoria),
+             control_auditoria, "auditoria: el identificador del aviso y el paquete, sangrados, no se publican")
+    negativo(comprobar_salida(salida_auditoria, 1)
+             == ["codigo de salida 1", "la ultima linea no es RESULTADO GLOBAL: OK"],
+             control_auditoria, "auditoria: una FALLA deja el job en rojo (codigo 1 y la ultima linea no es OK)")
+    negativo(comprobar_c1("auditoria npm", "PASA  x\n") == ["FALLA C1 no aplicado en auditoria npm"],
+             comprobar_c1("auditoria npm", salida_auditoria.decode("utf-8")) == []
+             and {"auditoria pip", "auditoria npm"} <= set(OBLIGADOS_C1),
+             "auditoria: sin la linea C1 da FALLA C1 no aplicado en auditoria npm")
+    uso = io.StringIO()
+    with contextlib.redirect_stdout(uso):
+        rechazos = [main(["auditoria"]), main(["auditoria", "yarn"]), main(["auditoria", "pip", "npm"])]
+        control_uso = main(["desconocida"]) == 2
+    negativo(rechazos == [2, 2, 2], control_uso,
+             "auditoria: sin modo, con un modo fuera de pip y npm o con dos modos da el uso y el codigo 2")
+
     # -- C1: modos_montaje (W2, W3, S2, S4, .git, enlace duro, D14 y el
     # escritor de datos.json del plan v8) --------------------------------------
     for resultado, texto in cargar_modos_montaje().autoprueba():
@@ -1657,8 +1727,8 @@ def autoprueba():
 
 # ---------------------------------------------------------------------------
 
-USO = ("uso: ejecutar_ci.py bateria <nombre> | funcionales | ruff | vitest | c5 | diagnostico | "
-       "comprobar <fichero> <codigo> [--vitest] | autoprueba")
+USO = ("uso: ejecutar_ci.py bateria <nombre> | funcionales | ruff | vitest | c5 | auditoria pip|npm | "
+       "diagnostico | comprobar <fichero> <codigo> [--vitest] | autoprueba")
 
 
 def main(argv):
@@ -1677,6 +1747,8 @@ def main(argv):
             ok = suborden_vitest()
         elif orden == "c5" and not resto:
             ok = suborden_c5()
+        elif orden == "auditoria" and len(resto) == 1 and resto[0] in MODOS_AUDITORIA:
+            ok = suborden_auditoria(resto[0])
         elif orden == "diagnostico" and not resto:
             comprobar_runner(os.environ)
             diagnostico(RAIZ)

@@ -170,6 +170,23 @@ _espec = importlib.util.spec_from_file_location("modos_montaje", _RUTA_MODOS)
 _modulo = importlib.util.module_from_spec(_espec)
 _espec.loader.exec_module(_modulo)
 fijar_modos = _modulo.fijar_modos
+# Literales compartidos con tests/security/auditar_dependencias.py (C5,
+# commit 1): las imágenes de Python y de Node, pip-audit, sus controles (el de
+# npm con el identificador de Trivy), el mensaje de pip ante un hash distinto,
+# el registro de npm y la espera de 14 días tienen una sola fuente,
+# tests/security/literales_dependencias.py. Se carga igual que modos_montaje y
+# por lo mismo (python -I y la ruta de este fichero, no el directorio actual),
+# y con la misma parada si la ruta no es un fichero normal.
+_RUTA_LITERALES = pathlib.Path(__file__).resolve().parent / "literales_dependencias.py"
+try:
+    _MODO_RUTA_LITERALES = os.lstat(_RUTA_LITERALES).st_mode
+except OSError:
+    _MODO_RUTA_LITERALES = 0
+if not stat.S_ISREG(_MODO_RUTA_LITERALES):
+    raise SystemExit("PARADA: literales_dependencias.py no existe o no es un fichero normal")
+_espec_literales = importlib.util.spec_from_file_location("literales_dependencias", _RUTA_LITERALES)
+_literales = importlib.util.module_from_spec(_espec_literales)
+_espec_literales.loader.exec_module(_literales)
 PROYECTO = "canario_escaneos"
 SALIDA = pathlib.Path(tempfile.gettempdir()) / "verificacion_escaneos.txt"
 DIR_SBOM = pathlib.Path(tempfile.gettempdir()) / "canario_sbom"
@@ -193,11 +210,11 @@ pendientes = []
 # Docker Hub y GHCR; no publica firma. Ninguna tenía menos de 14 días.
 IMG_TRIVY = "aquasec/trivy:0.74.0@sha256:62b1e65e8869bc4b4c6aa4fa2b21595256c7c2f6018a9d9ad61caf87187c1969"
 IMG_GITLEAKS = "ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f"
-# El mismo Python que la imagen de la API.
-IMG_PYTHON = "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
+# El mismo Python que la imagen de la API (literales_dependencias.py).
+IMG_PYTHON = _literales.IMG_PYTHON
 VERSION_TRIVY = "Version: 0.74.0"
 VERSION_GITLEAKS = "v8.30.1"
-VERSION_PIP_AUDIT = "pip-audit 2.10.1"
+VERSION_PIP_AUDIT = _literales.VERSION_PIP_AUDIT
 VERSION_BANDIT = "bandit 1.9.4"
 # Repositorio de la base de datos explícito: el oficial, no un espejo.
 DB_TRIVY = "ghcr.io/aquasecurity/trivy-db:2"
@@ -205,26 +222,20 @@ DB_TRIVY = "ghcr.io/aquasecurity/trivy-db:2"
 # Controles
 REGLA_GITLEAKS = "github-pat"
 REGLA_SECRETO_TRIVY = "github-pat"
-AVISO_CONTROL_PIP = "PYSEC-2019-217"  # Jinja2 2.10, CVE-2019-10906
+AVISO_CONTROL_PIP = _literales.AVISO_CONTROL_PIP  # Jinja2 2.10, CVE-2019-10906
 CVE_CONTROL_TRIVY = "CVE-2019-10906"
-REQUISITO_VULNERABLE = (
-    "jinja2==2.10 \\\n"
-    "    --hash=sha256:74c935a1b8bb9a3947c50a54766a969d4846290e1e788ea44c1392163723c3bd \\\n"
-    "    --hash=sha256:f84be1bb0040caca4cea721fcbbbbd61f9be9464ca236387158b0feea01914a4\n"
-)
-MENSAJE_HASH = "THESE PACKAGES DO NOT MATCH THE HASHES"
+REQUISITO_VULNERABLE = _literales.REQUISITO_VULNERABLE
+MENSAJE_HASH = _literales.MENSAJE_HASH
 PAQUETE_ALTERADO = "fastapi"
 TEST_BANDIT_CONTROL = "B602"
 CODIGO_BANDIT_CONTROL = "import subprocess\n\n\ndef f(orden):\n    return subprocess.call(orden, shell=True)\n"
 CHECK_CONTROL_DOCKERFILE = "DS-0002"
 # Control de j): un lock con @angular/common 22.0.0, que tiene este aviso HIGH
 # con arreglo en la 22.0.1 (Trivy 0.74.0 lo informa por su CVE, comprobado).
-AVISO_CONTROL_NPM = "CVE-2026-54266"
-LOCK_CONTROL = {
-    "name": "control", "lockfileVersion": 3, "requires": True,
-    "packages": {"": {"name": "control", "dependencies": {"@angular/common": "22.0.0"}},
-                 "node_modules/@angular/common": {"version": "22.0.0"}},
-}
+# Es el mismo aviso que GHSA-39pv-4j6c-2g6v, el control de npm audit; aquí
+# va el CVE porque es lo que da Trivy (literales_dependencias.py).
+AVISO_CONTROL_NPM = _literales.AVISO_CONTROL_NPM_TRIVY
+LOCK_CONTROL = _literales.LOCK_CONTROL
 # Overrides de spa/package.json: (paquete que fija la versión vulnerable,
 # dependencia, primera versión arreglada, versión que declararía un padre ya
 # arreglado, para el control). vite (CVE-2026-112942, arreglada en la 8.3.3):
@@ -238,9 +249,9 @@ OVERRIDES_MOTIVO = {"vite": ("@angular/build", (8, 3, 3), "8.3.4"),
 # Regla de los 14 días (docs/threat-model.md, 6.17) sobre lo que cambia en el
 # lock. Control: vite 8.3.4 (publicada el 8 de octubre) evaluada como si
 # hoy fuera el 9 de octubre tiene menos de 14 días.
-DIAS_ESPERA = 14
+DIAS_ESPERA = _literales.DIAS_ESPERA
 CONTROL_RECIENTE = ("vite", "8.3.4", datetime.datetime(2026, 10, 9, tzinfo=datetime.UTC))
-REGISTRO_NPM = "https://registry.npmjs.org/"
+REGISTRO_NPM = _literales.REGISTRO_NPM
 DOCKERFILE_CONTROL = "FROM alpine:3.20\nRUN echo hola\n"
 SEGUIDOS_EN_SECRETS = ["secrets/.gitkeep", "secrets/README.md"]
 SBOM_API_CONTROL = ("fastapi", "0.143.0")
@@ -387,9 +398,10 @@ COMPOSE_CONTROL_API = """services:
 IMG_CADDY_BASE = "caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0"
 PAQUETES_SIN_CURL = ("curl", "libcurl", "brotli-libs")
 # Node de la etapa de compilación de la SPA (proxy/Dockerfile, FROM de la
-# etapa "compilacion"). Duplica IMG_NODE de verificar_spa.py (l.393), que es
-# donde se prueba la SPA: si una cambia, la otra también.
-IMG_NODE = "node:24.20.0-alpine3.23@sha256:0388af2af070cd4736a1567cfed02469ba117848845b4165d87a333edb53d2ca"
+# etapa "compilacion"), de literales_dependencias.py. Duplica IMG_NODE de
+# verificar_spa.py, que es donde se prueba la SPA: si una cambia, la otra
+# también.
+IMG_NODE = _literales.IMG_NODE
 # Regla de los 14 días (docs/threat-model.md, 6.17): para una imagen cuenta la
 # subida del manifiesto de la plataforma que se ejecuta, no la del índice, que
 # se puede re-publicar sin cambiar lo que se ejecuta. Si el índice fijado
