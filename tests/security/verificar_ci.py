@@ -2498,8 +2498,8 @@ MUTANTES = [
     (217, en_fichero(IGNORE_GITLEAKS, "/c/docs/informe-pruebas.md:generic-api-key:330\n",
                      "/c/docs/informe-pruebas.md:generic-api-key:330\n"
                      "/c/tests/security/verificar_copias.py:generic-api-key:1307\n"),
-     f"{IGNORE_GITLEAKS} con una huella global sobre un fichero sin sha256 ni linea literal: "
-     "tests/security/verificar_copias.py"),
+     (f"{IGNORE_GITLEAKS} con una huella global sobre un fichero sin sha256 ni linea literal: "
+      "tests/security/verificar_copias.py")),
     (218, nuevo_al_final(IGNORE_GITLEAKS, "docs/informe-pruebas.md:330\n"),
      f"{IGNORE_GITLEAKS} con una entrada mal formada (ni 3 ni 4 campos): linea 32"),
     (219, nuevo_al_final(IGNORE_GITLEAKS, "4ce49e0589768bbcaa29124a2157f29602be2a83:"
