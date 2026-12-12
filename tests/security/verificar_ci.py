@@ -12,10 +12,10 @@ verificar_escaneos.py, y la auditoría de dependencias: solo por
 ejecutar_ci.py, con C1 y en modo hostil, y literales_dependencias.py solo con
 constantes literales, y el plazo global de la auditoría con sus literales, y
 los jobs pip_audit y npm_audit con lo que llega a ejecutarse en ellos).
-Después aplica 261 mutantes, cada
+Después aplica 265 mutantes, cada
 uno sobre una copia en memoria, y exige que salga
-su motivo literal entre los motivos (o entre los SIN CONCLUSION, en el
-mutante de la firma) (plan del CI, v3 §5.1 a v9, y oleada 1). Los de ejecución (MUTANTES_EJECUCION) se miden con
+su motivo literal entre los motivos (o entre los SIN CONCLUSION, en los
+mutantes de la firma y de los prefijos) (plan del CI, v3 §5.1 a v9, y oleada 1). Los de ejecución (MUTANTES_EJECUCION) se miden con
 la autoprueba de la copia mutada de ejecutar_ci.py, lanzada en un subproceso;
 entre ellos, 207 a 209 y 214 a 216 rompen la forma cerrada de las líneas
 MEDIDA o sus funciones (plan v3.1, §3.1, C2a). 217 a 230 son los de
@@ -29,7 +29,10 @@ autoprueba de la copia mutada de auditar_dependencias.py (R6 (a) y el plazo).
 247 a 261 son los de los jobs pip_audit y npm_audit (plan C5.3 v4.1, §3 y
 §4, C5.3b), todos estáticos: el veredicto con los dos jobs, el registro de
 npm, las opciones y los ficheros de pip-audit, el guion de pip y dónde se
-leen y se llaman las órdenes (R2 a R6).
+leen y se llaman las órdenes (R2 a R6). 262 a 265 son los de PENDIENTE en las
+líneas publicables (plan C5.4 v2.1, §2 y §4): 262, K5a con pendiente(); 263,
+de ejecución, rompe la lista publicada exacta; 264 (los prefijos) y 265 (la
+firma de pendiente()) dan SIN CONCLUSION.
 Además, 6 casos de YAML fuera del subconjunto que se admite tienen que dar SIN
 CONCLUSION.
 
@@ -259,7 +262,11 @@ CLAVE_CUERPO = "cuerpo"
 # a mano y se comparan con los de ejecutar_ci.py (si no coinciden, SIN
 # CONCLUSION: la tabla de K5 hablaría de otro filtro). "MEDIDA " (plan v3.1,
 # §3.1, C2a) está aquí para que K5 vigile también lo que llega a esas líneas.
-PREFIJOS_PUBLICABLES = ("PASA  ", "FALLA ", "SIN CONCLUSION", "PARADA: ", "RESULTADO GLOBAL: ", "MEDIDA ")
+# "PENDIENTE " y "PENDIENTES (" (plan C5.4 v2.1), por lo mismo: el filtro ya
+# las publica, así que K5 tiene que vigilar lo que llega a ellas. Mismo orden
+# que en ejecutar_ci.py, porque la comparación es de tuplas.
+PREFIJOS_PUBLICABLES = ("PASA  ", "FALLA ", "SIN CONCLUSION", "PARADA: ", "RESULTADO GLOBAL: ", "MEDIDA ",
+                        "PENDIENTE ", "PENDIENTES (")
 CABECERA_SECCION = "=== "
 CABECERA_ERROR = "ERROR INESPERADO:"
 PREFIJOS_RESULTADO = (*PREFIJOS_PUBLICABLES, CABECERA_SECCION, "ERROR INESPERADO")
@@ -267,7 +274,9 @@ PREFIJOS_RESULTADO = (*PREFIJOS_PUBLICABLES, CABECERA_SECCION, "ERROR INESPERADO
 # los argumentos de cualquier raise <llamada>, las claves texto= y nombre= de
 # estas llamadas y todos los argumentos de un p() o print() cuyo primer literal
 # empieza por un prefijo de PREFIJOS_RESULTADO. Las condiciones (pasa[0]) no.
-ARGUMENTOS_RESULTADO = {"pasa": (1,), "sinc": (0,), "falla": (0,), "negativo": (0,)}
+# pendiente[0] (plan C5.4 v2.1): su texto va a una línea PENDIENTE, que el
+# filtro publica.
+ARGUMENTOS_RESULTADO = {"pasa": (1,), "sinc": (0,), "falla": (0,), "negativo": (0,), "pendiente": (0,)}
 ARGUMENTOS_POR_FICHERO = {
     "tests/security/verificar_esquema.py": {"negativo": (0, 2, 4)},
     "tests/security/ejecutar_ci.py": {"negativo": (2,), "caso": (1,)},
@@ -277,7 +286,7 @@ CLAVES_RESULTADO = ("texto", "nombre")
 # Firmas literales, por fichero, de los ayudantes que imprimen: las posiciones
 # de arriba solo valen si los parámetros son estos. Si no coinciden, SIN
 # CONCLUSION. Ningún fichero del alcance queda fuera.
-AYUDANTES = ("pasa", "sinc", "falla", "negativo", "caso", "p", "solo_terminal")
+AYUDANTES = ("pasa", "sinc", "falla", "negativo", "caso", "p", "solo_terminal", "pendiente")
 _FIRMAS_BATERIA = {"p": ("texto",), "pasa": ("cond", "texto"), "sinc": ("texto",),
                    "negativo": ("nombre", "cond", "control_ok", "detalle")}
 FIRMAS_K5 = {
@@ -293,7 +302,9 @@ FIRMAS_K5 = {
     "tests/security/verificar_copias.py": _FIRMAS_BATERIA,
     "tests/security/verificar_denuncia.py": _FIRMAS_BATERIA,
     "tests/security/verificar_despliegue.py": _FIRMAS_BATERIA,
-    "tests/security/verificar_escaneos.py": _FIRMAS_BATERIA,
+    # pendiente() solo existe aquí (plan C5.4 v2.1); en _FIRMAS_BATERIA haría
+    # que las demás baterías dieran SIN CONCLUSION por una firma que no tienen.
+    "tests/security/verificar_escaneos.py": {**_FIRMAS_BATERIA, "pendiente": ("texto",)},
     "tests/security/verificar_esqueleto.py": _FIRMAS_BATERIA,
     "tests/security/verificar_esquema.py": {"p": ("texto",), "pasa": ("cond", "texto"), "sinc": ("texto",),
                                             "negativo": ("nombre", "r", "texto", "control_ok", "no_texto")},
@@ -2324,7 +2335,11 @@ ESCAPE_P = '    texto = texto.replace("\\r", "\\\\r").replace("\\n", "\\\\n")\n'
 # enteros o con main() (web no tiene return en main), ni un assert sin
 # mensaje. Si una regla nueva es demasiado amplia, este control lo nota.
 # vars(x) con argumento solo lee: no invalida el sys.exit(main()) del control.
-CONTROL_K5 = ('\n\ndef _control_k5(r, x):\n    pasa(r.out == "x", "lit")\n    p(f"   {r.err!r}")\n'
+# pendiente("lit") (plan C5.4 v2.1): un literal en una línea PENDIENTE no da
+# motivo; si la entrada nueva de ARGUMENTOS_RESULTADO fuera demasiado amplia,
+# este control lo notaría.
+CONTROL_K5 = ('\n\ndef _control_k5(r, x):\n    pasa(r.out == "x", "lit")\n    pendiente("lit")\n'
+              '    p(f"   {r.err!r}")\n'
               '    p("literal")\n    p(f"   {x!r}")\n    p("PASA  " + x)\n'
               "    try:\n        pass\n    except ValueError:\n        raise\n"
               '    import sys\n    p(f"   {sys.argv!r}")\n    getattr(os, "O_NOFOLLOW", 0)\n    assert x\n'
@@ -2895,14 +2910,31 @@ MUTANTES = [
      "llamada de pip distinta del literal"),
     (261, en_fichero(AUDITAR, '    r = npm_audit("npm_real", real_dir, plazo)\n', '    r = R(1, "", "")\n'),
      "seccion_npm no llama 2 veces a npm_audit"),
+    # Plan C5.4 v2.1, §2 y §4, PENDIENTE en las líneas publicables, todos de
+    # K5 o de su filtro: 262, la salida de una orden en el texto de
+    # pendiente() (K5a con la entrada nueva de la tabla); 263, de ejecución,
+    # filtrar deja fuera las líneas PENDIENTE sin tocar la tupla (rompe el caso
+    # de la autoprueba con la lista publicada exacta); 264, "PENDIENTE " quitado
+    # de la tupla de ejecutar_ci.py (SIN CONCLUSION de la regla de
+    # sincronización de los prefijos, que hasta ahora no cubría ningún
+    # mutante); 265, la firma de pendiente() cambiada (SIN CONCLUSION: la
+    # posición de la tabla ya no vale).
+    _k5(262, 'pendiente("x " + r.err)', _K5A.format(forma="err", ruta=ESCANEOS), ruta=ESCANEOS),
+    (263, en_fichero(EJECUTAR_CI, "        elif linea.startswith(PREFIJOS_PUBLICABLES):\n",
+                     "        elif linea.startswith(PREFIJOS_PUBLICABLES) and not linea.startswith(\"PENDIENTE\"):\n"),
+     "FALLA filtro: la salida con PENDIENTE publica exactamente sus dos lineas"),
+    (264, en_fichero(EJECUTAR_CI, '"PENDIENTE ", "PENDIENTES (")\n', '"PENDIENTES (")\n'),
+     "prefijos del filtro distintos de los de K5"),
+    (265, en_fichero(ESCANEOS, "def pendiente(texto):\n", "def pendiente(prefijo, texto):\n"),
+     f"firma distinta de la tabla K5: {ESCANEOS}"),
 ]
-# El mutante cuyo motivo esperado sale como SIN CONCLUSION, no como motivo.
-MUTANTES_SIN_CONCLUSION = {93}
+# Los mutantes cuyo motivo esperado sale como SIN CONCLUSION, no como motivo.
+MUTANTES_SIN_CONCLUSION = {93, 264, 265}
 # Los de K5, que dependen del control positivo de K5 (estático y de ejecución).
-MUTANTES_K5 = {*range(71, 76), *range(82, 238)}
+MUTANTES_K5 = {*range(71, 76), *range(82, 238), *range(262, 266)}
 # Los que se miden también con la autoprueba de la copia mutada de
 # ejecutar_ci.py; dependen del control de ejecución.
-MUTANTES_EJECUCION = {190, 191, 207, 208, 209, 214, 215, 216}
+MUTANTES_EJECUCION = {190, 191, 207, 208, 209, 214, 215, 216, 263}
 # Los que se miden con la autoprueba de la copia mutada de
 # auditar_dependencias.py; dependen del control de la auditoría.
 MUTANTES_AUDITORIA = {234, 235, *range(239, 247)}
@@ -2933,6 +2965,8 @@ LINEAS_CONTROL_EJECUCION = (
     "PASA  medida: una MEDIDA con 8 cifras enteras da la linea del filtro",
     "PASA  medida: publicar_medida salta inf, nan y None y los anota en lineas sangradas",
     "PASA  medida: intervalo de la mediana con n = 40 es (14, 27)",
+    "PASA  filtro: la salida con PENDIENTE publica exactamente sus dos lineas",
+    "PASA  filtro: la linea sangrada del resumen de PENDIENTES no se publica",
 )
 # S2: lo que publica el filtro con el token sintético, con el original (el
 # control) y con el mutante 190 (la guarda). Literales escritos a mano.
@@ -2972,14 +3006,15 @@ def cargar_arbol(raiz):
 
 def control_k5_estatico(arbol):
     """Control positivo de K5 (plan v9): pasa(r.out == "x", "lit"),
-    p(f"   {r.err!r}"), p("literal") y p(f"   {x!r}") no dan ningún motivo, ni
-    las formas permitidas de la pasada mínima (las de CONTROL_K5)."""
+    pendiente("lit") (plan C5.4 v2.1), p(f"   {r.err!r}"), p("literal") y
+    p(f"   {x!r}") no dan ningún motivo, ni las formas permitidas de la pasada
+    mínima (las de CONTROL_K5)."""
     copia = dict(arbol)
     nuevo_al_final(WEB, CONTROL_K5)(copia)
     motivos, sin_conclusion = revisar(copia)
     ok = not motivos and not sin_conclusion
-    p(("PASA  " if ok else "SIN CONCLUSION ") + "control K5: una condicion con r.out, un !r sangrado, un literal, "
-      "una variable con !r, un literal no vacio + x, el re-raise desnudo, sys.exit con enteros, "
+    p(("PASA  " if ok else "SIN CONCLUSION ") + "control K5: una condicion con r.out, un literal en pendiente(), un !r "
+      "sangrado, un literal, una variable con !r, un literal no vacio + x, el re-raise desnudo, sys.exit con enteros, "
       "getattr de una constante que no escribe (tambien sys.argv) y un assert sin mensaje no dan motivo")
     return ok
 
@@ -3116,8 +3151,8 @@ def bateria(arbol):
         for motivo in sin_conclusion:
             p(f"SIN CONCLUSION control: {motivo}")
     numeros = [n for n, _, _ in MUTANTES]
-    if numeros != list(range(1, 262)):
-        p(f"FALLA la lista de mutantes no es 1-261: {numeros}")
+    if numeros != list(range(1, 266)):
+        p(f"FALLA la lista de mutantes no es 1-265: {numeros}")
         mal = True
     control_k5 = control_k5_estatico(arbol) and control_k5_ejecucion(arbol)
     if not control_k5:

@@ -94,7 +94,15 @@ CON_VENV = ("spa", "funcionales")
 # Filtro: prefijos exactos de la lista blanca. "MEDIDA " entra por la misma
 # lista (y así K5 de verificar_ci.py también vigila lo que llega a esas
 # líneas), pero publicar_bateria solo la deja salir con su forma cerrada.
-PREFIJOS_PUBLICABLES = ("PASA  ", "FALLA ", "SIN CONCLUSION", "PARADA: ", "RESULTADO GLOBAL: ", "MEDIDA ")
+# "PENDIENTE " y "PENDIENTES (" (plan C5.4 v2.1): sin ellos, una menor de
+# postgres a la espera de sus 14 días era invisible en el log público. Son
+# seguras sin forma cerrada: pendiente() solo lleva versiones con la forma
+# 18.N (ya validadas) y fechas, y el resumen solo una cuenta; además pasan
+# por los dos detectores, como toda línea publicada. "PENDIENTES (" y no
+# "PENDIENTES": las líneas sangradas del resumen repiten los textos y no
+# empiezan por ningún prefijo, así que siguen sin publicarse.
+PREFIJOS_PUBLICABLES = ("PASA  ", "FALLA ", "SIN CONCLUSION", "PARADA: ", "RESULTADO GLOBAL: ", "MEDIDA ",
+                        "PENDIENTE ", "PENDIENTES (")
 CABECERA_SECCION = "=== "
 # Forma cerrada de las líneas MEDIDA (plan v3.1, §3.1, S3). Por qué cerrada:
 # una MEDIDA lleva números de tiempo al log público, y un prefijo libre sería
@@ -1710,6 +1718,20 @@ def autoprueba():
         control_uso = main(["desconocida"]) == 2
     negativo(rechazos == [2, 2, 2], control_uso,
              "auditoria: sin modo, con un modo fuera de pip y npm o con dos modos da el uso y el codigo 2")
+
+    # -- PENDIENTE en el filtro (plan C5.4 v2.1) -------------------------------
+    # La salida de verificar_escaneos.py con una PENDIENTE y el resumen de
+    # terminar(): la línea PENDIENTE y la cabecera del resumen se publican, y
+    # la sangrada, que repite el texto, no. Oráculo literal, escrito a mano: la
+    # lista publicada exacta, para que un filtro que dejara fuera una de las
+    # dos (o colara la sangrada) lo rompa.
+    salida_pendiente = b"PENDIENTE x\nPENDIENTES (no cambian el resultado global): 1\n   x\n"
+    publicadas_pendiente, filtrada_pendiente = publicar_bateria("prueba", filtrar(salida_pendiente), frozenset())
+    control_pendiente = not filtrada_pendiente and publicadas_pendiente == [
+        "PENDIENTE x", "PENDIENTES (no cambian el resultado global): 1"]
+    caso(control_pendiente, "filtro: la salida con PENDIENTE publica exactamente sus dos lineas")
+    negativo("   x" not in filtrar(salida_pendiente), control_pendiente,
+             "filtro: la linea sangrada del resumen de PENDIENTES no se publica")
 
     # -- C1: modos_montaje (W2, W3, S2, S4, .git, enlace duro, D14 y el
     # escritor de datos.json del plan v8) --------------------------------------
