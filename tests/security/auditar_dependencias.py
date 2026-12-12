@@ -8,7 +8,10 @@ Qué prueba:
      un informe vacío da PASA, un JSON roto da SIN CONCLUSION y un error de red
      o del registro (npm: JSON con error y código distinto de 0; pip-audit: sin
      JSON) da SIN CONCLUSION. Se ejecuta también al empezar pip y npm: si falla,
-     lo que dependa del criterio queda SIN CONCLUSION;
+     lo que dependa del criterio queda SIN CONCLUSION. Además, con un ejecutar
+     falso, el argv completo de npm audit y de npm --version contra listas
+     literales (R6), y con un subprocess.run y un reloj falsos, el plazo global
+     dentro del ejecutar real (plan C5.3 v4.1, §2);
   b) pip (suborden pip): pip-audit, instalado con --require-hashes desde
      tests/security/requisitos_escaneos.txt, sobre requirements.txt,
      tests/security/requisitos_escaneos.txt y tests/funcionales/requisitos.txt,
@@ -59,12 +62,22 @@ ejecuta su código: npm audit sin fix no reconstruye el árbol ni instala, y
 pip-audit con --disable-pip no resuelve ni instala lo que audita. Las fechas
 del registro de npm se leen desde el anfitrión, solo los metadatos en JSON.
 
+Plazo global (plan C5.3 v4.1, §2): toda la parte con Docker (y la lectura del
+registro) tiene PLAZO segundos en total, y la limpieza, PLAZO_LIMPIEZA aparte.
+Cada orden recibe como mucho lo que queda del plazo; con el plazo agotado no se
+lanza nada y la línea es "SIN CONCLUSION pip: plazo agotado" o "SIN CONCLUSION
+npm: plazo agotado". Así el job del CI termina con un veredicto propio antes
+de que GitHub lo corte y se pierda lo que iba a publicarse.
+
 La salida completa se guarda en auditoria_<modo>.txt, en el directorio
 temporal del sistema. El código de salida es 0 solo si el resultado global es
 OK. Solo usa la biblioteca estándar.
 """
+import contextlib
 import datetime
+import functools
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -74,6 +87,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 import urllib.error
 import urllib.parse
@@ -127,6 +141,23 @@ PROYECTO = "canario_auditoria"
 # tiempo, el cliente de Docker muere pero el contenedor sigue, así que la
 # limpieza los borra por nombre.
 CONTENEDORES = ("pip", "npm_version", "npm_raiz", "npm_control", "npm_real")
+
+# Plazo global, en segundos, escrito como literal (verificar_ci.py lo compara
+# con el suyo). Por qué 1200 (20 min): en local, con las imágenes ya
+# descargadas, pip tardó 38-45 s y npm unos 7 s; en el CI se suman la descarga
+# de las dos imágenes y la instalación de pip-audit, sin medir todavía (supuesto
+# declarado del plan). Sin plazo, la suma de los timeouts de cada orden podía
+# pasar del timeout del job, y GitHub lo cortaría sin veredicto.
+PLAZO = 1200
+# Plazo propio de la limpieza, aparte del principal: si el principal se agota,
+# la limpieza tiene que poder borrar igualmente los contenedores. 1020 es la
+# suma de sus órdenes: 5 docker rm de 120 s, 3 listados de 120 s y git status
+# de 60 s (5 x 120 + 3 x 120 + 60).
+PLAZO_LIMPIEZA = 1020
+# Lectura del registro de npm por trozos: entre uno y otro se mira el reloj,
+# porque el timeout de urlopen cuenta por operación de socket y no acota un
+# servidor que gotea bytes.
+TROZO_REGISTRO = 65536
 
 # b) pip-audit. Cada fichero: (ruta en el repositorio, destino en el
 # contenedor, un paquete que tiene que aparecer en el informe, para saber que
@@ -236,6 +267,29 @@ class Ilegible(Exception):
     fichero: acaba en una línea SIN CONCLUSION que el filtro publica."""
 
 
+class PlazoAgotado(Exception):
+    """El plazo global se agotó: la orden no se lanza. Es una excepción propia,
+    y no SinRed ni Ilegible, para que ningún llamante la confunda con otra
+    causa (npm --version no puede dar la PARADA de versión distinta, y
+    evaluar_npm, que solo recoge Ilegible, la deja llegar a auditar). Su
+    mensaje es siempre el literal "plazo agotado"."""
+
+
+class Plazo:
+    """Un plazo absoluto sobre un reloj monotónico (no cambia si alguien toca
+    la hora del sistema). Se crea una vez al empezar su fase y se pasa como
+    parámetro, nunca como estado global que se cambie: así la limpieza puede
+    tener el suyo sin que el principal la arrastre. El reloj se inyecta para
+    que la autoprueba lo controle sin esperar."""
+
+    def __init__(self, segundos, reloj=time.monotonic):
+        self.reloj = reloj
+        self.limite = reloj() + segundos
+
+    def restante(self):
+        return self.limite - self.reloj()
+
+
 def p(texto=""):
     texto = texto.replace("\r", "\\r").replace("\n", "\\n")
     print(texto, flush=True)
@@ -282,13 +336,22 @@ def informar(etiqueta, veredicto, control_ok):
         p(f"   {detalle}")
 
 
-def ejecutar(args, timeout=900, cwd=None):
+def ejecutar(args, timeout, cwd, plazo):
+    # El plazo es obligatorio: una orden sin plazo sería un TypeError visible,
+    # no una orden que puede colgar el job. Con el plazo agotado no se lanza
+    # nada: una orden con timeout 0 o negativo no diría nada y gastaría tiempo.
+    restante = plazo.restante()
+    if restante <= 0:
+        raise PlazoAgotado("plazo agotado")
+    # Cada orden recibe como mucho lo que queda: la suma de los timeouts ya no
+    # puede pasar del plazo.
+    timeout = min(timeout, restante)
     # check=False explícito: el código de salida lo revisa cada prueba. Un
     # tiempo agotado no es una excepción sin tratar: sale como código 124.
     try:
         r = subprocess.run(args, capture_output=True, timeout=timeout, check=False, cwd=cwd)
     except subprocess.TimeoutExpired:
-        return R(124, "", f"tiempo agotado ({timeout} s)")
+        return R(124, "", f"tiempo agotado ({timeout:.0f} s)")
     return R(r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace"))
 
 
@@ -298,11 +361,13 @@ def montaje(origen, destino):
 
 
 def herramienta(nombre, imagen, args, montajes=(), red=False, entrypoint=None, directorio=None, timeout=900,
-                tmp_exec=False):
+                tmp_exec=False, *, plazo):
     """Contenedor desechable con mínimo privilegio, como herramienta() de
     verificar_escaneos.py: raíz de solo lectura, sin capacidades, sin escalada,
     usuario nobody, /tmp en memoria y sin red salvo que la necesite. Con
-    nombre del proyecto, para poder borrarlo si la orden agota su tiempo."""
+    nombre del proyecto, para poder borrarlo si la orden agota su tiempo.
+    plazo (el principal) es obligatorio y con nombre: ningún contenedor se
+    lanza fuera del plazo global."""
     if nombre not in CONTENEDORES:
         raise Parada(f"contenedor fuera de la lista: {nombre}")
     orden = ["docker", "run", "--rm", "--name", f"{PROYECTO}_{nombre}", "--read-only", "--cap-drop", "ALL",
@@ -316,7 +381,7 @@ def herramienta(nombre, imagen, args, montajes=(), red=False, entrypoint=None, d
         orden += ["-w", directorio]
     for m in montajes:
         orden += m
-    return ejecutar(orden + [imagen] + list(args), timeout=timeout)
+    return ejecutar(orden + [imagen] + list(args), timeout=timeout, cwd=None, plazo=plazo)
 
 
 def json_de_texto(texto):
@@ -626,15 +691,32 @@ def evaluar_npm(texto, rc, lock, metadatos):
     return "FALLA", f"{len(avisos)} avisos de npm audit: " + "; ".join(partes), detalles
 
 
-def metadatos_registro(nombre):
+def metadatos_registro(nombre, plazo, abrir=urllib.request.urlopen):
     """Versiones y fechas de un paquete en el registro de npm (solo los
     metadatos en JSON: no se descarga ni se ejecuta ningún paquete). Con
-    caché: un paquete con varios avisos se lee una vez."""
+    caché: un paquete con varios avisos se lee una vez. Dentro del plazo
+    principal: si se agota, PlazoAgotado (no Ilegible, que evaluar_npm
+    convertiría en otra SIN CONCLUSION). abrir es urlopen; la autoprueba pasa
+    uno falso que gotea."""
     if nombre not in _CACHE_REGISTRO:
         url = REGISTRO_NPM + urllib.parse.quote(nombre, safe="@")
+        restante = plazo.restante()
+        if restante <= 0:
+            raise PlazoAgotado("plazo agotado")
+        trozos = []
         try:
-            with urllib.request.urlopen(url, timeout=60) as respuesta:
-                datos = json.loads(respuesta.read())
+            # timeout por operación de socket, nunca mayor que lo que queda.
+            with abrir(url, timeout=min(60, restante)) as respuesta:
+                # read1 y no read: read(n) espera hasta tener n bytes, así que
+                # un goteo lento lo dejaría bloqueado sin mirar el reloj. read1
+                # vuelve con lo que haya en una sola lectura del socket.
+                while trozo := respuesta.read1(TROZO_REGISTRO):
+                    trozos.append(trozo)
+                    # El reloj entre trozo y trozo: un servidor que gotea
+                    # bytes nunca agota el timeout del socket.
+                    if plazo.restante() <= 0:
+                        raise PlazoAgotado("plazo agotado")
+            datos = json.loads(b"".join(trozos))
         except (urllib.error.URLError, TimeoutError, ValueError):
             raise Ilegible("registro de npm no legible") from None
         if not isinstance(datos, dict) or not isinstance(datos.get("versions"), dict):
@@ -781,10 +863,202 @@ def autoprueba_criterio():
     return ok
 
 
+# R6 (a) y plazo global (plan C5.3 v4.1, §2): oráculos escritos a mano. El
+# digest de Node es una segunda copia a propósito de IMG_NODE
+# (literales_dependencias.py): si alguien cambia la imagen en un solo sitio, el
+# argv deja de cuadrar y se ve.
+IMG_NODE_AUTOPRUEBA = "node:24.20.0-alpine3.23@sha256:0388af2af070cd4736a1567cfed02469ba117848845b4165d87a333edb53d2ca"
+# Las órdenes de la limpieza, en su orden: 5 docker rm, los 3 listados de
+# recursos_previos y git status.
+LIMPIEZA_AUTOPRUEBA = [
+    ["docker", "rm", "-f", "canario_auditoria_pip"],
+    ["docker", "rm", "-f", "canario_auditoria_npm_version"],
+    ["docker", "rm", "-f", "canario_auditoria_npm_raiz"],
+    ["docker", "rm", "-f", "canario_auditoria_npm_control"],
+    ["docker", "rm", "-f", "canario_auditoria_npm_real"],
+]
+LISTADOS_AUTOPRUEBA = [
+    ["docker", "ps", "-a", "--format", "{{.Names}}"],
+    ["docker", "network", "ls", "--format", "{{.Name}}"],
+    ["docker", "volume", "ls", "--format", "{{.Name}}"],
+    ["git", "status", "--short", "-uall"],
+]
+# La línea que tiene que dar main ante un plazo agotado en npm.
+LINEA_PLAZO_NPM = "SIN CONCLUSION npm: plazo agotado"
+# Lo que sirve el registro falso del goteo, en trozos de 4 bytes, y la URL que
+# tiene que pedir metadatos_registro.
+CONTENIDO_GOTEO = b'{"versions": {"1.0.0": {}}, "time": {}}'
+URL_GOTEO = "https://registry.npmjs.org/paquete-goteo"
+
+
+def _callado(funcion):
+    """Ejecuta funcion() sin que lo que imprima llegue a la salida ni cambie
+    el estado global, y devuelve (su valor o la excepción, las líneas de p()).
+    Las líneas de un caso simulado (por ejemplo la SIN CONCLUSION del plazo
+    agotado) no son resultados de esta ejecución: si llegaran a la salida, el
+    filtro del CI las publicaría y el resultado global sería NO OK."""
+    antes, n = dict(estado), len(lineas_salida)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            try:
+                valor = funcion()
+            except Exception as error:  # noqa: BLE001 - la excepción es parte de lo que se mira
+                valor = error
+        return valor, lineas_salida[n:]
+    finally:
+        del lineas_salida[n:]
+        estado.clear()
+        estado.update(antes)
+
+
+def autoprueba_ordenes():
+    """R6 (a): con un ejecutar falso en el global del módulo, el argv COMPLETO
+    de npm_audit (npm_control) y de herramienta (npm_version) contra listas
+    literales, con su timeout. Control: el falso registra exactamente una
+    llamada con argv no vacío; si no, SIN CONCLUSION. El falso se restaura
+    siempre (try/finally): si quedara puesto, ninguna orden real se lanzaría."""
+    global ejecutar
+    llamadas = []
+
+    def falso(args, timeout, cwd, plazo):
+        llamadas.append((list(args), timeout))
+        return R(0, "", "")
+
+    original = ejecutar
+    ejecutar = falso
+    try:
+        with tempfile.TemporaryDirectory(prefix="canario_auditoria_r6_") as temporal:
+            directorio = pathlib.Path(temporal)
+            escribir(directorio / "package-lock.json", json.dumps(LOCK_CONTROL))
+            _callado(lambda: npm_audit("npm_control", directorio, Plazo(PLAZO)))
+            audit = list(llamadas)
+            llamadas.clear()
+            _callado(lambda: herramienta("npm_version", IMG_NODE, ["--version"], entrypoint="npm", timeout=120,
+                                         plazo=Plazo(PLAZO)))
+            version = list(llamadas)
+    finally:
+        ejecutar = original
+    esperado_audit = [
+        "docker", "run", "--rm", "--name", "canario_auditoria_npm_control", "--read-only", "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges", "--user", "65534:65534", "-e", "HOME=/tmp", "--tmpfs", "/tmp:size=1g",
+        "--entrypoint", "npm", "-w", "/auditoria", "--mount", f"type=bind,src={directorio},dst=/auditoria,readonly",
+        IMG_NODE_AUTOPRUEBA, "audit", "--json", "--registry=https://registry.npmjs.org/", "--include=dev"]
+    esperado_version = [
+        "docker", "run", "--rm", "--name", "canario_auditoria_npm_version", "--read-only", "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges", "--user", "65534:65534", "-e", "HOME=/tmp", "--tmpfs", "/tmp:size=1g",
+        "--network", "none", "--entrypoint", "npm", IMG_NODE_AUTOPRUEBA, "--version"]
+    control_audit = len(audit) == 1 and bool(audit[0][0])
+    control_version = len(version) == 1 and bool(version[0][0])
+    negativo("a) R6: npm_audit lanza el argv literal completo de npm_control",
+             control_audit and audit[0][0] == esperado_audit, control_audit)
+    negativo("a) R6: npm_audit lanza npm_control con timeout 600", control_audit and audit[0][1] == 600, control_audit)
+    negativo("a) R6: npm_version lanza el argv literal completo, con --network none, y timeout 120",
+             control_version and version[0] == (esperado_version, 120), control_version)
+
+
+class _RelojFalso:
+    """Reloj de la autoprueba: solo avanza cuando la prueba lo mueve."""
+
+    def __init__(self):
+        self.ahora = 0
+
+    def __call__(self):
+        return self.ahora
+
+
+class _SubprocesoFalso:
+    """subprocess.run falso: apunta el argv y el timeout que recibe y no lanza
+    nada. Así el ejecutar real (con su min() y su guarda) se ejecuta de
+    verdad sin Docker."""
+
+    def __init__(self):
+        self.llamadas = []
+
+    def __call__(self, args, **opciones):
+        self.llamadas.append((list(args), opciones.get("timeout")))
+        return subprocess.CompletedProcess(args, 0, b"", b"")
+
+
+class _RespuestaGoteo:
+    """Respuesta falsa del registro: cada lectura da 4 bytes y adelanta el
+    reloj 30 s, como un servidor que gotea sin agotar nunca el timeout del
+    socket."""
+
+    def __init__(self, reloj):
+        self.reloj = reloj
+        self.trozos = [CONTENIDO_GOTEO[i:i + 4] for i in range(0, len(CONTENIDO_GOTEO), 4)]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *excepcion):
+        return False
+
+    def read1(self, tamano):
+        self.reloj.ahora += 30
+        return self.trozos.pop(0) if self.trozos else b""
+
+
+def autoprueba_plazo():
+    """El plazo global, con un subprocess.run falso y un reloj inyectado,
+    dentro del ejecutar real, sin red ni Docker. Control: con un plazo amplio
+    el falso recibe el timeout pedido (600); si no, los casos son SIN
+    CONCLUSION. Las líneas del plazo agotado y del goteo salen de auditar, el
+    mismo código que usa main. subprocess.run se restaura siempre
+    (try/finally)."""
+    reloj = _RelojFalso()
+    falso = _SubprocesoFalso()
+    original = subprocess.run
+    subprocess.run = falso
+    try:
+        ejecutar(["orden_de_prueba"], 600, None, Plazo(100000, reloj))
+        control = [t for _, t in falso.llamadas] == [600]
+        pasa(control, "a) plazo, control: con el plazo amplio el subprocess.run falso recibe timeout 600")
+        falso.llamadas.clear()
+        ejecutar(["orden_de_prueba"], 600, None, Plazo(30, reloj))
+        negativo("a) plazo: con 30 s restantes el subprocess.run falso recibe timeout 30",
+                 [t for _, t in falso.llamadas] == [30], control)
+        falso.llamadas.clear()
+
+        # Plazo principal agotado: ejecutar no lanza nada, y auditar da la
+        # línea literal y limpia igual.
+        agotado = Plazo(0, reloj)
+        directo, _ = _callado(lambda: ejecutar(["orden_de_prueba"], 600, None, agotado))
+        sin_llamada = isinstance(directo, PlazoAgotado) and not falso.llamadas
+        _, lineas = _callado(lambda: auditar("npm", functools.partial(seccion_npm, True), agotado))
+        argvs = [a for a, _ in falso.llamadas]
+        negativo("a) plazo agotado: ninguna llamada y la linea literal SIN CONCLUSION npm: plazo agotado",
+                 sin_llamada and LINEA_PLAZO_NPM in lineas and argvs == LIMPIEZA_AUTOPRUEBA + LISTADOS_AUTOPRUEBA,
+                 control)
+        negativo("a) plazo: con el plazo principal agotado la limpieza lanza sus 5 docker rm",
+                 argvs[:5] == LIMPIEZA_AUTOPRUEBA, control)
+        falso.llamadas.clear()
+
+        # Goteo: el registro falso da 4 bytes cada 30 s; con 100 s de plazo,
+        # metadatos_registro tiene que cortar y llegar a auditar como plazo
+        # agotado, no como registro ilegible.
+        reloj.ahora = 0
+        aperturas = []
+
+        def abrir(url, timeout):
+            aperturas.append((url, timeout))
+            return _RespuestaGoteo(reloj)
+
+        def seccion_goteo(plazo):
+            return evaluar_npm(informe_npm_sintetico("paquete-goteo", "moderate", "<1.0.1"), 1, LOCK_AUTOPRUEBA,
+                               lambda nombre: metadatos_registro(nombre, plazo, abrir=abrir))
+
+        _, lineas = _callado(lambda: auditar("npm", seccion_goteo, Plazo(100, reloj)))
+        negativo("a) plazo: un goteo en metadatos_registro da la linea literal SIN CONCLUSION npm: plazo agotado",
+                 LINEA_PLAZO_NPM in lineas and aperturas == [(URL_GOTEO, 60)], control and len(aperturas) == 1)
+    finally:
+        subprocess.run = original
+
+
 # ---------------------------------------------------------------------------
 # b) pip-audit
 # ---------------------------------------------------------------------------
-def seccion_pip(control_criterio):
+def seccion_pip(control_criterio, plazo):
     p("=== b) pip-audit sobre los tres ficheros de requisitos de Python")
     control = TEMPORAL / "control_pip"
     escribir(control / "vulnerable.txt", REQUISITO_VULNERABLE)
@@ -799,7 +1073,7 @@ def seccion_pip(control_criterio):
     montajes = [montaje(guion.parent, "/trabajo"), montaje(control, "/control")]
     montajes += [montaje(RAIZ / ruta, destino) for ruta, destino, _ in FICHEROS_PIP]
     r = herramienta("pip", IMG_PYTHON, ["python", "/trabajo/guion.py"], montajes=montajes, red=True,
-                    tmp_exec=True, timeout=1200)
+                    tmp_exec=True, timeout=1200, plazo=plazo)
     resultado = json_de_texto(r.out)
     if r.rc != 0 or not isinstance(resultado, dict):
         # Con !r y sangrado: la salida no puede formar una línea publicable.
@@ -849,16 +1123,21 @@ def seccion_pip(control_criterio):
 # ---------------------------------------------------------------------------
 # c) npm audit
 # ---------------------------------------------------------------------------
-def npm_audit(nombre, directorio):
+def npm_audit(nombre, directorio, plazo):
     # C1: modos del directorio que se monta (solo package.json y el lock).
     fijar_modos([directorio])
     return herramienta(nombre, IMG_NODE, list(ORDEN_NPM_AUDIT), entrypoint="npm", directorio=DIRECTORIO_NPM,
-                       red=True, timeout=600, montajes=[montaje(directorio, DIRECTORIO_NPM)])
+                       red=True, timeout=600, montajes=[montaje(directorio, DIRECTORIO_NPM)], plazo=plazo)
 
 
-def seccion_npm(control_criterio):
+def seccion_npm(control_criterio, plazo):
     p("=== c) npm audit sobre spa/package-lock.json")
-    r = herramienta("npm_version", IMG_NODE, ["--version"], entrypoint="npm", timeout=120)
+
+    def metadatos(nombre):
+        # La lectura del registro también va dentro del plazo principal.
+        return metadatos_registro(nombre, plazo)
+
+    r = herramienta("npm_version", IMG_NODE, ["--version"], entrypoint="npm", timeout=120, plazo=plazo)
     if r.rc != 0 or r.out.strip() != VERSION_NPM:
         p(f"   npm --version: codigo {r.rc}, {r.out.strip()[-60:]!r}")
         raise Parada(f"npm --version no es {VERSION_NPM}: el criterio se leyo en el codigo de esa version")
@@ -866,7 +1145,7 @@ def seccion_npm(control_criterio):
 
     padres = [str(d) for d in pathlib.PurePosixPath(DIRECTORIO_NPM).parents]
     r = herramienta("npm_raiz", IMG_NODE, ["-c", GUION_RAIZ, "sh", CONTROL_RAIZ, *padres], entrypoint="sh",
-                    timeout=120)
+                    timeout=120, plazo=plazo)
     halladas = r.out.split()
     negativo(f"c) ningun package.json en los directorios superiores de {DIRECTORIO_NPM} dentro de la imagen "
              f"({', '.join(padres)})", halladas == [CONTROL_RAIZ], r.rc == 0 and CONTROL_RAIZ in halladas,
@@ -875,9 +1154,9 @@ def seccion_npm(control_criterio):
     # Control: el lock sintético, sin package.json.
     control_dir = TEMPORAL / "npm_control"
     escribir(control_dir / "package-lock.json", json.dumps(LOCK_CONTROL))
-    r = npm_audit("npm_control", control_dir)
+    r = npm_audit("npm_control", control_dir, plazo)
     guardar_json("auditoria_npm_control.json", r.out)
-    veredicto_ctl = evaluar_npm(r.out, r.rc, LOCK_CONTROL, metadatos_registro)
+    veredicto_ctl = evaluar_npm(r.out, r.rc, LOCK_CONTROL, metadatos)
     control_npm = veredicto_ctl[0] == "FALLA" and AVISO_CONTROL_NPM in identificadores_npm(r.out)
     pasa(control_npm, f"c) control: npm audit detecta {AVISO_CONTROL_NPM} en un lock con @angular/common 22.0.0 "
                       "y da FALLA con su fecha")
@@ -894,45 +1173,46 @@ def seccion_npm(control_criterio):
     for fichero in ("package.json", "package-lock.json"):
         shutil.copyfile(RAIZ / "spa" / fichero, real_dir / fichero)
     lock = json_de(real_dir / "package-lock.json")
-    r = npm_audit("npm_real", real_dir)
+    r = npm_audit("npm_real", real_dir, plazo)
     guardar_json("auditoria_npm_real.json", r.out)
     veredicto = veredicto_cobertura(total_npm(r.out), conteo_lock(lock))
     cobertura = veredicto[0] == "PASA"
     informar("c) cobertura", veredicto, control_cobertura)
     if json_de_texto(r.out) is None:
         p(f"   {r.err.strip()[-400:]!r}")
-    informar("c) spa/package-lock.json", evaluar_npm(r.out, r.rc, lock, metadatos_registro),
+    informar("c) spa/package-lock.json", evaluar_npm(r.out, r.rc, lock, metadatos),
              control_criterio and control_npm and control_cobertura and cobertura)
 
 
 # ---------------------------------------------------------------------------
 # s) Limpieza y ejecución
 # ---------------------------------------------------------------------------
-def recursos_previos():
+def recursos_previos(plazo):
     previos = []
     for orden in (["docker", "ps", "-a", "--format", "{{.Names}}"],
                   ["docker", "network", "ls", "--format", "{{.Name}}"],
                   ["docker", "volume", "ls", "--format", "{{.Name}}"]):
-        previos += [n for n in ejecutar(orden, timeout=120).out.split() if n.startswith(PROYECTO)]
+        previos += [n for n in ejecutar(orden, timeout=120, cwd=None, plazo=plazo).out.split()
+                    if n.startswith(PROYECTO)]
     return previos
 
 
-def limpiar():
+def limpiar(plazo):
     for nombre in CONTENEDORES:
-        ejecutar(["docker", "rm", "-f", f"{PROYECTO}_{nombre}"], timeout=120)
+        ejecutar(["docker", "rm", "-f", f"{PROYECTO}_{nombre}"], timeout=120, cwd=None, plazo=plazo)
 
 
-def estado_git():
-    r = ejecutar(["git", "status", "--short", "-uall"], timeout=60, cwd=RAIZ)
+def estado_git(plazo):
+    r = ejecutar(["git", "status", "--short", "-uall"], timeout=60, cwd=RAIZ, plazo=plazo)
     return [linea.rstrip() for linea in r.out.splitlines() if linea.strip()] if r.rc == 0 else None
 
 
-def seccion_s():
+def seccion_s(plazo):
     p("=== s) limpieza")
-    limpiar()
-    restos = recursos_previos()
+    limpiar(plazo)
+    restos = recursos_previos(plazo)
     pasa(not restos, f"s) ningun contenedor, red ni volumen con prefijo {PROYECTO} {restos if restos else ''}".strip())
-    final = estado_git()
+    final = estado_git(plazo)
     if ESTADO_GIT_ARRANQUE is None or final is None:
         sinc("s) no se pudo comparar el estado de Git")
     else:
@@ -951,35 +1231,19 @@ def terminar(modo, parada=False):
     return resultado == "OK"
 
 
-def main():
-    global ESTADO_GIT_ARRANQUE, TEMPORAL
-    argumentos = sys.argv[1:]
-    if argumentos not in (["pip"], ["npm"], ["autoprueba"]):
-        p("uso: python -I tests/security/auditar_dependencias.py pip | npm | autoprueba")
-        return 2
-    modo = argumentos[0]
-    p("=== a) autoprueba del criterio, sin red ni Docker")
-    control_criterio = autoprueba_criterio()
-    if modo == "autoprueba":
-        return 0 if terminar(modo) else 1
-    ESTADO_GIT_ARRANQUE = estado_git()
-    if ejecutar(["docker", "info", "--format", "{{.ServerVersion}}"], timeout=120).rc != 0:
-        p("PARADA: docker info falla")
-        return 0 if terminar(modo, parada=True) else 1
-    previos = recursos_previos()
-    if previos:
-        p(f"PARADA: ya existen recursos con prefijo {PROYECTO}: {previos}")
-        return 0 if terminar(modo, parada=True) else 1
-    TEMPORAL = pathlib.Path(tempfile.mkdtemp(prefix="canario_auditoria_"))
+def auditar(modo, seccion, plazo):
+    """Ejecuta seccion(plazo) con el plazo principal y después la limpieza con
+    su propio plazo, que se crea al empezar la limpieza. Devuelve el texto de
+    la PARADA, o None. Sin red o con el plazo agotado no hay conclusión posible
+    sobre lo que dependía de ellos: SIN CONCLUSION con el mensaje literal de la
+    excepción, y la limpieza (seccion_s) se ejecuta igual. main la llama con
+    seccion_pip o seccion_npm; la autoprueba, con el plazo agotado o con un
+    goteo, para leer la línea que da este mismo código."""
     parada = None
     try:
         try:
-            if modo == "pip":
-                seccion_pip(control_criterio)
-            else:
-                seccion_npm(control_criterio)
-        except SinRed as e:
-            # Sin red no hay conclusión posible sobre lo que dependía de ella.
+            seccion(plazo)
+        except (SinRed, PlazoAgotado) as e:
             sinc(f"{modo}: {e}")
     except Parada as e:
         parada = str(e)
@@ -991,10 +1255,49 @@ def main():
         p("ERROR INESPERADO:")
         p(f"   {traceback.format_exc()!r}")
     finally:
-        if parada is not None:
-            limpiar()
-        else:
-            seccion_s()
+        # La limpieza no depende del plazo principal: si este se agotó, los
+        # contenedores que quedaron se borran igual, con su propio plazo.
+        limpieza = Plazo(PLAZO_LIMPIEZA)
+        try:
+            if parada is not None:
+                limpiar(limpieza)
+            else:
+                seccion_s(limpieza)
+        except PlazoAgotado as e:
+            # Visible, nunca un traceback que se coma RESULTADO GLOBAL.
+            sinc(f"s) limpieza: {e}")
+    return parada
+
+
+def main():
+    global ESTADO_GIT_ARRANQUE, TEMPORAL
+    argumentos = sys.argv[1:]
+    if argumentos not in (["pip"], ["npm"], ["autoprueba"]):
+        p("uso: python -I tests/security/auditar_dependencias.py pip | npm | autoprueba")
+        return 2
+    modo = argumentos[0]
+    p("=== a) autoprueba del criterio, sin red ni Docker")
+    control_criterio = autoprueba_criterio()
+    autoprueba_ordenes()
+    autoprueba_plazo()
+    if modo == "autoprueba":
+        return 0 if terminar(modo) else 1
+    # El plazo principal empieza con la parte que usa Docker: todo lo que
+    # sigue, salvo la limpieza, va dentro de él.
+    plazo = Plazo(PLAZO)
+    ESTADO_GIT_ARRANQUE = estado_git(plazo)
+    if ejecutar(["docker", "info", "--format", "{{.ServerVersion}}"], timeout=120, cwd=None, plazo=plazo).rc != 0:
+        p("PARADA: docker info falla")
+        return 0 if terminar(modo, parada=True) else 1
+    previos = recursos_previos(plazo)
+    if previos:
+        p(f"PARADA: ya existen recursos con prefijo {PROYECTO}: {previos}")
+        return 0 if terminar(modo, parada=True) else 1
+    TEMPORAL = pathlib.Path(tempfile.mkdtemp(prefix="canario_auditoria_"))
+    seccion = seccion_pip if modo == "pip" else seccion_npm
+    try:
+        parada = auditar(modo, functools.partial(seccion, control_criterio), plazo)
+    finally:
         shutil.rmtree(TEMPORAL, ignore_errors=True)
     return 0 if terminar(modo, parada=parada is not None) else 1
 

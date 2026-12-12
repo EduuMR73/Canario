@@ -10,7 +10,8 @@ de las listas de ejecutar_ci.py y copias iguales de sus funciones, y C3:
 .gitleaksignore como lista literal con sus huellas atadas, y cómo lo usa b) de
 verificar_escaneos.py, y la auditoría de dependencias: solo por
 ejecutar_ci.py, con C1 y en modo hostil, y literales_dependencias.py solo con
-constantes literales). Después aplica 237 mutantes, cada
+constantes literales, y el plazo global de la auditoría con sus literales).
+Después aplica 246 mutantes, cada
 uno sobre una copia en memoria, y exige que salga
 su motivo literal entre los motivos (o entre los SIN CONCLUSION, en el
 mutante de la firma) (plan del CI, v3 §5.1 a v9, y oleada 1). Los de ejecución (MUTANTES_EJECUCION) se miden con
@@ -21,6 +22,9 @@ gitleaks (plan v3.1, §3.3, C3, con las condiciones de seguridad y QA). 231 a
 237 son los de la auditoría de dependencias (plan de dependencias v3, §3, C5,
 commit 1, con las condiciones de seguridad y QA); 234 y 235 se miden con la
 autoprueba de la copia mutada de auditar_dependencias.py, sin Docker ni red.
+238 a 246 son los del plazo global de la auditoría (plan C5.3 v4.1, §2 y §4,
+C5.3a): 238 es estático y 239 a 246 se miden, como 234 y 235, con la
+autoprueba de la copia mutada de auditar_dependencias.py (R6 (a) y el plazo).
 Además, 6 casos de YAML fuera del subconjunto que se admite tienen que dar SIN
 CONCLUSION.
 
@@ -1893,6 +1897,7 @@ def revisar(arbol):
     _reglas_medida(arbol, motivos, sin_conclusion)
     _reglas_gitleaks(arbol, motivos)
     _reglas_literales(arbol, motivos)
+    _reglas_plazo(arbol, motivos)
     return motivos, sin_conclusion
 
 
@@ -1930,6 +1935,42 @@ def _reglas_literales(arbol, motivos):
                 literal = False
         if not literal:
             motivos.append(f"{LITERALES} con algo distinto de una constante literal: {nombre}")
+
+
+# C5.3a (plan C5.3 v4.1, §2): el plazo global de auditar_dependencias.py y el
+# de su limpieza, literales escritos a mano aquí (no leídos del fichero que se
+# prueba). Un plazo mayor dejaría que GitHub cortara el job antes de que la
+# auditoría diera su veredicto; uno menor cortaría una ejecución normal. C5.3b
+# compara su suma con el timeout de los jobs.
+PLAZOS_AUDITORIA = {"PLAZO": 1200, "PLAZO_LIMPIEZA": 1020}
+
+
+def _reglas_plazo(arbol, motivos):
+    """Cada plazo se liga una sola vez en todo auditar_dependencias.py (una
+    segunda asignación, un += o un for lo cambiarían sin tocar la línea), en
+    el nivel del módulo, como NOMBRE = entero literal igual al de
+    PLAZOS_AUDITORIA. Si no, motivo "plazo distinto del literal: <nombre>".
+    Límite declarado: las lecturas o escrituras por getattr o globals(), como
+    en R6."""
+    try:
+        modulo = ast.parse(arbol[AUDITAR].decode("utf-8")) if AUDITAR in arbol else None
+    except (SyntaxError, UnicodeDecodeError):
+        modulo = None
+    for nombre, literal in PLAZOS_AUDITORIA.items():
+        ligaduras = [] if modulo is None else [
+            n for n in ast.walk(modulo) if isinstance(n, ast.Name) and n.id == nombre and not isinstance(n.ctx, ast.Load)]
+        asignaciones = [] if modulo is None else [
+            n for n in modulo.body if isinstance(n, ast.Assign) and len(n.targets) == 1
+            and isinstance(n.targets[0], ast.Name) and n.targets[0].id == nombre]
+        valor = None
+        if len(ligaduras) == 1 and len(asignaciones) == 1:
+            try:
+                valor = ast.literal_eval(asignaciones[0].value)
+            except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+                valor = None
+        # type() y no isinstance(): True es un int; 1200.0 == 1200 y no es el literal.
+        if type(valor) is not int or valor != literal:
+            motivos.append(f"plazo distinto del literal: {nombre}")
 
 
 # ---------------------------------------------------------------------------
@@ -2569,6 +2610,33 @@ MUTANTES = [
      f"{LITERALES} con algo distinto de una constante literal: DIAS_ESPERA"),
     (237, nuevo_al_final(LITERALES, "\nimport os\n"),
      f"{LITERALES} con algo distinto de una constante literal: Import"),
+    # Plan C5.3 v4.1, §2 y §4 (C5.3a), plazo global de la auditoría. 238, el
+    # plazo cambiado (estático). 239 a 246 se miden con la autoprueba de la
+    # copia mutada de auditar_dependencias.py (MUTANTES_AUDITORIA): 239 y 240,
+    # npm audit con fix o sin --read-only rompen el argv literal de
+    # npm_control; 241, sin --network none en npm_version; 242, npm_control
+    # con timeout 6000; 243, ejecutar sin el min() con lo que queda; 244,
+    # ejecutar sin la guarda del plazo agotado; 245, metadatos_registro sin
+    # mirar el reloj entre trozos; 246, la limpieza con el plazo principal.
+    (238, en_fichero(AUDITAR, "\nPLAZO = 1200\n", "\nPLAZO = 12000\n"), "plazo distinto del literal: PLAZO"),
+    (239, en_fichero(AUDITAR, "list(ORDEN_NPM_AUDIT)", '[*ORDEN_NPM_AUDIT, "fix"]'),
+     "FALLA a) R6: npm_audit lanza el argv literal completo de npm_control"),
+    (240, en_fichero(AUDITAR, 'f"{PROYECTO}_{nombre}", "--read-only", ', 'f"{PROYECTO}_{nombre}", '),
+     "FALLA a) R6: npm_audit lanza el argv literal completo de npm_control"),
+    (241, en_fichero(AUDITAR, "    if not red:\n", "    if False:\n"),
+     "FALLA a) R6: npm_version lanza el argv literal completo, con --network none, y timeout 120"),
+    (242, en_fichero(AUDITAR, "red=True, timeout=600, montajes=", "red=True, timeout=6000, montajes="),
+     "FALLA a) R6: npm_audit lanza npm_control con timeout 600"),
+    (243, en_fichero(AUDITAR, "    timeout = min(timeout, restante)\n", "    timeout = timeout\n"),
+     "FALLA a) plazo: con 30 s restantes el subprocess.run falso recibe timeout 30"),
+    (244, en_fichero(AUDITAR, '    restante = plazo.restante()\n    if restante <= 0:\n        raise PlazoAgotado("plazo agotado")\n',
+                     "    restante = plazo.restante()\n"),
+     "FALLA a) plazo agotado: ninguna llamada y la linea literal SIN CONCLUSION npm: plazo agotado"),
+    (245, en_fichero(AUDITAR, '                    if plazo.restante() <= 0:\n'
+                              '                        raise PlazoAgotado("plazo agotado")\n', ""),
+     "FALLA a) plazo: un goteo en metadatos_registro da la linea literal SIN CONCLUSION npm: plazo agotado"),
+    (246, en_fichero(AUDITAR, "        limpieza = Plazo(PLAZO_LIMPIEZA)\n", "        limpieza = plazo\n"),
+     "FALLA a) plazo: con el plazo principal agotado la limpieza lanza sus 5 docker rm"),
 ]
 # El mutante cuyo motivo esperado sale como SIN CONCLUSION, no como motivo.
 MUTANTES_SIN_CONCLUSION = {93}
@@ -2579,12 +2647,20 @@ MUTANTES_K5 = {*range(71, 76), *range(82, 238)}
 MUTANTES_EJECUCION = {190, 191, 207, 208, 209, 214, 215, 216}
 # Los que se miden con la autoprueba de la copia mutada de
 # auditar_dependencias.py; dependen del control de la auditoría.
-MUTANTES_AUDITORIA = {234, 235}
+MUTANTES_AUDITORIA = {234, 235, *range(239, 247)}
 # Control de la auditoría: su autoprueba real tiene que dar OK y contener
-# estas líneas, las de los casos que rompen los mutantes 234 y 235.
+# estas líneas, las de los casos que rompen los mutantes 234, 235 y 239 a 246.
 LINEAS_CONTROL_AUDITORIA = (
     "PASA  a) control: pip-audit con un aviso da FALLA con su identificador en una linea sangrada",
     "PASA  a) un aviso low con arreglo da FALLA (ninguna severidad se ignora)",
+    "PASA  a) R6: npm_audit lanza el argv literal completo de npm_control",
+    "PASA  a) R6: npm_audit lanza npm_control con timeout 600",
+    "PASA  a) R6: npm_version lanza el argv literal completo, con --network none, y timeout 120",
+    "PASA  a) plazo, control: con el plazo amplio el subprocess.run falso recibe timeout 600",
+    "PASA  a) plazo: con 30 s restantes el subprocess.run falso recibe timeout 30",
+    "PASA  a) plazo agotado: ninguna llamada y la linea literal SIN CONCLUSION npm: plazo agotado",
+    "PASA  a) plazo: con el plazo principal agotado la limpieza lanza sus 5 docker rm",
+    "PASA  a) plazo: un goteo en metadatos_registro da la linea literal SIN CONCLUSION npm: plazo agotado",
 )
 # Control de ejecución: la autoprueba real tiene que dar OK y contener estas
 # líneas, las de los casos que los mutantes de ejecución tienen que romper.
@@ -2727,8 +2803,8 @@ def autoprueba_auditoria_de(arbol):
 
 
 def control_auditoria(arbol):
-    """Control de los mutantes 234 y 235: la autoprueba real de la auditoría
-    da OK y contiene los casos que esos mutantes rompen."""
+    """Control de los mutantes 234, 235 y 239 a 246: la autoprueba real de la
+    auditoría da OK y contiene los casos que esos mutantes rompen."""
     try:
         codigo, lineas = autoprueba_auditoria_de(arbol)
     except Exception:  # noqa: BLE001
@@ -2737,7 +2813,7 @@ def control_auditoria(arbol):
     ok = (codigo == 0 and lineas[-1:] == ["RESULTADO GLOBAL: OK"]
           and all(linea in lineas for linea in LINEAS_CONTROL_AUDITORIA))
     p(("PASA  " if ok else "SIN CONCLUSION ") + "control de la auditoria: la autoprueba real de auditar_dependencias "
-      "da OK con su caso de pip-audit y el de un aviso low")
+      "da OK con su caso de pip-audit, el de un aviso low y los de R6 y el plazo")
     return ok
 
 
@@ -2782,8 +2858,8 @@ def bateria(arbol):
         for motivo in sin_conclusion:
             p(f"SIN CONCLUSION control: {motivo}")
     numeros = [n for n, _, _ in MUTANTES]
-    if numeros != list(range(1, 238)):
-        p(f"FALLA la lista de mutantes no es 1-237: {numeros}")
+    if numeros != list(range(1, 247)):
+        p(f"FALLA la lista de mutantes no es 1-246: {numeros}")
         mal = True
     control_k5 = control_k5_estatico(arbol) and control_k5_ejecucion(arbol)
     if not control_k5:
