@@ -10,8 +10,9 @@ de las listas de ejecutar_ci.py y copias iguales de sus funciones, y C3:
 .gitleaksignore como lista literal con sus huellas atadas, y cómo lo usa b) de
 verificar_escaneos.py, y la auditoría de dependencias: solo por
 ejecutar_ci.py, con C1 y en modo hostil, y literales_dependencias.py solo con
-constantes literales, y el plazo global de la auditoría con sus literales).
-Después aplica 246 mutantes, cada
+constantes literales, y el plazo global de la auditoría con sus literales, y
+los jobs pip_audit y npm_audit con lo que llega a ejecutarse en ellos).
+Después aplica 261 mutantes, cada
 uno sobre una copia en memoria, y exige que salga
 su motivo literal entre los motivos (o entre los SIN CONCLUSION, en el
 mutante de la firma) (plan del CI, v3 §5.1 a v9, y oleada 1). Los de ejecución (MUTANTES_EJECUCION) se miden con
@@ -25,6 +26,10 @@ autoprueba de la copia mutada de auditar_dependencias.py, sin Docker ni red.
 238 a 246 son los del plazo global de la auditoría (plan C5.3 v4.1, §2 y §4,
 C5.3a): 238 es estático y 239 a 246 se miden, como 234 y 235, con la
 autoprueba de la copia mutada de auditar_dependencias.py (R6 (a) y el plazo).
+247 a 261 son los de los jobs pip_audit y npm_audit (plan C5.3 v4.1, §3 y
+§4, C5.3b), todos estáticos: el veredicto con los dos jobs, el registro de
+npm, las opciones y los ficheros de pip-audit, el guion de pip y dónde se
+leen y se llaman las órdenes (R2 a R6).
 Además, 6 casos de YAML fuera del subconjunto que se admite tienen que dar SIN
 CONCLUSION.
 
@@ -64,34 +69,45 @@ RUNNER = "ubuntu-24.04"
 BATERIAS = ("arranque", "copias", "denuncia", "despliegue", "escaneos", "esqueleto", "esquema", "externo",
             "inyeccion", "login_externo", "personal", "registro", "sesion", "spa", "unitarios", "web")
 # Orden fijo de R en veredicto (v6 §1).
-ORDEN_R = ("workflows", "ruff", "vitest", "c5", "arranque", "copias", "denuncia", "despliegue", "escaneos",
-           "esqueleto", "esquema", "externo", "inyeccion", "login_externo", "personal", "registro", "sesion", "spa",
-           "unitarios", "web", "funcionales")
+ORDEN_R = ("workflows", "ruff", "vitest", "c5", "pip_audit", "npm_audit", "arranque", "copias", "denuncia",
+           "despliegue", "escaneos", "esqueleto", "esquema", "externo", "inyeccion", "login_externo", "personal",
+           "registro", "sesion", "spa", "unitarios", "web", "funcionales")
 JOBS_CI = (*ORDEN_R, "veredicto")
 # K3: literal entero, escrito a mano y no construido con join: así no se
 # deriva de ORDEN_R, que es lo que se compara.
 R_LITERAL = (
     "${{ needs.workflows.result }},${{ needs.ruff.result }},${{ needs.vitest.result }},${{ needs.c5.resul"
-    "t }},${{ needs.arranque.result }},${{ needs.copias.result }},${{ needs.denuncia.result }},${{ needs.d"
-    "espliegue.result }},${"
-    "{ needs.escaneos.result }},${{ needs.esqueleto.result }},${{ needs.esquema.result }},${{ needs.exter"
-    "no.result }},${{ needs.inyeccion.result }},${{ needs.login_externo.result }},${{ needs.personal.resu"
-    "lt }},${{ needs.registro.result }},${{ needs.sesion.result }},${{ needs.spa.result }},${{ needs.unit"
-    "arios.result }},${{ needs.web.result }},${{ needs.funcionales.result }}"
+    "t }},${{ needs.pip_audit.result }},${{ needs.npm_audit.result }},${{ needs.arranque.result }},${{ ne"
+    "eds.copias.result }},${{ needs.denuncia.result }},${{ needs.despliegue.result }},${{ needs.escaneos."
+    "result }},${{ needs.esqueleto.result }},${{ needs.esquema.result }},${{ needs.externo.result }},${{ "
+    "needs.inyeccion.result }},${{ needs.login_externo.result }},${{ needs.personal.result }},${{ needs.r"
+    "egistro.result }},${{ needs.sesion.result }},${{ needs.spa.result }},${{ needs.unitarios.result }},$"
+    "{{ needs.web.result }},${{ needs.funcionales.result }}"
 )
-# K2: los timeouts de ci.yml, provisionales hasta medir R0 (v5 §2).
-TIMEOUTS = {"workflows": 10, "ruff": 10, "vitest": 30, "c5": 45, "arranque": 45, "copias": 45, "denuncia": 60,
-            "despliegue": 45, "escaneos": 90, "esqueleto": 45, "esquema": 60, "externo": 45, "inyeccion": 45,
-            "login_externo": 60, "personal": 120, "registro": 60, "sesion": 45, "spa": 120, "unitarios": 60,
-            "web": 45, "funcionales": 120, "veredicto": 5}
-TEST_LITERAL = 'test "$R" = "' + ",".join(["success"] * 21) + '"'
+# K2: los timeouts de ci.yml, provisionales hasta medir R0 (v5 §2). Los dos
+# de la auditoría (C5.3b) cubren su plazo y su limpieza: lo comprueba
+# _reglas_timeout_auditoria entre literales de este fichero.
+TIMEOUTS = {"workflows": 10, "ruff": 10, "vitest": 30, "c5": 45, "pip_audit": 45, "npm_audit": 45, "arranque": 45,
+            "copias": 45, "denuncia": 60, "despliegue": 45, "escaneos": 90, "esqueleto": 45, "esquema": 60,
+            "externo": 45, "inyeccion": 45, "login_externo": 60, "personal": 120, "registro": 60, "sesion": 45,
+            "spa": 120, "unitarios": 60, "web": 45, "funcionales": 120, "veredicto": 5}
+# K3 (C5.3b): literal entero escrito a mano, con sus 23 "success", y no
+# construido con join: así no se deriva de un número que también podría estar
+# mal.
+TEST_LITERAL = ('test "$R" = "success,success,success,success,success,success,success,success,success,success,'
+                'success,success,success,success,success,success,success,success,success,success,success,success,'
+                'success"')
 GRUPO_LITERAL = "${{ github.workflow }}-${{ github.ref }}"
 PASO_IMAGEN = 'echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"\ntest -n "$ImageVersion"\n'
 ORDENES = {"workflows": ["python3 tests/security/verificar_ci.py", "python3 tests/security/ejecutar_ci.py autoprueba"],
            "ruff": ["python3 tests/security/ejecutar_ci.py ruff"],
            "vitest": ["python3 tests/security/ejecutar_ci.py vitest"],
            "c5": ["python3 tests/security/ejecutar_ci.py c5"],
-           "funcionales": ["python3 tests/security/ejecutar_ci.py funcionales"]}
+           "funcionales": ["python3 tests/security/ejecutar_ci.py funcionales"],
+           # C5.3b: una orden por job, cada una con su lenguaje: dos llamadas
+           # independientes, como pide el enunciado.
+           "pip_audit": ["python3 tests/security/ejecutar_ci.py auditoria pip"],
+           "npm_audit": ["python3 tests/security/ejecutar_ci.py auditoria npm"]}
 for _b in BATERIAS:
     ORDENES[_b] = [f"python3 tests/security/ejecutar_ci.py bateria {_b}"]
 
@@ -848,8 +864,8 @@ def _reglas_ci(doc, texto, motivos):
     if veredicto.get("if") != "always()":
         motivos.append("veredicto sin if: always()")
     necesita = veredicto.get("needs")
-    if not isinstance(necesita, list) or sorted(map(str, necesita)) != sorted(ORDEN_R) or len(necesita) != 21:
-        motivos.append("veredicto no depende de los 21 jobs")
+    if not isinstance(necesita, list) or sorted(map(str, necesita)) != sorted(ORDEN_R) or len(necesita) != 23:
+        motivos.append("veredicto no depende de los 23 jobs")
     pasos = [p for p in veredicto.get("steps") or [] if isinstance(p, dict)]
     if len(pasos) != 2 or not isinstance(pasos[-1].get("env"), dict):
         motivos.append("veredicto con pasos distintos de los literales")
@@ -1898,6 +1914,8 @@ def revisar(arbol):
     _reglas_gitleaks(arbol, motivos)
     _reglas_literales(arbol, motivos)
     _reglas_plazo(arbol, motivos)
+    _reglas_timeout_auditoria(motivos)
+    _reglas_auditoria(arbol, motivos)
     return motivos, sin_conclusion
 
 
@@ -1971,6 +1989,194 @@ def _reglas_plazo(arbol, motivos):
         # type() y no isinstance(): True es un int; 1200.0 == 1200 y no es el literal.
         if type(valor) is not int or valor != literal:
             motivos.append(f"plazo distinto del literal: {nombre}")
+
+
+def _reglas_timeout_auditoria(motivos):
+    """C5.3b (plan C5.3 v4.1, §3): el timeout de los dos jobs de auditoría
+    tiene que ser mayor que el plazo más la limpieza, para que GitHub no los
+    corte antes de que la auditoría dé su veredicto. Es una aserción entre
+    literales de este fichero (TIMEOUTS, comparado con ci.yml, y
+    PLAZOS_AUDITORIA, comparado con auditar_dependencias.py), sin mutante: la
+    bajada del timeout en ci.yml ya la cubre la regla de TIMEOUTS (mutante
+    70). Hoy 45 * 60 = 2700 > 1200 + 1020 = 2220. Si alguien cambia uno de
+    los literales sin el otro, el motivo es visible."""
+    suma = PLAZOS_AUDITORIA["PLAZO"] + PLAZOS_AUDITORIA["PLAZO_LIMPIEZA"]
+    for job in ("pip_audit", "npm_audit"):
+        if not TIMEOUTS[job] * 60 > suma:
+            motivos.append(f"timeout del job menor que el plazo y la limpieza de la auditoria: {job}")
+
+
+# C5.3b (plan C5.3 v4.1, §3; v3, §2; v2, §2): lo que llega a ejecutarse en los
+# jobs pip_audit y npm_audit. Literales escritos a mano aquí, no leídos del
+# fichero que se prueba. R1 (la orden de npm) y su duplicado los ve la
+# autoprueba de auditar_dependencias.py, que compara el argv completo (R6 (a),
+# mutantes 239 a 242); aquí va lo que esa autoprueba no ve.
+# R2: el registro oficial de npm. REGISTRO_NPM también sirve para leer las
+# fechas de publicación (metadatos_registro), así que un registro ajeno daría
+# avisos y fechas de otro sitio.
+REGISTRO_NPM_LITERAL = "https://registry.npmjs.org/"
+ORIGEN_REGISTRO = "_literales.REGISTRO_NPM"
+CARGA_LITERALES = "_cargar_por_ruta('literales_dependencias.py')"
+# R3: --require-hashes exige que todo esté fijado con hash y --disable-pip
+# impide que pip-audit resuelva o instale lo que audita.
+OPCIONES_PIP_LITERAL = ("--require-hashes", "--disable-pip", "--vulnerability-service", "osv",
+                        "--progress-spinner", "off", "--format", "json")
+# R4: los tres ficheros de requisitos de Python; uno que desaparece dejaría de
+# auditarse sin que nada fallara.
+FICHEROS_PIP_LITERAL = (
+    ("requirements.txt", "/repo/requirements.txt", "fastapi"),
+    ("tests/security/requisitos_escaneos.txt", "/repo/requisitos_escaneos.txt", "bandit"),
+    ("tests/funcionales/requisitos.txt", "/repo/requisitos_funcionales.txt", "pytest"),
+)
+# R5: GUION_PIP es código Python que corre dentro del contenedor. La
+# instalación de pip-audit con hashes y solo ruedas (sin código de
+# construcción), y la auditoría con las opciones de orden.json, tal como las da
+# ast.unparse.
+GUION_INSTALAR = ("[sys.executable, '-m', 'pip', '--python', '/tmp/v/bin/python', 'install', '-q', "
+                  "'--require-hashes', '--only-binary', ':all:', '-r', orden['instalar']]")
+GUION_AUDITAR = "{ruta: correr(['/tmp/v/bin/pip-audit', *orden['opciones'], '-r', ruta]) for ruta in orden['ficheros']}"
+# R6 de pip: la orden de pip llega al contenedor por orden.json, y el contenedor
+# solo ejecuta el guion.
+OPCIONES_EN_ORDEN = "list(OPCIONES_PIP_AUDIT)"
+LLAMADA_PIP = ("herramienta('pip', IMG_PYTHON, ['python', '/trabajo/guion.py'], montajes=montajes, red=True, "
+               "tmp_exec=True, timeout=1200, plazo=plazo)")
+
+
+def _modulo(arbol, ruta):
+    """El AST de un fichero del árbol, o un módulo vacío si falta o no se
+    puede analizar: así cada regla de abajo da su motivo ("ausente o
+    duplicada" o "distinto del literal") y nunca calla."""
+    try:
+        return ast.parse(arbol[ruta].decode("utf-8")) if ruta in arbol else ast.Module(body=[], type_ignores=[])
+    except (SyntaxError, UnicodeDecodeError):
+        return ast.Module(body=[], type_ignores=[])
+
+
+def _valor_unico(modulo, nombre):
+    """El valor de NOMBRE = ... si es la única ligadura del nombre en todo el
+    módulo (una segunda asignación, un +=, un for o una asignación dentro de
+    una función lo cambiarían sin tocar la línea) y está en el nivel del
+    módulo. Si no, None."""
+    ligaduras = [n for n in ast.walk(modulo) if isinstance(n, ast.Name) and n.id == nombre
+                 and not isinstance(n.ctx, ast.Load)]
+    asignaciones = [n for n in modulo.body if isinstance(n, ast.Assign) and len(n.targets) == 1
+                    and isinstance(n.targets[0], ast.Name) and n.targets[0].id == nombre]
+    return asignaciones[0].value if len(ligaduras) == 1 and len(asignaciones) == 1 else None
+
+
+def _literal(nodo):
+    try:
+        return ast.literal_eval(nodo)
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+        return None
+
+
+def _funcion_unica(modulo, nombre, motivos):
+    """La función del nivel del módulo, si hay exactamente una. Si no, motivo
+    y un módulo vacío, para que las reglas que dependen de ella den también el
+    suyo."""
+    funciones = [n for n in modulo.body if isinstance(n, ast.FunctionDef) and n.name == nombre]
+    if len(funciones) != 1:
+        motivos.append(f"ausente o duplicada: {nombre}")
+        return ast.Module(body=[], type_ignores=[])
+    return funciones[0]
+
+
+def _lecturas(nodo, nombre):
+    return [n for n in ast.walk(nodo) if isinstance(n, ast.Name) and n.id == nombre and isinstance(n.ctx, ast.Load)]
+
+
+def _lecturas_fuera(modulo, funcion, nombre):
+    dentro = {id(n) for n in _lecturas(funcion, nombre)}
+    return [n for n in _lecturas(modulo, nombre) if id(n) not in dentro]
+
+
+def _reglas_auditoria(arbol, motivos):
+    """R2 a R6 de la auditoría (C5.3b). Límite declarado, como en
+    _reglas_plazo: las lecturas o escrituras por getattr, globals() o un
+    atributo de _literales no las ve el AST."""
+    literales = _modulo(arbol, LITERALES)
+    auditar = _modulo(arbol, AUDITAR)
+    # R2: el registro, literal en literales_dependencias.py, y en
+    # auditar_dependencias.py sacado de ahí y de ningún otro sitio.
+    valor = _valor_unico(literales, "REGISTRO_NPM")
+    if valor is None:
+        motivos.append("ausente o duplicada: REGISTRO_NPM en literales_dependencias.py")
+    elif _literal(valor) != REGISTRO_NPM_LITERAL:
+        motivos.append(f"REGISTRO_NPM distinto del literal: {LITERALES}")
+    valor = _valor_unico(auditar, "REGISTRO_NPM")
+    carga = _valor_unico(auditar, "_literales")
+    if valor is None:
+        motivos.append("ausente o duplicada: REGISTRO_NPM")
+    elif ast.unparse(valor) != ORIGEN_REGISTRO or carga is None or ast.unparse(carga) != CARGA_LITERALES:
+        motivos.append(f"REGISTRO_NPM no viene de literales_dependencias.py: {AUDITAR}")
+    # R3 y R4: las opciones de pip-audit y los tres ficheros, tuplas literales
+    # enteras (type() y no ==: una lista con los mismos valores no es el
+    # literal).
+    for nombre, esperado in (("OPCIONES_PIP_AUDIT", OPCIONES_PIP_LITERAL), ("FICHEROS_PIP", FICHEROS_PIP_LITERAL)):
+        valor = _valor_unico(auditar, nombre)
+        if valor is None:
+            motivos.append(f"ausente o duplicada: {nombre}")
+            continue
+        obtenido = _literal(valor)
+        if type(obtenido) is not tuple or obtenido != esperado:
+            motivos.append(f"{nombre} distinta del literal: {AUDITAR}")
+    # R5: GUION_PIP con ast.parse. La instalación es resultado["instalar"] y
+    # la auditoría, resultado["auditorias"], una sola vez cada una.
+    valor = _valor_unico(auditar, "GUION_PIP")
+    guion = ast.Module(body=[], type_ignores=[])
+    if valor is None:
+        motivos.append("ausente o duplicada: GUION_PIP")
+    elif isinstance(valor, ast.Constant) and isinstance(valor.value, str):
+        with contextlib.suppress(SyntaxError):
+            guion = ast.parse(valor.value)
+    asignadas = {}
+    for n in ast.walk(guion):
+        if (isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Subscript)
+                and ast.unparse(n.targets[0].value) == "resultado" and isinstance(n.targets[0].slice, ast.Constant)):
+            asignadas.setdefault(n.targets[0].slice.value, []).append(n.value)
+    for clave, que in (("instalar", "instalar"), ("auditorias", "auditar")):
+        valores = asignadas.get(clave, [])
+        if len(valores) != 1:
+            motivos.append(f"ausente o duplicada: resultado['{clave}'] en GUION_PIP")
+        else:
+            v = valores[0]
+            if clave == "instalar":
+                ok = (isinstance(v, ast.Call) and ast.unparse(v.func) == "correr" and len(v.args) == 1
+                      and not v.keywords and ast.unparse(v.args[0]) == GUION_INSTALAR)
+            else:
+                ok = isinstance(v, ast.DictComp) and ast.unparse(v) == GUION_AUDITAR
+            if not ok:
+                motivos.append(f"GUION_PIP sin la orden literal de {que}")
+    # R6 de pip: las opciones solo llegan al contenedor por orden.json.
+    seccion_pip = _funcion_unica(auditar, "seccion_pip", motivos)
+    opciones = [v for d in ast.walk(seccion_pip) if isinstance(d, ast.Dict)
+                for k, v in zip(d.keys, d.values, strict=True) if isinstance(k, ast.Constant) and k.value == "opciones"]
+    if len(opciones) != 1 or ast.unparse(opciones[0]) != OPCIONES_EN_ORDEN:
+        motivos.append("orden.json de pip sin list(OPCIONES_PIP_AUDIT)")
+    if _lecturas_fuera(auditar, seccion_pip, "OPCIONES_PIP_AUDIT"):
+        motivos.append("OPCIONES_PIP_AUDIT leida fuera de seccion_pip")
+    if len(_lecturas(seccion_pip, "OPCIONES_PIP_AUDIT")) != 1:
+        motivos.append("ausente o duplicada: lectura de OPCIONES_PIP_AUDIT en seccion_pip")
+    llamadas = [c for c in ast.walk(auditar) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)
+                and c.func.id == "herramienta" and c.args and isinstance(c.args[0], ast.Constant)
+                and c.args[0].value == "pip"]
+    if len(llamadas) != 1:
+        motivos.append("ausente o duplicada: herramienta('pip')")
+    elif ast.unparse(llamadas[0]) != LLAMADA_PIP:
+        motivos.append("llamada de pip distinta del literal")
+    # R6 de npm, lo que no ve la autoprueba: la orden solo se lee en
+    # npm_audit (un alias en otro sitio podría lanzarla con otros
+    # argumentos), y seccion_npm audita el control y el lock real.
+    npm_audit = _funcion_unica(auditar, "npm_audit", motivos)
+    seccion_npm = _funcion_unica(auditar, "seccion_npm", motivos)
+    if _lecturas_fuera(auditar, npm_audit, "ORDEN_NPM_AUDIT"):
+        motivos.append("ORDEN_NPM_AUDIT leida fuera de npm_audit")
+    if len(_lecturas(npm_audit, "ORDEN_NPM_AUDIT")) != 1:
+        motivos.append("ausente o duplicada: lectura de ORDEN_NPM_AUDIT en npm_audit")
+    if len([c for c in ast.walk(seccion_npm) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)
+            and c.func.id == "npm_audit"]) != 2:
+        motivos.append("seccion_npm no llama 2 veces a npm_audit")
 
 
 # ---------------------------------------------------------------------------
@@ -2181,7 +2387,7 @@ MUTANTES = [
     (25, _run_ruff("python3 tests/security/ejecutar_ci.py ruff || true"), "|| true en run"),
     (26, _run_ruff("set +e && python3 tests/security/ejecutar_ci.py ruff"), "set +e en run"),
     (27, en_fichero(CI, "\npermissions: {}\n", "\n"), "falta permissions: {} en la raiz"),
-    (28, en_job("veredicto", "      - funcionales\n", ""), "veredicto no depende de los 21 jobs"),
+    (28, en_job("veredicto", "      - funcionales\n", ""), "veredicto no depende de los 23 jobs"),
     (29, en_job("veredicto", 'test "$R" = "success,', 'test "$R" = "'),
      "veredicto: cadena de test distinta del literal"),
     *[(30 + i, en_job("ruff", PERMISOS_RUFF, PERMISOS_RUFF + f"      {permiso}: write\n"),
@@ -2637,6 +2843,58 @@ MUTANTES = [
      "FALLA a) plazo: un goteo en metadatos_registro da la linea literal SIN CONCLUSION npm: plazo agotado"),
     (246, en_fichero(AUDITAR, "        limpieza = Plazo(PLAZO_LIMPIEZA)\n", "        limpieza = plazo\n"),
      "FALLA a) plazo: con el plazo principal agotado la limpieza lanza sus 5 docker rm"),
+    # Plan C5.3 v4.1, §3 y §4 (C5.3b), los jobs pip_audit y npm_audit y lo que
+    # llega a ejecutarse en ellos, todos estáticos: 247, R con pip_audit y
+    # npm_audit cambiados de orden; 248, la orden de pip en el job npm_audit;
+    # 249 y 250, otro registro de npm o uno que no viene de
+    # literales_dependencias.py (R2); 251 y 252, pip-audit sin
+    # --require-hashes o sin --disable-pip (R3); 253, un fichero de pip
+    # quitado (R4); 254 y 255, el guion sin --only-binary :all: al instalar o
+    # sin las opciones al auditar (R5); 256, una segunda asignación de las
+    # opciones; 257 y 258, las opciones fuera de orden.json o leídas fuera de
+    # seccion_pip; 259, un alias de la orden de npm fuera de npm_audit; 260,
+    # otros argumentos en la llamada de pip; 261, seccion_npm sin auditar el
+    # lock real (R6).
+    (247, en_job("veredicto", "${{ needs.pip_audit.result }},${{ needs.npm_audit.result }}",
+                 "${{ needs.npm_audit.result }},${{ needs.pip_audit.result }}"),
+     "veredicto: R distinta del literal"),
+    (248, en_job("npm_audit", "ejecutar_ci.py auditoria npm\n", "ejecutar_ci.py auditoria pip\n"),
+     "ordenes distintas del literal en npm_audit"),
+    (249, en_fichero(LITERALES, 'REGISTRO_NPM = "https://registry.npmjs.org/"\n',
+                     'REGISTRO_NPM = "https://registry.npmjs.org.ejemplo.com/"\n'),
+     f"REGISTRO_NPM distinto del literal: {LITERALES}"),
+    (250, en_fichero(AUDITAR, "REGISTRO_NPM = _literales.REGISTRO_NPM\n", 'REGISTRO_NPM = "https://registry.npmjs.org/"\n'),
+     f"REGISTRO_NPM no viene de literales_dependencias.py: {AUDITAR}"),
+    (251, en_fichero(AUDITAR, 'OPCIONES_PIP_AUDIT = ("--require-hashes", "--disable-pip", ',
+                     'OPCIONES_PIP_AUDIT = ("--disable-pip", '),
+     f"OPCIONES_PIP_AUDIT distinta del literal: {AUDITAR}"),
+    (252, en_fichero(AUDITAR, 'OPCIONES_PIP_AUDIT = ("--require-hashes", "--disable-pip", ',
+                     'OPCIONES_PIP_AUDIT = ("--require-hashes", '),
+     f"OPCIONES_PIP_AUDIT distinta del literal: {AUDITAR}"),
+    (253, en_fichero(AUDITAR, '    ("tests/funcionales/requisitos.txt", "/repo/requisitos_funcionales.txt", "pytest"),\n',
+                     ""),
+     f"FICHEROS_PIP distinta del literal: {AUDITAR}"),
+    (254, en_fichero(AUDITAR, '"--require-hashes", "--only-binary", ":all:", "-r", orden["instalar"]]',
+                     '"--require-hashes", "-r", orden["instalar"]]'),
+     "GUION_PIP sin la orden literal de instalar"),
+    (255, en_fichero(AUDITAR, '"/tmp/v/bin/pip-audit", *orden["opciones"], "-r", ruta]',
+                     '"/tmp/v/bin/pip-audit", "-r", ruta]'),
+     "GUION_PIP sin la orden literal de auditar"),
+    (256, en_fichero(AUDITAR, '"--progress-spinner", "off", "--format", "json")\n',
+                     '"--progress-spinner", "off", "--format", "json")\nOPCIONES_PIP_AUDIT = ("--format", "json")\n'),
+     "ausente o duplicada: OPCIONES_PIP_AUDIT"),
+    (257, en_fichero(AUDITAR, '"opciones": list(OPCIONES_PIP_AUDIT),', '"opciones": [],'),
+     "orden.json de pip sin list(OPCIONES_PIP_AUDIT)"),
+    (258, en_fichero(AUDITAR, '    p("=== c) npm audit sobre spa/package-lock.json")\n',
+                     '    p("=== c) npm audit sobre spa/package-lock.json")\n    opciones = list(OPCIONES_PIP_AUDIT)\n'),
+     "OPCIONES_PIP_AUDIT leida fuera de seccion_pip"),
+    (259, en_fichero(AUDITAR, '    p("=== c) npm audit sobre spa/package-lock.json")\n',
+                     '    p("=== c) npm audit sobre spa/package-lock.json")\n    o = ORDEN_NPM_AUDIT\n'),
+     "ORDEN_NPM_AUDIT leida fuera de npm_audit"),
+    (260, en_fichero(AUDITAR, '["python", "/trabajo/guion.py"]', '["python", "/trabajo/guion.py", "--otro"]'),
+     "llamada de pip distinta del literal"),
+    (261, en_fichero(AUDITAR, '    r = npm_audit("npm_real", real_dir, plazo)\n', '    r = R(1, "", "")\n'),
+     "seccion_npm no llama 2 veces a npm_audit"),
 ]
 # El mutante cuyo motivo esperado sale como SIN CONCLUSION, no como motivo.
 MUTANTES_SIN_CONCLUSION = {93}
@@ -2858,8 +3116,8 @@ def bateria(arbol):
         for motivo in sin_conclusion:
             p(f"SIN CONCLUSION control: {motivo}")
     numeros = [n for n, _, _ in MUTANTES]
-    if numeros != list(range(1, 247)):
-        p(f"FALLA la lista de mutantes no es 1-246: {numeros}")
+    if numeros != list(range(1, 262)):
+        p(f"FALLA la lista de mutantes no es 1-261: {numeros}")
         mal = True
     control_k5 = control_k5_estatico(arbol) and control_k5_ejecucion(arbol)
     if not control_k5:
