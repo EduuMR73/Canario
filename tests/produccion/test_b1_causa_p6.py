@@ -23,7 +23,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import b1_causa_p6 as B  # noqa: E402
+import b1_causa_p6 as B
 
 # Literales: HEAD de 4ec7d90 (git rev-parse) y SHA-256 de
 # `git show 4ec7d90:tests/produccion/lanzar.py`, medidos el 27/11/2026.

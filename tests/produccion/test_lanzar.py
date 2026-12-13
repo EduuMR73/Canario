@@ -29,10 +29,11 @@ import threading
 import time
 import unittest
 from types import SimpleNamespace
+from typing import ClassVar
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import lanzar as L  # noqa: E402
+import lanzar as L
 
 # Literales de las baterías (tests/security/verificar_denuncia.py:317, 324-330,
 # 347, 396 y verificar_despliegue.py:146), escritos aquí otra vez.
@@ -483,7 +484,7 @@ class P2(unittest.TestCase):
 
 
 class P3(unittest.TestCase):
-    JUSTO = {"estado": 405, "cuerpo": b"", "cabeceras": {"via": "1.1 Caddy"}}
+    JUSTO: ClassVar[dict] = {"estado": 405, "cuerpo": b"", "cabeceras": {"via": "1.1 Caddy"}}
 
     def grande(self, cabeceras=None):
         return {"estado": 413, "cuerpo": C413, "cabeceras": cabeceras or {"connection": "close"}}
@@ -676,7 +677,7 @@ class P5(unittest.TestCase):
         self.assertEqual(L.veredicto_p5(self.filas(estados={7: 429}), True, "")[0], "SIN CONCLUSION")
         # Errores: con 10 sin respuesta quedan 290 (PASA, se publican); con 11, 289.
         diez = {i: 0 for i in range(10)}
-        v, texto, stats = L.veredicto_p5(self.filas(estados=diez), True, "")
+        v, _texto, stats = L.veredicto_p5(self.filas(estados=diez), True, "")
         self.assertEqual((v, stats["errores"]), ("PASA", 10))
         once = {i: 0 for i in range(11)}
         self.assertEqual(L.veredicto_p5(self.filas(estados=once), True, "")[0], "SIN CONCLUSION")
@@ -775,8 +776,8 @@ class P5DeControl(unittest.TestCase):
         for nombre, f in (("421", fila_p5(421, ms=10.0)), ("403", fila_p5(403, ms=10.0)),
                           ("200", fila_p5(200, ms=10.0)), ("404 sin el cuerpo literal", fila_p5(404, cuerpo=b"{}"))):
             ok, texto = self.control(self.filas(cambios={3: f}))
-            self.assertEqual((ok, texto), (False, "P5 de control: 1 de 300 respuestas no son el 404 literal de "
-                                                  "seguimiento"), nombre)
+            self.assertEqual((ok, texto), (False, ("P5 de control: 1 de 300 respuestas no son el 404 literal de "
+                                                   "seguimiento")), nombre)
 
     def test_inicio_del_p5_de_control(self):
         hora = DIA + 21 * 3600
@@ -911,8 +912,8 @@ class P5EnP6(unittest.TestCase):
             self.parches(pila, orden, respuesta=fila_p5(421, ms=10.0))
             L.prueba_p6(ctx)
         self.assertNotIn("p6", orden)
-        self.assertEqual(ctx.salida.veredictos["P6"], ("SIN CONCLUSION", "P5 de control: 300 de 300 respuestas no "
-                                                                         "son el 404 literal de seguimiento"))
+        self.assertEqual(ctx.salida.veredictos["P6"], ("SIN CONCLUSION", ("P5 de control: 300 de 300 respuestas no "
+                                                                          "son el 404 literal de seguimiento")))
 
     def test_la_comprobacion_previa_va_antes_de_la_primera_peticion(self):
         # C7: a las 21:48 la comprobación da Parada después de abrir P5 y sin
@@ -935,8 +936,8 @@ class P5EnP6(unittest.TestCase):
         self.assertEqual(ctx.salida.lineas, [
             "   retraso del planificador: retraso maximo 0.000 s; 0 de 10 por encima de 0.5 s",
             "P5 PASA: p50 40.0 ms, p95 40.0 ms, max 40.0 ms, 10 respuestas, 0 errores",
-            "   para el commit de congelacion: P5_P50_MS = 40.0, P5_P95_MS = 40.0, P5_MAX_MS = 40.0, "
-            "P6_P50_B_MAX_MS = 80.0"])
+            ("   para el commit de congelacion: P5_P50_MS = 40.0, P5_P95_MS = 40.0, P5_MAX_MS = 40.0, "
+             "P6_P50_B_MAX_MS = 80.0")])
         self.assertEqual(len(ctx.salida.filas), 10)
         self.assertEqual(orden, ["p5"] + ["peticion"] * 10)
 
@@ -1214,9 +1215,8 @@ class RolesYCombinar(unittest.TestCase):
 
     def test_combinar_se_niega(self):
         for cambios in ({"head_b": "otro"}, {"ip_b": "198.51.100.10"}):
-            with tempfile.TemporaryDirectory() as d:
-                with self.assertRaises(L.Parada, msg=cambios):
-                    L.combinar(self.preparar(pathlib.Path(d), **cambios))
+            with tempfile.TemporaryDirectory() as d, self.assertRaises(L.Parada, msg=cambios):
+                L.combinar(self.preparar(pathlib.Path(d), **cambios))
 
     def preparar_p6(self, d, control_b, revisado):
         """P6 con dos roles: A con 60 x 404 y 10 x 429 en una ventana, B con 60
@@ -1832,7 +1832,7 @@ class ComparadorRutasPersonal(unittest.TestCase):
         }
         for nombre, nuevo in mutantes.items():
             self.assertNotEqual(nuevo, RUTAS_NUEVO, f"el mutante no cambia nada: {nombre}")
-            igual, motivo = self.comparar(nuevo)
+            igual, _motivo = self.comparar(nuevo)
             self.assertFalse(igual, nombre)
         self.assertEqual(self.comparar(mutantes["dos rutas en otro orden"])[1], "las 3 rutas de A2 cambian de orden")
         self.assertEqual(self.comparar(mutantes["iniciar_sesion sin en_mamparo"])[1],
@@ -2107,24 +2107,24 @@ class BloqueC4(unittest.TestCase):
         otra_imagen = "sha256:" + "ab" * 31 + "ac"
         casos = {
             "C4: el control del script de hash no da el literal: el bloque no sale de este script":
-                dict(texto=bloque_c4(control="CONTROL_HASH_APP " + CONTROL_C4[:-1] + "0")),
+                {"texto": bloque_c4(control="CONTROL_HASH_APP " + CONTROL_C4[:-1] + "0")},
             "C4: el arbol del VPS no esta limpio (PORCELANA_BYTES 1)":
-                dict(texto=bloque_c4(porcelana="PORCELANA_BYTES 1")),
-            "C4: el HEAD local no es un commit": dict(head="1" * 64),
-            "C4: el HEAD del VPS no es el HEAD local": dict(head="2" * 40),
+                {"texto": bloque_c4(porcelana="PORCELANA_BYTES 1")},
+            "C4: el HEAD local no es un commit": {"head": "1" * 64},
+            "C4: el HEAD del VPS no es el HEAD local": {"head": "2" * 40},
             "C4: la linea IMAGEN no es la {{.Image}} de la linea API del mismo bloque":
-                dict(texto=bloque_c4(imagen="IMAGEN " + otra_imagen)),
-            "C4: la imagen en marcha no es la {{.Image}} de P4": dict(api_p4=(STARTED_C4, 0, otra_imagen)),
+                {"texto": bloque_c4(imagen="IMAGEN " + otra_imagen)},
+            "C4: la imagen en marcha no es la {{.Image}} de P4": {"api_p4": (STARTED_C4, 0, otra_imagen)},
             "C4: la linea API no es la de la relectura de P4 (StartedAt o RestartCount)":
-                dict(api_p4=("2026-11-25T19:03:05.6Z", 0, IMAGEN_C4)),
+                {"api_p4": ("2026-11-25T19:03:05.6Z", 0, IMAGEN_C4)},
             "C4: el ENTRYPOINT del contenedor no es el del Dockerfile de HEAD":
-                dict(entrypoint=[x for x in ENTRYPOINT_C4 if x != "--no-access-log"]),
+                {"entrypoint": [x for x in ENTRYPOINT_C4 if x != "--no-access-log"]},
             "C4: el Cmd del contenedor no es el command de la API de docker compose config":
-                dict(cmd=["--host", "10.88.0.4", "--proxy-headers", "--forwarded-allow-ips", "*"]),
+                {"cmd": ["--host", "10.88.0.4", "--proxy-headers", "--forwarded-allow-ips", "*"]},
             "C4: el numero de ficheros de /srv/app (35) no es el de app/ del HEAD (36)":
-                dict(hash_local="HASH_APP 36 " + HASH_C4),
+                {"hash_local": "HASH_APP 36 " + HASH_C4},
             "C4: el codigo de /srv/app del contenedor no es el app/ del HEAD (hash distinto)":
-                dict(hash_local="HASH_APP 35 " + "c" * 63 + "d"),
+                {"hash_local": "HASH_APP 35 " + "c" * 63 + "d"},
         }
         for esperado, cambios in casos.items():
             with self.subTest(esperado):
@@ -2236,8 +2236,8 @@ class ReferenciaC4DesdeGit(unittest.TestCase):
 
 
 def ctx_c4(c4_entrada="c4.txt", **args):
-    base = dict(rol=None, p0_nota=None, p0_revisado=True, c4_entrada=c4_entrada, portapapeles_sin_historial=True,
-                p4_anterior="p4.txt", p4_entrada="p4_relectura.txt")
+    base = {"rol": None, "p0_nota": None, "p0_revisado": True, "c4_entrada": c4_entrada,
+            "portapapeles_sin_historial": True, "p4_anterior": "p4.txt", "p4_entrada": "p4_relectura.txt"}
     base.update(args)
     return SimpleNamespace(produccion=True, args=SimpleNamespace(**base), salida=SalidaFalsa(),
                            conexion=lambda red, sitio="api": Falsa(), reloj=SimpleNamespace(ahora=lambda: 0.0))
@@ -2255,8 +2255,8 @@ def parches_referencia_c4(pila, textos):
 
 
 class C4EnRelecturaYP0(unittest.TestCase):
-    ANALISIS_P4 = {"veredicto": "PASA", "motivo": "x", "started_at": STARTED_C4, "restart_count": 0,
-                   "image": IMAGEN_C4, "formato_valido": False}
+    ANALISIS_P4: ClassVar[dict] = {"veredicto": "PASA", "motivo": "x", "started_at": STARTED_C4, "restart_count": 0,
+                                   "image": IMAGEN_C4, "formato_valido": False}
 
     def relectura(self, c4):
         ctx = ctx_c4()

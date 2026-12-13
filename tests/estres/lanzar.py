@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Lanzador de la prueba de estrés L1 (capacidad y codo, docs/informe-pruebas.md,
 secciones 2 y 3). Se ejecuta en el host, desde la raíz del repo, con la pila
 local parada:
@@ -277,10 +276,10 @@ EXTRAS_POSTGRES = ("log_checkpoints=on", "log_autovacuum_min_duration=0")
 # Argon2id de app/personal.py, como literales: si el fichero cambia, la t
 # medida ya no es la del login y la prueba se detiene.
 LITERALES_ARGON2 = (
-    re.compile(r"^MEMORIA_ARGON2_KIB = 19456$", re.M),
-    re.compile(r"^HASHES_SIMULTANEOS = 2$", re.M),
-    re.compile(r"^ITERACIONES_ARGON2 = 2$", re.M),
-    re.compile(r"^PARALELISMO_ARGON2 = 1$", re.M),
+    re.compile(r"^MEMORIA_ARGON2_KIB = 19456$", re.MULTILINE),
+    re.compile(r"^HASHES_SIMULTANEOS = 2$", re.MULTILINE),
+    re.compile(r"^ITERACIONES_ARGON2 = 2$", re.MULTILINE),
+    re.compile(r"^PARALELISMO_ARGON2 = 1$", re.MULTILINE),
     re.compile(r"PasswordHasher\(time_cost=ITERACIONES_ARGON2, memory_cost=MEMORIA_ARGON2_KIB,\s*"
                r"parallelism=PARALELISMO_ARGON2, hash_len=32, salt_len=16, type=Type\.ID\)"),
 )
@@ -423,8 +422,8 @@ CODIGO_CONTROL = (
 )
 
 PATRON_ALTA = re.compile(r"empresa creada: empresa_id=([0-9a-f-]{36}) identificador_publico=([0-9a-f]{32})")
-PATRON_REDIS = re.compile(r"^\s*image:\s*(redis:\S+@sha256:[0-9a-f]{64})\s*$", re.M)
-PATRON_HERMANAS = re.compile(r"^/sys/devices/system/cpu/cpu(\d+)/topology/thread_siblings_list (\S+)$", re.M)
+PATRON_REDIS = re.compile(r"^\s*image:\s*(redis:\S+@sha256:[0-9a-f]{64})\s*$", re.MULTILINE)
+PATRON_HERMANAS = re.compile(r"^/sys/devices/system/cpu/cpu(\d+)/topology/thread_siblings_list (\S+)$", re.MULTILINE)
 ORDEN_TOPOLOGIA = ("for f in /sys/devices/system/cpu/cpu[0-9]*/topology/thread_siblings_list; "
                    "do echo $f $(cat $f); done")
 PATRON_MARCA = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?Z\s?(.*)$")
@@ -1328,9 +1327,9 @@ def evaluar_control(encarnaciones, muestras, eventos, limites, subidas_padre):
     n_oom_eventos = sum(1 for e in eventos if e["accion"] == "oom")
     vistos = [enc["ultima"]["oom_kill"] >= 1 for enc in encarnaciones]
     r.append((subidas_padre >= 2,
-              f"el contador oom del cgroup padre sube {subidas_padre} veces durante el control (minimo 2). "
-              f"Informacion, no oraculo: oom_kill del hijo visto por encarnacion {vistos}; {n_oom_eventos} "
-              "eventos oom de Docker"))
+              (f"el contador oom del cgroup padre sube {subidas_padre} veces durante el control (minimo 2). "
+               f"Informacion, no oraculo: oom_kill del hijo visto por encarnacion {vistos}; {n_oom_eventos} "
+               "eventos oom de Docker")))
     return r
 
 
@@ -2425,14 +2424,14 @@ def lineas_limitador(lim):
     c, e, a = lim["causas"], lim["esperas_pool"], lim["arranque"]
     n = VENTANA_ARRANQUE_REDIS_S
     lineas = [
-        f"      limitador (causa, informacion): n={lim['total']} pool_agotado={c['pool_agotado']} "
-        f"plazo={c['plazo']} conexion={c['conexion']} permiso={c['permiso']} otra={c['otra']} "
-        f"sin_dato={c[SIN_DATO]} fuera_de_conjunto={c[FUERA_DE_CONJUNTO]} espera_anomala={lim['espera_anomala']}; "
-        f"espera de pool_agotado: "
-        f"<0.25={e['<0.25']} 0.25-0.5={e['0.25-0.5']} >0.5={e['>0.5']} sin_dato={e[SIN_DATO]} "
-        f"fuera_de_conjunto={e[FUERA_DE_CONJUNTO]}; conexion fuera/dentro de los {n} s tras el arranque de Redis "
-        f"{a['conexion']['fuera']}/{a['conexion']['dentro']}; permiso fuera/dentro "
-        f"{a['permiso']['fuera']}/{a['permiso']['dentro']}; arranques de Redis vistos {lim['arranques_redis']}"]
+        (f"      limitador (causa, informacion): n={lim['total']} pool_agotado={c['pool_agotado']} "
+         f"plazo={c['plazo']} conexion={c['conexion']} permiso={c['permiso']} otra={c['otra']} "
+         f"sin_dato={c[SIN_DATO]} fuera_de_conjunto={c[FUERA_DE_CONJUNTO]} espera_anomala={lim['espera_anomala']}; "
+         f"espera de pool_agotado: "
+         f"<0.25={e['<0.25']} 0.25-0.5={e['0.25-0.5']} >0.5={e['>0.5']} sin_dato={e[SIN_DATO]} "
+         f"fuera_de_conjunto={e[FUERA_DE_CONJUNTO]}; conexion fuera/dentro de los {n} s tras el arranque de Redis "
+         f"{a['conexion']['fuera']}/{a['conexion']['dentro']}; permiso fuera/dentro "
+         f"{a['permiso']['fuera']}/{a['permiso']['dentro']}; arranques de Redis vistos {lim['arranques_redis']}")]
     # Cualquier campo ausente o fuera de su conjunto, en cualquier causa. La
     # espera anomala incluye la de pool_agotado (e[SIN_DATO], e[FUERA...]).
     if c[SIN_DATO] or c[FUERA_DE_CONJUNTO] or lim["espera_anomala"] or e[SIN_DATO] or e[FUERA_DE_CONJUNTO]:
@@ -3009,8 +3008,8 @@ def ejecutar_ruta(ej, rep, ruta, n_ruta, ultima, contexto_rep):
             if res is None:
                 res = {"ruta": ruta, "escalon": paso["escalon"], "etiqueta": paso["etiqueta"], "tasa": paso["tasa"],
                        "fuera": False, "cubierto": False, "solo_memoria": corte, "no_evaluable": False,
-                       "motivo_cobertura": "no se lanzo", "sin_conclusion": ["maxVUs/tasa no supera el p95 del "
-                                                                              "SLO: no se lanzo"]}
+                       "motivo_cobertura": "no se lanzo", "sin_conclusion": [("maxVUs/tasa no supera el p95 del "
+                                                                              "SLO: no se lanzo")]}
             res["repeticion"] = rep
             resultados.append(res)
             ej.todos.append(res)
@@ -3231,8 +3230,8 @@ def ejecutar_repeticion(ej, rep, n_reps):
         resultados = [res for r_ruta in rutas for res in r_ruta["resultados"]]
         p(f"=== repeticion {rep} de {n_reps}: reinicios y OOMKilled de los contenedores de Canario (docker inspect)")
         for ident in ej.ids.values():
-            r = ejecutar(["docker", "inspect", "--format", "{{.Name}} reinicios={{.RestartCount}} "
-                          "OOMKilled={{.State.OOMKilled}} estado={{.State.Status}}", ident])
+            r = ejecutar(["docker", "inspect", "--format", ("{{.Name}} reinicios={{.RestartCount}} "
+                          "OOMKilled={{.State.OOMKilled}} estado={{.State.Status}}"), ident])
             p(f"   {r.out.strip()}")
         tabla(resultados)
         for res in resultados:
@@ -3292,7 +3291,7 @@ def agregar(repeticiones):
             f"{ruta} {('ninguno' if c is None else c['etiqueta'])}"
             for ruta in ORDEN_RUTAS for c in [codo_de([x for x in r["resultados"] if x["ruta"] == ruta])]))
     if len(repeticiones) >= 3:
-        distinta, texto = primera_repeticion_distinta(p95s)
+        _distinta, texto = primera_repeticion_distinta(p95s)
         p(f"   repeticion 1 frente al resto: {texto}")
 
 
@@ -5353,7 +5352,7 @@ def comparar_trend_fin(max_trend, max_fin_csv_ms):
         return "PARADA", False, "el Trend fin_relleno_ms falta en resumen.json (D-8)"
     if max_fin_csv_ms is None:
         return None, False, "sin filas del relleno en el CSV: no se puede comparar el Trend fin_relleno_ms (D-8)"
-    diferencia = int(round(max_trend)) - max_fin_csv_ms
+    diferencia = round(max_trend) - max_fin_csv_ms
     texto = (f"max del Trend fin_relleno_ms {max_trend:.0f} y fin maximo del CSV {max_fin_csv_ms}: diferencia "
              f"(Trend - CSV) {diferencia:+d} ms (tolerancia {TOLERANCIA_D8_MS} ms)")
     if abs(diferencia) <= TOLERANCIA_D8_MS:
@@ -8235,7 +8234,7 @@ def informar_humo_l6(ej, f1, f2, agg, datos1, legitimo, oom, m1, m2, resumen1, c
             resumen = json.loads(resumen1.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             resumen = None
-        accion, valido, texto = comparar_trend_fin(maximo_trend(resumen, "fin_relleno_ms"), agg.max_fin_ms)
+        accion, _valido, texto = comparar_trend_fin(maximo_trend(resumen, "fin_relleno_ms"), agg.max_fin_ms)
         p(f"   D-8: {texto}")
         if accion == "PARADA":
             paradas.append(texto)

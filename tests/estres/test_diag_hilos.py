@@ -19,7 +19,7 @@ import types
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import diag_hilos as D  # noqa: E402
+import diag_hilos as D
 
 T0 = 1_800_000_000.0
 # Ventana de la INUNDACIÓN de L2 (fases_de("l2"): carga de 150 a 270 s):
@@ -103,7 +103,7 @@ class TablaDeDecision(unittest.TestCase):
     def test_fila_1_configuracion_efectiva(self):
         self.assertEqual(evaluar(conf=configuracion(forwarded_allow_ips="*"))["decision"], "SIN CONCLUSION")
         self.assertEqual(evaluar(conf=configuracion(proxy_headers=False))["decision"], "SIN CONCLUSION")
-        self.assertEqual(evaluar(conf=configuracion(host="0.0.0.0"))["decision"], "SIN CONCLUSION")  # noqa: S104
+        self.assertEqual(evaluar(conf=configuracion(host="0.0.0.0"))["decision"], "SIN CONCLUSION")
         # Dos líneas de configuración: el proceso arrancó dos veces.
         lista = muestras()
         registros = [configuracion(), configuracion()] + controles() + lista

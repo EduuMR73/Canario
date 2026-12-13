@@ -21,6 +21,7 @@ python lanzar.py y las pruebas usen una unica copia del estado. La parte pura
 (ejecutar_sonda) solo se puede probar ejecutandola, y NO se ha ejecutado."""
 
 import csv
+import itertools
 import json
 import pathlib
 import re
@@ -109,7 +110,7 @@ def condicion_4_primera(ks):
 
 
 def condicion_5_saltos(ks):
-    return all(b - a in SALTOS_K_PERMITIDOS for a, b in zip(ks, ks[1:], strict=False))
+    return all(b - a in SALTOS_K_PERMITIDOS for a, b in itertools.pairwise(ks))
 
 
 def condicion_6_conciliacion(n_marcas, n_iteraciones):

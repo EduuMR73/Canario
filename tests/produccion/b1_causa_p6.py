@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """B1 del bloque 1: causa de las 2 aceptadas (404) ambiguas de A en P6.
 
 Lee peticiones.csv y resumen.json de la carpeta de salida de P6 que se le

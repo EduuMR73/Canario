@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Diagnóstico D2, "dónde espera el login" (plan del bloque 1, v4, §2, A0).
 
 Tiene dos partes en el mismo fichero:
@@ -145,9 +144,7 @@ def es_hilo_anyio(nombre, es_trabajador):
     if nombre.startswith("argon2_"):
         return False
     partes = nombre.rsplit("-", 2)
-    if nombre.endswith("-scheduler") or (len(partes) == 3 and partes[1] == "worker" and partes[2].isdigit()):
-        return False
-    return True
+    return not (nombre.endswith("-scheduler") or (len(partes) == 3 and partes[1] == "worker" and partes[2].isdigit()))
 
 
 def resumen_marco(marco):
@@ -441,22 +438,22 @@ def evaluar_d2(registros, ventana, inicios_k6, reproduccion, fallos_carga=(), il
     # --- fila 3: H-CPU/GIL ------------------------------------------------
     if cpu_proceso >= UMBRAL_CPU_PROCESO or cpu_principal >= UMBRAL_CPU_PRINCIPAL:
         return {"decision": PARADA_M1, "fila": 3, "cifras": cifras,
-                "motivos": [f"H-CPU/GIL: CPU del proceso {cpu_proceso:.2f} (umbral {UMBRAL_CPU_PROCESO}), "
-                            f"hilo principal {cpu_principal:.2f} (umbral {UMBRAL_CPU_PRINCIPAL})"]}
+                "motivos": [(f"H-CPU/GIL: CPU del proceso {cpu_proceso:.2f} (umbral {UMBRAL_CPU_PROCESO}), "
+                             f"hilo principal {cpu_principal:.2f} (umbral {UMBRAL_CPU_PRINCIPAL})")]}
     # --- fila 4: H-hilos --------------------------------------------------
     llenas_ok = llenas * 100 >= UMBRAL_PRESTADOS_PCT * len(validas)
     if (llenas_ok and w_anyio >= UMBRAL_W_ANYIO_S and espera_pool <= MAX_ESPERA_POOL_HILOS
             and frac_sem_argon2 is not None and frac_sem_argon2 >= UMBRAL_FRACCION):
         return {"decision": A2, "fila": 4, "cifras": cifras,
-                "motivos": [f"H-hilos: 40 prestados en {llenas} de {len(validas)} muestras, W_AnyIO {w_anyio:.2f} s, "
-                            f"mediana de requests_waiting {espera_pool}, fraccion semaforo + argon2 "
-                            f"{frac_sem_argon2:.2f}"]}
+                "motivos": [(f"H-hilos: 40 prestados en {llenas} de {len(validas)} muestras, W_AnyIO {w_anyio:.2f} s, "
+                             f"mediana de requests_waiting {espera_pool}, fraccion semaforo + argon2 "
+                             f"{frac_sem_argon2:.2f}")]}
     # --- fila 5: H-bd -----------------------------------------------------
     espera_ok = espera_media_pool == NO_APLICA or espera_media_pool >= UMBRAL_ESPERA_POOL_MS
     if espera_pool >= MIN_ESPERA_POOL_BD and espera_ok and frac_pool is not None and frac_pool >= UMBRAL_FRACCION:
         return {"decision": A2_CON_NOTA, "fila": 5, "cifras": cifras,
-                "motivos": [f"H-bd: mediana de requests_waiting {espera_pool}, espera media {espera_media_pool}, "
-                            f"fraccion pool {frac_pool:.2f}"]}
+                "motivos": [(f"H-bd: mediana de requests_waiting {espera_pool}, espera media {espera_media_pool}, "
+                             f"fraccion pool {frac_pool:.2f}")]}
     # --- fila 6 -----------------------------------------------------------
     return {"decision": PARADA, "fila": 6, "cifras": cifras,
             "motivos": ["ninguna hipotesis de la tabla se cumple"]}
@@ -743,6 +740,7 @@ async def control_semaforo(ctx):
     y _semaforo vuelve a tener sus 2 huecos libres."""
     import anyio
     import anyio.to_thread
+
     from app import personal
     tomados = 0
     visto = None
@@ -804,6 +802,7 @@ async def control_ejecutor_lento(ctx):
     import anyio
     import anyio.to_thread
     from anyio._backends._asyncio import WorkerThread
+
     from app import personal
     centinela = "centinela-" + secrets.token_hex(16)
     original = personal._ejecutor
@@ -848,6 +847,7 @@ async def control_pool(ctx):
     * select pg_sleep(1) en curso: un hilo clasificado como bd_activa."""
     import anyio
     import anyio.to_thread
+
     from app import bd
     pool = bd.crear_pool()
     await anyio.to_thread.run_sync(lambda: pool.open(wait=True, timeout=15))

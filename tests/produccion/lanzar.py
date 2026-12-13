@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Pruebas de producción de Canario: P0, P1, P1b, P2, P3, P4, P5 y P6 de
 docs/informe-pruebas.md (§2, "En producción"), según el plan v3
 (plan-produccion-v3.md). Se ejecuta en el host, desde la raíz del repo, en
@@ -949,7 +948,7 @@ def lineas_del_bloque(texto, inicio, fin):
     """Quita los \\r (Q-7), exige ASCII imprimible sin '?' (QA3: Set-Content
     -Encoding ascii cambia lo que no es ASCII por '?', así que un '?' delata
     texto ajeno) y los delimitadores. Devuelve (lineas interiores, motivo)."""
-    lineas = [linea[:-1] if linea.endswith("\r") else linea for linea in texto.split("\n")]
+    lineas = [linea.removesuffix("\r") for linea in texto.split("\n")]
     for n, linea in enumerate(lineas, start=1):
         if "?" in linea or any(not (32 <= ord(c) <= 126) for c in linea):
             return None, f"linea {n}: caracteres fuera de ASCII imprimible o '?' (texto ajeno)"
@@ -3138,7 +3137,9 @@ def ejecutar_a(llegadas, t0, reloj, fabrica, enviar, parada, duracion, en_vuelo,
         limite = max(fin_mono, time.monotonic()) + PLAZO_SOCKET_S + 1
         for hilo, _ in trabajadores:
             hilo.join(timeout=max(0.0, limite - time.monotonic()))
-        for con in list(propias):
+        # La copia es intencionada: tras join(timeout) un trabajador puede
+        # seguir vivo y añadir su conexión a propias mientras se recorre.
+        for con in list(propias):  # noqa: PERF101
             try:
                 con.close()
             except OSError:
@@ -3621,12 +3622,11 @@ def main(argv=None):
              + (f", rol {args.rol}" if args.rol else ""))
     try:
         ctx = Contexto(args, salida)
-        if args.destino == "produccion" or args.combinar:
-            if not args.combinar:
-                comprobar_push()
-                ctx.anotar_ssh()
-                if args.prueba not in ("p4", "q12") and not args.p0_revisado and args.prueba != "p0":
-                    raise Parada("falta --p0-revisado: Traefik sin revisar (S4)")
+        if args.destino == "produccion" and not args.combinar:
+            comprobar_push()
+            ctx.anotar_ssh()
+            if args.prueba not in ("p4", "q12") and not args.p0_revisado and args.prueba != "p0":
+                raise Parada("falta --p0-revisado: Traefik sin revisar (S4)")
         if args.combinar:
             combinar(ctx)
         else:
@@ -3638,7 +3638,9 @@ def main(argv=None):
             PRUEBAS[args.prueba](ctx)
     except Parada as e:
         salida.veredicto(args.prueba.upper(), PARADA, str(e))
-    except Exception as e:  # noqa: BLE001 - un fallo del script tiene que verse, no tragarse
+    # Un fallo del script tiene que verse, no tragarse: se anota la PARADA y
+    # se relanza.
+    except Exception as e:
         salida.veredicto(args.prueba.upper(), PARADA, f"error inesperado del script: {type(e).__name__}")
         raise
     finally:

@@ -20,11 +20,12 @@ import tempfile
 import time
 import types
 import unittest
+from typing import ClassVar
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import lanzar as L  # noqa: E402
-import sonda_descartes  # noqa: E402
+import lanzar as L
+import sonda_descartes
 
 MIB = 1048576
 ID_API = "a" * 64
@@ -428,7 +429,7 @@ class HuecosAcotados(unittest.TestCase):
 
 
 class Reposo(unittest.TestCase):
-    RES = {"ruta": "login_email", "escalon": "e4", "k6_id": ID_K6, "fin_vm": 1100.0}
+    RES: ClassVar[dict] = {"ruta": "login_email", "escalon": "e4", "k6_id": ID_K6, "fin_vm": 1100.0}
 
     def final(self, fin=1133.0, vivo=True):
         return {"fin_reposo_vm": fin, "lector_vivo_al_final": vivo}
@@ -539,7 +540,7 @@ class Reposo(unittest.TestCase):
 
 
 class SiguienteLanzado(unittest.TestCase):
-    E4 = {"ruta": "login_email", "escalon": "e4", "k6_id": ID_K6, "fin_vm": 1100.0}
+    E4: ClassVar[dict] = {"ruta": "login_email", "escalon": "e4", "k6_id": ID_K6, "fin_vm": 1100.0}
 
     def test_solo_cuenta_la_clave_k6_id(self):
         lanzado = {"ruta": "login_email", "escalon": "e5", "k6_id": ID_K6, "inicio_vm": 1140.0}
@@ -578,8 +579,8 @@ class VeredictoEscalon(unittest.TestCase):
     def test_indicio_de_picos_con_margen(self):
         # 139812864 - 19922945 = 119889919: devuelve más de 19456 KiB.
         self.assertEqual(L.veredicto_escalon_memoria(139812864, 119889919, None),
-                         ("SIN CONCLUSION", "maximo 139812864 B cabe, pero con 2 x 19456 KiB de reservas de Argon2 no "
-                          "muestreadas (179658752 B) no cabe en 167772160 B", "con margen de 2 x 19456 KiB"))
+                         ("SIN CONCLUSION", ("maximo 139812864 B cabe, pero con 2 x 19456 KiB de reservas de Argon2 no "
+                          "muestreadas (179658752 B) no cabe en 167772160 B"), "con margen de 2 x 19456 KiB"))
 
     def test_sin_reposo_valido_dice_el_motivo(self):
         self.assertEqual(L.veredicto_escalon_memoria(139812864, None, "reposo corto")[::2],
@@ -616,24 +617,24 @@ class EvaluarRepeticion(unittest.TestCase):
 
     def test_ultimo_escalon_con_reposo_final_valido_pasa_sin_margen(self):
         lineas, datos, sin_conclusion = self.evaluar([self.ruta()])
-        self.assertEqual(lineas, ["PASA  repeticion 1, login_email__e5 (escalon): memoria maximo 139812864 B <= "
-                                  "167772160 B; retenido estable: sin margen"])
+        self.assertEqual(lineas, [("PASA  repeticion 1, login_email__e5 (escalon): memoria maximo 139812864 B <= "
+                                   "167772160 B; retenido estable: sin margen")])
         self.assertEqual(datos["max_memoria"], 139812864)
         self.assertFalse(sin_conclusion)
 
     def test_misma_serie_truncada_es_sin_conclusion(self):
         lineas, _, sin_conclusion = self.evaluar([self.ruta(ticks_hasta=1105.0)])
-        self.assertEqual(lineas, ["SIN CONCLUSION repeticion 1, login_email__e5 (escalon): memoria maximo 139812864 B "
-                                  "cabe, pero con 2 x 19456 KiB de reservas de Argon2 no muestreadas (179658752 B) no "
-                                  "cabe en 167772160 B; con margen de 2 x 19456 KiB (sin reposo valido: reposo corto)"])
+        self.assertEqual(lineas, [("SIN CONCLUSION repeticion 1, login_email__e5 (escalon): memoria maximo 139812864 B "
+                                   "cabe, pero con 2 x 19456 KiB de reservas de Argon2 no muestreadas (179658752 B) no "
+                                   "cabe en 167772160 B; con margen de 2 x 19456 KiB (sin reposo valido: reposo corto)")])
         self.assertTrue(sin_conclusion)
 
     def test_lector_muerto_al_final_es_sin_conclusion(self):
         lineas, _, _ = self.evaluar([self.ruta(vivo=False)])
-        self.assertEqual(lineas, ["SIN CONCLUSION repeticion 1, login_email__e5 (escalon): memoria maximo 139812864 B "
-                                  "cabe, pero con 2 x 19456 KiB de reservas de Argon2 no muestreadas (179658752 B) no "
-                                  "cabe en 167772160 B; con margen de 2 x 19456 KiB (sin reposo valido: lector muerto "
-                                  "en el reposo final)"])
+        self.assertEqual(lineas, [("SIN CONCLUSION repeticion 1, login_email__e5 (escalon): memoria maximo 139812864 B "
+                                   "cabe, pero con 2 x 19456 KiB de reservas de Argon2 no muestreadas (179658752 B) no "
+                                   "cabe en 167772160 B; con margen de 2 x 19456 KiB (sin reposo valido: lector muerto "
+                                   "en el reposo final)")])
 
     def test_streamers_muertos_al_final_dan_sin_conclusion(self):
         lineas = []
@@ -674,8 +675,8 @@ class EvaluarRepeticion(unittest.TestCase):
 
     def test_solo_memoria_tiene_veredicto(self):
         lineas, datos, _ = self.evaluar([self.ruta(solo_memoria=True)])
-        self.assertEqual(lineas, ["PASA  repeticion 1, login_email__e5 (escalon): memoria maximo 139812864 B <= "
-                                  "167772160 B; retenido estable: sin margen"])
+        self.assertEqual(lineas, [("PASA  repeticion 1, login_email__e5 (escalon): memoria maximo 139812864 B <= "
+                                   "167772160 B; retenido estable: sin margen")])
         self.assertEqual(datos["max_memoria"], 139812864)
 
     def test_no_cubierto_solo_informa(self):
@@ -697,10 +698,10 @@ class EvaluarRepeticion(unittest.TestCase):
                                    "ventana_principal_s": [1140.0, 1240.0]})
         lineas, _, _ = self.evaluar([ruta])
         self.assertEqual(lineas, [
-            "PASA  repeticion 1, login_email__e4 (escalon): memoria maximo 139812864 B <= 167772160 B; retenido "
-            "estable: sin margen",
-            "PASA  repeticion 1, login_email__e5 (escalon): memoria maximo 139000000 B <= 167772160 B; retenido "
-            "estable: sin margen"])
+            ("PASA  repeticion 1, login_email__e4 (escalon): memoria maximo 139812864 B <= 167772160 B; retenido "
+             "estable: sin margen"),
+            ("PASA  repeticion 1, login_email__e5 (escalon): memoria maximo 139000000 B <= 167772160 B; retenido "
+             "estable: sin margen")])
 
 
 class Cobertura(unittest.TestCase):
@@ -775,7 +776,7 @@ class Relojes(unittest.TestCase):
 
 
 class PostgreSQL(unittest.TestCase):
-    ORIGINAL = ["postgres", "-c", "max_connections=20", "-c", "ssl=off"]
+    ORIGINAL: ClassVar[list] = ["postgres", "-c", "max_connections=20", "-c", "ssl=off"]
 
     def test_diferencias_solo_los_dos_c(self):
         nuevo = self.ORIGINAL + ["-c", "log_checkpoints=on", "-c", "log_autovacuum_min_duration=0"]
@@ -895,7 +896,7 @@ class ControlPositivo(unittest.TestCase):
         con_oom_docker = eventos + [ev("oom", "c1", 2.9, clase="control"), ev("oom", "c1", 4.5, clase="control")]
         resultado = L.evaluar_control(encs, muestras, con_oom_docker, limites, 0)
         self.assertFalse(all(ok for ok, _ in resultado))
-        self.assertEqual([t for ok, t in resultado if not ok][0][:30], "el contador oom del cgroup pad")
+        self.assertEqual(next(t for ok, t in resultado if not ok)[:30], "el contador oom del cgroup pad")
         # Una sola subida tampoco basta.
         self.assertFalse(all(ok for ok, _ in L.evaluar_control(encs, muestras, eventos, limites, 1)))
 
@@ -1022,9 +1023,9 @@ class OrquestacionImagen(unittest.TestCase):
     def test_id_mal_formado_en_la_1_da_parada(self):
         # Control positivo: test_control_inicial_una_sola_vez_y_misma_imagen_pasa.
         ej = self.montar(IMAGEN_REF)
-        with mock.patch.object(L, "ejecutar", lambda args, timeout=900: L.R(0, "\n", "")):
-            with self.assertRaises(L.Parada) as ctx:
-                L.preparar_repeticion(ej, 1)
+        with mock.patch.object(L, "ejecutar", lambda args, timeout=900: L.R(0, "\n", "")), \
+                self.assertRaises(L.Parada) as ctx:
+            L.preparar_repeticion(ej, 1)
         self.assertIn("no se obtiene un id de imagen sha256:<64 hex> de api en la repeticion 1", str(ctx.exception))
         self.assertEqual(self.llamadas_control, [])
 
@@ -1032,9 +1033,9 @@ class OrquestacionImagen(unittest.TestCase):
         ej = self.montar(IMAGEN_REF)
         L.preparar_repeticion(ej, 1)
         L.preparar_repeticion(ej, 2)
-        with mock.patch.object(L, "Lector", side_effect=RuntimeError("parada del montaje")) as lector:
-            with self.assertRaises(RuntimeError):
-                L.iniciar_lector(ej, "login")
+        with mock.patch.object(L, "Lector", side_effect=RuntimeError("parada del montaje")) as lector, \
+                self.assertRaises(RuntimeError):
+            L.iniciar_lector(ej, "login")
         self.assertEqual(lector.call_args[0][0], IMAGEN_REF)
 
 
@@ -1333,10 +1334,10 @@ class SandwichJ5ConRecrearApiReal(unittest.TestCase):
     orden; aquí se prueba que la llamada real desde el sandwich es válida y
     que sus textos y PARADAS llevan "J5". Cada negativo se compara con el
     control positivo (`correr()` sin cambios)."""
-    POSITIVO = {"estado": 429, "inicio": 1795342203.0, "fin": 1795342203.1}
-    NEGATIVO = {"estado": 401, "inicio": 1795342213.0, "fin": 1795342213.1}
-    ARGUMENTOS_UP = ["up", "-d", "--force-recreate", "--no-deps", "--no-build", "--wait",
-                     "--wait-timeout", "90", "api"]
+    POSITIVO: ClassVar[dict] = {"estado": 429, "inicio": 1795342203.0, "fin": 1795342203.1}
+    NEGATIVO: ClassVar[dict] = {"estado": 401, "inicio": 1795342213.0, "fin": 1795342213.1}
+    ARGUMENTOS_UP: ClassVar[list] = ["up", "-d", "--force-recreate", "--no-deps", "--no-build", "--wait",
+                                     "--wait-timeout", "90", "api"]
     LINEA_MEDIDA_OK = "recrear_api: 2.5 s (plazo 120 s, espera de salud 90 s)"
 
     @contextlib.contextmanager
@@ -1561,8 +1562,7 @@ class LiteralesArgon2(unittest.TestCase):
 # (docs/informe-pruebas.md y sus erratas E1-E13), no derivados del código que se
 # prueba. Cada comprobación negativa lleva su control positivo.
 # ---------------------------------------------------------------------------
-import csv as _csv  # noqa: E402
-import tempfile  # noqa: E402
+import csv as _csv
 
 
 class Tasas(unittest.TestCase):
@@ -1663,13 +1663,13 @@ class Ejecutar_k6(unittest.TestCase):
                 return L.R(0, estado_json, "")
             return L.R(0, "", "")
 
-        contexto = {"vigilados": lambda: [], "cpus_k6": "4,6", "datos": pathlib.Path("d"),
+        contexto = {"vigilados": list, "cpus_k6": "4,6", "datos": pathlib.Path("d"),
                     "eventos": types.SimpleNamespace(esperar=lambda pred, plazo: any(pred(e) for e in eventos))}
-        with tempfile.TemporaryDirectory() as d:
-            with mock.patch.object(L, "ejecutar", falso), mock.patch.object(L, "medir_desfase", lambda: 0.0), \
-                    mock.patch.object(L, "Estadisticas", lambda c, destino: types.SimpleNamespace(parar=lambda: None)), \
-                    mock.patch.object(L, "p", lambda t: None):
-                res = L.ejecutar_k6(contexto, "prueba", "fases.js", ["--network", "none"], duracion, pathlib.Path(d))
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(L, "ejecutar", falso), mock.patch.object(L, "medir_desfase", lambda: 0.0), \
+                mock.patch.object(L, "Estadisticas", lambda c, destino: types.SimpleNamespace(parar=lambda: None)), \
+                mock.patch.object(L, "p", lambda t: None):
+            res = L.ejecutar_k6(contexto, "prueba", "fases.js", ["--network", "none"], duracion, pathlib.Path(d))
         return res, llamadas
 
     def test_devuelve_sin_conclusion_como_lista_con_el_die_ausente(self):
@@ -1970,7 +1970,7 @@ class DescartesE14(unittest.TestCase):
 
     def test_un_descarte_invalida_las_diez_ventanas_que_lo_contienen(self):
         # Descarte en 15,5: afecta a las ventanas de inicio 6 a 15 y a ninguna mas (E9, E14).
-        ventanas = [(s, 10.0, 50) for s in range(0, 30)]
+        ventanas = [(s, 10.0, 50) for s in range(30)]
         serie = L.serie_cumple(ventanas, 10.0, 500, [15.5])
         malas = [s for s, ok in serie if not ok]
         self.assertEqual(malas, list(range(6, 16)))
@@ -2324,7 +2324,6 @@ class Escenarios(unittest.TestCase):
         self.assertLess(30612 / 3402, 9.0)
 
 
-import collections  # noqa: E402
 
 
 class CsvFases(unittest.TestCase):
@@ -2375,7 +2374,7 @@ class CsvFases(unittest.TestCase):
     # Los cuatro check del humo previo: la fila checks real de L4 (FILA_CHECKS_L4) con la
     # columna check de M2 rellena con los nombres de fases.js de esta copia (humo,
     # check en las líneas 251, 263, 266 y 273).
-    CHECKS_HUMO_PREVIO = [
+    CHECKS_HUMO_PREVIO: ClassVar[list] = [
         "checks,1795546507075,1.000000,humo_previo: denuncia 201 con codigo,,,,,,humo_previo,,ruta=humo,",
         "checks,1795546507082,1.000000,humo_previo: seguimiento 200 con el texto sembrado,,,,,,humo_previo,,ruta=humo,",
         "checks,1795546507086,1.000000,humo_previo: formulario web 200,,,,,,humo_previo,,ruta=humo,",
@@ -2814,18 +2813,18 @@ class ValidezDelGenerador(unittest.TestCase):
 
     def test_cada_causa_da_un_fallo(self):
         casos = {
-            "codigo de k6": dict(k6=self.k6(codigo=1)),
-            "oom de k6": dict(k6=self.k6(oom=True)),
-            "sin T0": dict(t0=None),
-            "alineacion perdida": dict(k6=self.k6(registro="ALINEACION_PERDIDA tarde_ms=9000")),
-            "cpu sin medir": dict(k6=self.k6(desfase=None, motivo_desfase="reloj")),
-            "cpu de k6 alta": dict(cpu={"k6": {"maxima": 321.0}}),
-            "sin muestras de cpu": dict(cpu={"k6": None}),
-            "descartes sin aviso": dict(csv=self.csv(descartes={"seguimiento__base": [1.0]})),
-            "filas ilegibles": dict(csv=self.csv(ilegibles=2)),
-            "protocolo": dict(csv=self.csv(filas=[{"proto": "HTTP/2.0", "estado": 200}])),
-            "sin peticiones": dict(csv=self.csv(filas=[])),
-            "sin conclusion de ejecutar_k6": dict(k6=self.k6(sin_conclusion=["start sin ver"])),
+            "codigo de k6": {"k6": self.k6(codigo=1)},
+            "oom de k6": {"k6": self.k6(oom=True)},
+            "sin T0": {"t0": None},
+            "alineacion perdida": {"k6": self.k6(registro="ALINEACION_PERDIDA tarde_ms=9000")},
+            "cpu sin medir": {"k6": self.k6(desfase=None, motivo_desfase="reloj")},
+            "cpu de k6 alta": {"cpu": {"k6": {"maxima": 321.0}}},
+            "sin muestras de cpu": {"cpu": {"k6": None}},
+            "descartes sin aviso": {"csv": self.csv(descartes={"seguimiento__base": [1.0]})},
+            "filas ilegibles": {"csv": self.csv(ilegibles=2)},
+            "protocolo": {"csv": self.csv(filas=[{"proto": "HTTP/2.0", "estado": 200}])},
+            "sin peticiones": {"csv": self.csv(filas=[])},
+            "sin conclusion de ejecutar_k6": {"k6": self.k6(sin_conclusion=["start sin ver"])},
         }
         for nombre, argumentos in casos.items():
             with self.subTest(nombre):
@@ -2861,9 +2860,8 @@ class ControlesConMocks(unittest.TestCase):
                 if args[:2] == ["docker", "run"]:
                     raise subprocess.TimeoutExpired(args, timeout)
                 return self.resultado()
-            with mock.patch.object(L, "ejecutar", vencido):
-                with self.assertRaises(L.Parada):
-                    L.cliente_control(ej, "x", "10.88.1.2", [L.peticion_control("POST", "/salud", "h")])
+            with mock.patch.object(L, "ejecutar", vencido), self.assertRaises(L.Parada):
+                L.cliente_control(ej, "x", "10.88.1.2", [L.peticion_control("POST", "/salud", "h")])
             # PY-5: 1 peticion x 15 s + 60 s de margen, y el contenedor se borra a la fuerza.
             self.assertEqual(llamadas[0][1], 75)
             # Anti-fuga de L5 (25/11/2026): el cliente anula las etiquetas de
@@ -2881,9 +2879,9 @@ class ControlesConMocks(unittest.TestCase):
                 r = L.cliente_control(ej, "x", "10.88.1.2", [L.peticion_control("POST", "/salud", "h")])
             self.assertEqual(r[0]["estado"], 405)
             # Y un numero de resultados distinto del de peticiones es PARADA.
-            with mock.patch.object(L, "ejecutar", lambda args, timeout=900: self.resultado(out="[]")):
-                with self.assertRaises(L.Parada):
-                    L.cliente_control(ej, "x", "10.88.1.2", [L.peticion_control("POST", "/salud", "h")])
+            with mock.patch.object(L, "ejecutar", lambda args, timeout=900: self.resultado(out="[]")), \
+                    self.assertRaises(L.Parada):
+                L.cliente_control(ej, "x", "10.88.1.2", [L.peticion_control("POST", "/salud", "h")])
 
     def sandwich(self, positivo, negativo, modo="l3"):
         orden = []
@@ -2898,7 +2896,7 @@ class ControlesConMocks(unittest.TestCase):
         # que fallaba de verdad en la repetición 2.
         recrear = mock.create_autospec(L.recrear_api, side_effect=lambda *args, **kwargs: orden.append("recrear_api"))
         ips_previas = {"control": ["198.18.9.9"]}
-        pet = lambda estado, inicio: {"estado": estado, "inicio": inicio, "fin": inicio + 0.1}  # noqa: E731
+        pet = lambda estado, inicio: {"estado": estado, "inicio": inicio, "fin": inicio + 0.1}
         respuestas["j5pos_r2"] = [pet(*positivo)]
         respuestas["j5neg_r2"] = [pet(*negativo)]
         ej = types.SimpleNamespace(id_a="a" * 32, contrasena="x")
@@ -2940,9 +2938,9 @@ class ControlesConMocks(unittest.TestCase):
                 return self.resultado(out="")
             return self.resultado(rc=1, err="error de compose visible")
         with mock.patch.object(L, "p", lambda *a: None), mock.patch.object(L, "ejecutar", ejecutar), \
-                mock.patch.object(L, "dc", lambda *a, **k: self.resultado(out=config)):
-            with self.assertRaises(L.Parada) as contexto:
-                L.comprobar_origen_produccion()
+                mock.patch.object(L, "dc", lambda *a, **k: self.resultado(out=config)), \
+                self.assertRaises(L.Parada) as contexto:
+            L.comprobar_origen_produccion()
         self.assertIn("error de compose visible", str(contexto.exception))
 
     def test_origen_de_produccion(self):
@@ -2961,21 +2959,20 @@ class ControlesConMocks(unittest.TestCase):
             with mock.patch.object(L, "ejecutar", ejecutar("", config)):
                 L.comprobar_origen_produccion()
             # Cambios sin commitear en proxy/: PARADA.
-            with mock.patch.object(L, "ejecutar", ejecutar(" M proxy/comun.caddy\n", config)):
-                with self.assertRaises(L.Parada):
-                    L.comprobar_origen_produccion()
+            with mock.patch.object(L, "ejecutar", ejecutar(" M proxy/comun.caddy\n", config)), \
+                    self.assertRaises(L.Parada):
+                L.comprobar_origen_produccion()
             # El override difiere de compose.produccion.yaml: PARADA.
             otro = json.dumps({"services": {"caddy": {"command": ["otro"]}}, "networks": {"edge": {"internal": True}}})
-            with mock.patch.object(L, "ejecutar", ejecutar("", otro)):
-                with self.assertRaises(L.Parada):
-                    L.comprobar_origen_produccion()
+            with mock.patch.object(L, "ejecutar", ejecutar("", otro)), self.assertRaises(L.Parada):
+                L.comprobar_origen_produccion()
 
 
 class SondaDeDescartes(unittest.TestCase):
     """E16: las seis condiciones de la sonda de E14, con el patron REAL de k6."""
     T0 = 1795342200.0
     # Patron real: descarta 0,5 a 2,0, lanza la de 2,5, descarta 3,0 a 4,5, lanza la de 5,0, y asi hasta 12,0.
-    REAL = [0.5, 1.0, 1.5, 2.0, 3.0, 3.5, 4.0, 4.5, 5.5, 6.0, 6.5, 7.0, 8.0, 8.5, 9.0, 9.5, 10.5, 11.0, 11.5, 12.0]
+    REAL: ClassVar[list] = [0.5, 1.0, 1.5, 2.0, 3.0, 3.5, 4.0, 4.5, 5.5, 6.0, 6.5, 7.0, 8.0, 8.5, 9.0, 9.5, 10.5, 11.0, 11.5, 12.0]
 
     def evaluar(self, relativas, iteraciones=5):
         return sonda_descartes.evaluar_marcas([self.T0 + r for r in relativas], self.T0, iteraciones)
@@ -3223,7 +3220,7 @@ class ConexionDelSandwichEnLasRepeticiones(unittest.TestCase):
     class Corte(Exception):
         pass
 
-    PLAN = {1: ["10.0.0.1"], 2: ["10.0.0.2"], 3: ["10.0.0.3"]}
+    PLAN: ClassVar[dict] = {1: ["10.0.0.1"], 2: ["10.0.0.2"], 3: ["10.0.0.3"]}
     # 2026-11-22 23:43:20 UTC: a 1000 s de las 00:00 UTC (1795392000).
     HORA_CERCA = 1795391000.0
     # A 50 000 s de las 00:00 UTC: ninguna repetición (1306 s o 1816 s) la cruza.
@@ -3313,7 +3310,7 @@ class LimpiezaDeLaSonda(unittest.TestCase):
     vacíos cuando el recurso no existe. NO se midió un contenedor en marcha que
     pase por "removing". Los textos de Docker que solo hacen de relleno llevan
     el comentario "ilustrativo: el código no lo interpreta"."""
-    CONSTANTES = {"prefijo": "p_", "usuario_api": "1:1", "usuario_k6": "2:2", "memoria_k6": "1g"}
+    CONSTANTES: ClassVar[dict] = {"prefijo": "p_", "usuario_api": "1:1", "usuario_k6": "2:2", "memoria_k6": "1g"}
     MOTIVO_K6 = "la sonda supera el plazo de 300 s: ['docker', 'run', '--rm']"
     # Llamadas de limpieza, literales completos (argumentos y plazo).
     RM_LENTO = (["docker", "rm", "-f", "p_sonda_lento"], 120)
@@ -3321,7 +3318,7 @@ class LimpiezaDeLaSonda(unittest.TestCase):
     RM_RED = (["docker", "network", "rm", "p_sonda_red"], 120)
     LS_PS = (["docker", "ps", "-a", "--filter", "label=canario.estres=sonda", "--format", "{{.Names}}"], 60)
     LS_RED = (["docker", "network", "ls", "--filter", "label=canario.estres=sonda", "--format", "{{.Name}}"], 60)
-    CINCO = [RM_LENTO, RM_K6, RM_RED, LS_PS, LS_RED]
+    CINCO: ClassVar[list] = [RM_LENTO, RM_K6, RM_RED, LS_PS, LS_RED]
     CREAR_RED = (["docker", "network", "create", "--internal", "--label", "canario.estres=sonda", "p_sonda_red"], 120)
     # Los tres avisos de "sigue existiendo" con todo en rc 0 y sin stderr.
     SIGUE_LENTO = "contenedor p_sonda_lento sigue existiendo tras el borrado (docker rm -f: codigo 0)"
@@ -3440,8 +3437,8 @@ class LimpiezaDeLaSonda(unittest.TestCase):
             tuple(self.RM_RED[0]): self.respuesta(1, "", "Error response from daemon: network p_sonda_red not found\n"),
         }
         r = self.sonda(reglas, crear=crear)
-        self.assertEqual(r.resultado, ([], 0, None, "no se crea la red de la sonda: "
-                                       "'Error response from daemon: Pool overlaps with other one on this address space'"))
+        self.assertEqual(r.resultado, ([], 0, None, ("no se crea la red de la sonda: "
+                                       "'Error response from daemon: Pool overlaps with other one on this address space'")))
         self.assertEqual(r.avisos, [])
         self.assertEqual(r.todas, [self.CREAR_RED] + self.CINCO)
 
@@ -3548,8 +3545,8 @@ class LimpiezaDeLaSonda(unittest.TestCase):
         self.assertEqual(ausente.llamadas, self.CINCO)
         presente = self.sonda(regla, ps="p_sonda_lento\n")
         self.assertEqual(presente.avisos, [
-            "contenedor p_sonda_lento sigue existiendo tras el borrado "
-            "(docker rm -f: no se puede lanzar docker (OSError: v))"])
+            ("contenedor p_sonda_lento sigue existiendo tras el borrado "
+             "(docker rm -f: no se puede lanzar docker (OSError: v))")])
         self.assertEqual(presente.llamadas, self.CINCO)
 
     def test_h_una_excepcion_durante_la_medida_se_relanza_tras_limpiar_y_avisar(self):
@@ -3718,8 +3715,8 @@ class LimpiezaDeLaSonda(unittest.TestCase):
                 L.comprobar_sonda_descartes(ej)
             sin_conclusion = L.estado["sin_conclusion"]
         self.assertEqual(lineas, [
-            "SIN CONCLUSION limpieza de la sonda de descartes: red canario_estres_sonda_red sigue existiendo "
-            "tras el borrado (docker network rm: codigo 0)"])
+            ("SIN CONCLUSION limpieza de la sonda de descartes: red canario_estres_sonda_red sigue existiendo "
+             "tras el borrado (docker network rm: codigo 0)")])
         self.assertEqual(str(contexto.exception),
                          "sonda de descartes de k6 (E14): la sonda supera el plazo de 300 s: ['docker', 'run', '--rm']")
         self.assertTrue(sin_conclusion)
@@ -4082,8 +4079,8 @@ class AnalisisSintetico(unittest.TestCase):
                                                 "Actor": {"ID": "f" * 64, "Attributes": atributos}}))
         vig = self.vigilar(eventos=[evento("otro")])
         self.assertEqual([f["motivo"] for f in vig["fallos"]],
-                         ["repeticion 1: eventos de contenedores con un valor desconocido de canario.estres: "
-                          "['canario_estres_raro']"])
+                         [("repeticion 1: eventos de contenedores con un valor desconocido de canario.estres: "
+                           "['canario_estres_raro']")])
         self.assertEqual(vig["muertes"], [])
         # Control: el mismo evento con canario.estres=lector no da nada.
         vig = self.vigilar(eventos=[evento("lector")])
@@ -4141,7 +4138,7 @@ class EventosPorRepeticion(unittest.TestCase):
         verdad. sonda, k6 y dormir permiten sustituir la clase de la sonda,
         ejecutar_k6 y time.sleep por falsos que anotan."""
         original = L.guardar_eventos
-        falso = types.SimpleNamespace(parar=lambda: None, copia_ticks=lambda: [])
+        falso = types.SimpleNamespace(parar=lambda: None, copia_ticks=list)
 
         def contar(destino, eventos):
             llamadas.append(destino)
@@ -4232,7 +4229,7 @@ class EventosPorRepeticion(unittest.TestCase):
         self.assertNotIn("crear", self.orden_sonda_l2(True))
 
     # --- La misma pareja para L1 (ejecutar_repeticion) -------------------------
-    DATOS_REP_L1 = {"max_memoria": None, "muertes": 0, "muerte_en_login": False}
+    DATOS_REP_L1: ClassVar[dict] = {"max_memoria": None, "muertes": 0, "muerte_en_login": False}
 
     def ej_l1(self, d, eventos):
         return types.SimpleNamespace(salida=pathlib.Path(d), eventos=types.SimpleNamespace(copia=lambda: list(eventos)),
@@ -4399,7 +4396,7 @@ class EstimacionDeTiempo(unittest.TestCase):
     def test_el_sandwich_espera_a_la_ventana_con_120_s_de_margen(self):
         pedidos = []
         base = 1795342203.0
-        pet = lambda e, t: {"estado": e, "inicio": t, "fin": t + 0.1}  # noqa: E731
+        pet = lambda e, t: {"estado": e, "inicio": t, "fin": t + 0.1}
         respuestas = {"j5pos_r2": [pet(429, base)], "j5neg_r2": [pet(401, base + 10)]}
         # create_autospec con la firma real (ej, rep, *, etiqueta): el doble
         # anterior, `lambda ej: None`, aceptaba la llamada vieja y rota.
@@ -4519,9 +4516,9 @@ class ParadaEnCurso(unittest.TestCase):
             raise self.Fin()
 
         parches = [mock.patch.object(sys, "argv", argv),
-                   mock.patch.object(L, "estado_git", lambda: []),
+                   mock.patch.object(L, "estado_git", list),
                    mock.patch.object(L, "head_repo", lambda: "a" * 40),
-                   mock.patch.object(L, "ignorados_git", lambda: []),
+                   mock.patch.object(L, "ignorados_git", list),
                    mock.patch.object(L, "etiquetas_git", lambda: ["H app/a.py"]),
                    mock.patch.object(L, "comprobaciones_previas", lambda: None),
                    mock.patch.object(L, "leer_topologia", lambda: [(0, 1)]),
@@ -4532,7 +4529,7 @@ class ParadaEnCurso(unittest.TestCase):
                    mock.patch.object(L, "preparar_overrides", lambda *a, **k: []),
                    mock.patch.object(L, "preparar_override_postgres", lambda temporal: None),
                    mock.patch.object(L, "dc", lambda *a, **k: L.R(0, "", "")),
-                   mock.patch.object(L, "recursos_previos", lambda: []),
+                   mock.patch.object(L, "recursos_previos", list),
                    mock.patch.object(L, "escanear_texto_final", lambda ej: None),
                    mock.patch.object(L, "terminar", terminar_falso)]
         if ejecutar_l1 is not None:
@@ -4799,11 +4796,11 @@ class SalidaLimitador(unittest.TestCase):
                   (102.0, evento_lim("conexion", "<0.25"))]
         self.assertEqual(
             L.lineas_limitador(self.resumen(lineas, [100.0])),
-            ["      limitador (causa, informacion): n=3 pool_agotado=2 plazo=0 conexion=1 permiso=0 otra=0 "
-             "sin_dato=0 fuera_de_conjunto=0 espera_anomala=0; espera de pool_agotado: <0.25=1 0.25-0.5=1 >0.5=0 "
-             "sin_dato=0 "
-             "fuera_de_conjunto=0; conexion fuera/dentro de los 10 s tras el arranque de Redis 0/1; permiso "
-             "fuera/dentro 0/0; arranques de Redis vistos 1"])
+            [("      limitador (causa, informacion): n=3 pool_agotado=2 plazo=0 conexion=1 permiso=0 otra=0 "
+              "sin_dato=0 fuera_de_conjunto=0 espera_anomala=0; espera de pool_agotado: <0.25=1 0.25-0.5=1 >0.5=0 "
+              "sin_dato=0 "
+              "fuera_de_conjunto=0; conexion fuera/dentro de los 10 s tras el arranque de Redis 0/1; permiso "
+              "fuera/dentro 0/0; arranques de Redis vistos 1")])
         # Sin eventos: una línea que lo dice.
         self.assertEqual(L.lineas_limitador(self.resumen([], [])), ["      limitador (causa): sin eventos"])
 
@@ -4895,8 +4892,8 @@ class DeFicheroAResumen(unittest.TestCase):
         self.assertEqual(res["senales"]["limitador_no_disponible"]["total"], 3)
         # Control positivo: una línea antigua (sin causa) sigue contando en SENALES y sale como anomalía.
         antigua = [(1795464000.0, "ERROR canario.limitador: EVENTO limitador_no_disponible: ConnectionError"),
-                   (1795464001.0, "ERROR canario.limitador: EVENTO limitador_no_disponible: ConnectionError "
-                                  "causa=plazo espera=<0.25 basura")]
+                   (1795464001.0, ("ERROR canario.limitador: EVENTO limitador_no_disponible: ConnectionError "
+                                   "causa=plazo espera=<0.25 basura"))]
         res2 = {"principal": {"ventana_ms": [1795463990000, 1795464010000]}}
         L.senales_escalon(antigua, {}, res2, [])
         self.assertEqual(res2["senales"]["limitador_no_disponible"]["total"], 2)
@@ -4946,11 +4943,11 @@ class ArranquesDeRedisYSenalesPorFase(unittest.TestCase):
 # Todos los valores esperados son literales escritos aquí, no salen del código
 # que se prueba; cada negativa lleva su control positivo en la misma prueba.
 # ---------------------------------------------------------------------------
-import builtins  # noqa: E402
-import inspect  # noqa: E402
-import ipaddress  # noqa: E402
-import math  # noqa: E402
-import os  # noqa: E402
+import builtins
+import inspect
+import ipaddress
+import math
+import os
 
 DIR_ESTRES = pathlib.Path(__file__).resolve().parent
 # 00:00 UTC de un día cualquiera, múltiplo de 3600 y de 86400 (1795392000 / 86400 = 20780).
@@ -5022,8 +5019,10 @@ class L5IpCompartida(unittest.TestCase):
                     wb.assert_not_called()
                     # Controles positivos de la prueba, con los mismos parches activos.
                     print(centinela + "-CONTROL")
-                    with self.assertRaises(AssertionError):
-                        builtins.open("x", "w")
+                    # open lanza el AssertionError del parche antes de devolver el
+                    # fichero, así que el with no llega a entrar.
+                    with self.assertRaises(AssertionError), builtins.open("x", "w"):
+                        pass
                 listado = os.listdir(d)
             finally:
                 os.chdir(anterior)
@@ -5482,7 +5481,7 @@ class FaseDosYPlazos(unittest.TestCase):
 
     def flujo_l6(self, padre, espera, rep=1):
         # Tanda 3 (PY-7): recibe rep y plan_ips tiene las repeticiones 1 y 2.
-        ej = types.SimpleNamespace(eventos=types.SimpleNamespace(copia=lambda: []), salida=None,
+        ej = types.SimpleNamespace(eventos=types.SimpleNamespace(copia=list), salida=None,
                                    plan_ips={1: {"legitimo_l6": ["198.18.0.1"], "strict_falsas": []},
                                              2: {"legitimo_l6": ["198.18.0.2"], "strict_falsas": []}},
                                    ids={}, ids_empresas=[], mantenimientos=[])
@@ -5917,17 +5916,16 @@ class EscenariosYArranqueDeL6(unittest.TestCase):
         def fin():
             raise Fin()
         with mock.patch.object(sys, "argv", ["lanzar.py", "--l5", "--humo"]), mock.patch.object(L, "p", lineas.append), \
-                mock.patch.object(L, "terminar_con_parada", fin):
-            with self.assertRaises(Fin):
-                L.main()
+                mock.patch.object(L, "terminar_con_parada", fin), self.assertRaises(Fin):
+            L.main()
         self.assertIn("PARADA: --humo solo vale con --l6", lineas)
 
     def test_l6_con_mas_de_una_repeticion_es_parada(self):
         # Tanda 3 (P-L6): con 3 repeticiones L6 ya no es PARADA (sería una medida
         # real); 4 sigue siendo "más de una" y sigue siendo PARADA, ahora por P-L6.
-        with tempfile.TemporaryDirectory() as d:
-            with mock.patch.object(L, "p", lambda *a: None), self.assertRaises(L.Parada) as ctx:
-                L.ejecutar_modo("l6", None, pathlib.Path(d), pathlib.Path(d), [0], [1], 4)
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(L, "p", lambda *a: None), self.assertRaises(L.Parada) as ctx:
+            L.ejecutar_modo("l6", None, pathlib.Path(d), pathlib.Path(d), [0], [1], 4)
         self.assertEqual(str(ctx.exception), "L6 se mide con 3 repeticiones (P-L6): --repeticiones 3")
 
     def test_override_de_redis_compara_con_lo_que_resuelve_compose(self):
@@ -5944,9 +5942,9 @@ class EscenariosYArranqueDeL6(unittest.TestCase):
             texto = (pathlib.Path(d) / "redis_humo.yml").read_text(encoding="utf-8")
             self.assertIn('      - "4mb"\n', texto)
             # Si compose resuelve otra cosa (algo mas que --maxmemory), PARADA.
-            with mock.patch.object(L, "dc", config(original, humo + ["--loglevel", "debug"])):
-                with self.assertRaises(L.Parada):
-                    L.preparar_override_redis(pathlib.Path(d), "4mb")
+            with mock.patch.object(L, "dc", config(original, humo + ["--loglevel", "debug"])), \
+                    self.assertRaises(L.Parada):
+                L.preparar_override_redis(pathlib.Path(d), "4mb")
 
     def test_lineas_despues_de_la_fase_2(self):
         # Hasta 2 s despues del fin de la fase 2, informacion; despues, SIN CONCLUSION.
@@ -5961,9 +5959,9 @@ class D2(unittest.TestCase):
     tabla de decisión se prueba en test_diag_hilos.py."""
 
     FUENTE = pathlib.Path("C:/repo con espacios/tests/estres/diag_hilos.py")
-    API = {"image": "canario_estres-api", "command": ["--host", "10.88.0.4", "--proxy-headers",
-                                                      "--forwarded-allow-ips", "10.88.0.2"],
-           "read_only": True, "cap_drop": ["ALL"], "pids_limit": 64, "mem_limit": "268435456"}
+    API: ClassVar[dict] = {"image": "canario_estres-api",
+                           "command": ["--host", "10.88.0.4", "--proxy-headers", "--forwarded-allow-ips", "10.88.0.2"],
+                           "read_only": True, "cap_drop": ["ALL"], "pids_limit": 64, "mem_limit": "268435456"}
 
     def con_override(self, **cambios):
         despues = {**self.API, "entrypoint": ["python"], "command": ["-I", "-B", "-u", "/diag/diag_hilos.py"],
@@ -5979,9 +5977,9 @@ class D2(unittest.TestCase):
 
     def test_ejecutar_modo_d2_con_tres_repeticiones_es_parada_antes_de_docker(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(L, "p", lambda *a: None), \
-                mock.patch.object(L, "ejecutar", side_effect=AssertionError("no debe tocar Docker")):
-            with self.assertRaises(L.Parada):
-                L.ejecutar_modo("l2", 0.0196, pathlib.Path(d), pathlib.Path(d), [0], [1], 3, d2=True)
+                mock.patch.object(L, "ejecutar", side_effect=AssertionError("no debe tocar Docker")), \
+                self.assertRaises(L.Parada):
+            L.ejecutar_modo("l2", 0.0196, pathlib.Path(d), pathlib.Path(d), [0], [1], 3, d2=True)
 
     def test_main_d2_con_repeticiones_2_es_parada(self):
         lineas = []
@@ -5992,9 +5990,9 @@ class D2(unittest.TestCase):
         def fin():
             raise Fin()
         with mock.patch.object(sys, "argv", ["lanzar.py", "--d2", "--t", "0.0196", "--repeticiones", "2"]), \
-                mock.patch.object(L, "p", lineas.append), mock.patch.object(L, "terminar_con_parada", fin):
-            with self.assertRaises(Fin):
-                L.main()
+                mock.patch.object(L, "p", lineas.append), mock.patch.object(L, "terminar_con_parada", fin), \
+                self.assertRaises(Fin):
+            L.main()
         self.assertIn("PARADA: --d2 se mide con una sola repeticion (--repeticiones 2)", lineas)
 
     def test_yaml_del_override(self):
@@ -6033,9 +6031,9 @@ class D2(unittest.TestCase):
             with mock.patch.object(L, "dc", config(self.API, self.con_override())):
                 L.preparar_override_d2(pathlib.Path(d))
             self.assertEqual(L.BASE[-2:], ["-f", str(pathlib.Path(d) / "d2_api.yml")])
-            with mock.patch.object(L, "dc", config(self.API, self.con_override(mem_limit="1g"))):
-                with self.assertRaises(L.Parada):
-                    L.preparar_override_d2(pathlib.Path(d))
+            with mock.patch.object(L, "dc", config(self.API, self.con_override(mem_limit="1g"))), \
+                    self.assertRaises(L.Parada):
+                L.preparar_override_d2(pathlib.Path(d))
 
     def test_registros_d2(self):
         lineas = [(1.0, "INFO canario.arranque: LIMITES (configurados): ..."),
@@ -6075,9 +6073,9 @@ class D2(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # Tanda 2 del bloque 1: B1(ii) (C1 en tres niveles) y B3 (etiquetas de compose)
 # ---------------------------------------------------------------------------
-import ast  # noqa: E402
-import itertools  # noqa: E402
-import random  # noqa: E402
+import ast
+import itertools
+import random
 
 
 def factible_por_fuerza_bruta(no_ambiguas, ambiguas, limite):
@@ -6268,10 +6266,10 @@ class EtiquetasDeComposeVacias(unittest.TestCase):
 # Tanda 3 del bloque 1: conciliación con n, L6 x 3, sonda del login de B y
 # franja de L7. Oráculos literales, escritos aquí; cada negativa con su control.
 # =============================================================================
-import datetime  # noqa: E402
-import http.client  # noqa: E402
-import re  # noqa: E402
-import signal  # noqa: E402
+import datetime
+import http.client
+import re
+import signal
 
 # 2026-11-30 00:00:00 UTC (su control con datetime está en test_constante_w).
 W = 1795996800
@@ -6338,11 +6336,10 @@ class ConciliacionConN(GuardaSinProcesos, unittest.TestCase):
     """Conciliación con n (apartados 1 y 2 del brief de la tanda 3)."""
 
     def test_control_de_la_guarda(self):
-        # La llamada se traga con un except Exception y aun así la lista la ve.
-        try:
+        # La llamada se traga con un except Exception y aun así la lista la ve:
+        # tragarla es justo lo que la guarda debe ver a través.
+        with contextlib.suppress(Exception):
             L.ejecutar(["docker", "ps"])
-        except Exception:  # noqa: BLE001 - es justo lo que la guarda debe ver a través
-            pass
         vistas = list(self.llamadas_reales)
         self.llamadas_reales.clear()
         if len(vistas) != 1:
@@ -6375,8 +6372,8 @@ class ConciliacionConN(GuardaSinProcesos, unittest.TestCase):
         self.assertEqual(L.parsear_saturacion(texto.replace("fin=1795996920", "fin=1795996921")), ("anomala", None))
 
     def test_prefijo_laxo_las_tres_son_anomalas(self):
-        raras = ["WARNING canario.personal: EVENTO hashes_saturados_resumen etapa=admision n=-1 inicio=1795996860 "
-                 "fin=1795996920",
+        raras = [("WARNING canario.personal: EVENTO hashes_saturados_resumen etapa=admision n=-1 inicio=1795996860 "
+                  "fin=1795996920"),
                  "WARNING canario.personal: EVENTO hashes_saturados etapa=otra",
                  "WARNING canario.personal: EVENTO hashes_saturados_otra x"]
         # Control: las tres casan el prefijo laxo y ningún estricto (si no, la prueba no ve nada).
@@ -6881,7 +6878,9 @@ class L6TresRepeticiones(GuardaSinProcesos, unittest.TestCase):
             with self.subTest(argv=argv):
                 vistas = []
 
-                def anotar(humo, pedidas):
+                # vistas se enlaza al definir la función (B023): cada vuelta del
+                # bucle anota en su propia lista.
+                def anotar(humo, pedidas, vistas=vistas):
                     vistas.append((humo, pedidas))
                     return original(humo, pedidas)
                 lineas = []
@@ -6924,9 +6923,8 @@ class L6TresRepeticiones(GuardaSinProcesos, unittest.TestCase):
         def no_crear(*a, **k):
             raise AssertionError("se ha creado Ejecucion: la PARADA no va antes")
         with tempfile.TemporaryDirectory() as d, mock.patch.object(L, "p", lambda *a: None), \
-                mock.patch.object(L, "Ejecucion", no_crear):
-            with self.assertRaises(L.Parada) as ctx:
-                L.ejecutar_modo("l6", None, pathlib.Path(d), pathlib.Path(d), [0], [1], 1)
+                mock.patch.object(L, "Ejecucion", no_crear), self.assertRaises(L.Parada) as ctx:
+            L.ejecutar_modo("l6", None, pathlib.Path(d), pathlib.Path(d), [0], [1], 1)
         self.assertEqual(str(ctx.exception), "L6 se mide con 3 repeticiones (P-L6): --repeticiones 3")
 
 
@@ -7234,10 +7232,10 @@ class SondaDelLoginDeB(GuardaSinProcesos, unittest.TestCase):
         llamadas = []
         with tempfile.TemporaryDirectory() as d:
             s, _ = self.sonda(d, llamadas, parar=False)
-            with mock.patch.object(L, "ejecutar", self.ejecutar_falso(llamadas)):
-                with self.assertRaises(L.Parada) as ctx, contextlib.ExitStack() as pila:
-                    pila.callback(s.parar)
-                    raise L.Parada("x")
+            with mock.patch.object(L, "ejecutar", self.ejecutar_falso(llamadas)), \
+                    self.assertRaises(L.Parada) as ctx, contextlib.ExitStack() as pila:
+                pila.callback(s.parar)
+                raise L.Parada("x")
         self.assertEqual(str(ctx.exception), "x")
         self.assertEqual(sum(1 for c in llamadas if c[1] == "stop"), 1)
         # Control: si parar lanza en su primera llamada (inspect con RuntimeError,
@@ -7263,7 +7261,7 @@ class SondaDelLoginDeB(GuardaSinProcesos, unittest.TestCase):
         self.assertEqual(len(llamadas), antes)
 
     # --- resumir_sonda_login_b ------------------------------------------------------
-    PASOS_OK = {p: "ok" for p in ("run", "stop", "wait", "logs", "inspect", "rm")}
+    PASOS_OK: ClassVar[dict] = {p: "ok" for p in ("run", "stop", "wait", "logs", "inspect", "rm")}
 
     def estado_ok(self, **cambios):
         return {"lanzada": True, "id": "e" * 64, "pasos": dict(self.PASOS_OK), "codigo": 0, "oom": False,
@@ -7386,7 +7384,7 @@ class SondaDelLoginDeB(GuardaSinProcesos, unittest.TestCase):
             def vigilar(ej, rep, ticks, t_ini, k6_ids, muertos, desde, hasta):
                 conjuntos.append(set(k6_ids))
                 return {"fallos": [], "muertes": [], "reinicios": 0, "etiquetados": {}, "eventos": []}
-            ej = types.SimpleNamespace(eventos=types.SimpleNamespace(copia=lambda: []), mantenimientos=[],
+            ej = types.SimpleNamespace(eventos=types.SimpleNamespace(copia=list), mantenimientos=[],
                                        reinicios={}, d2=False)
             k6 = {"registro": "", "codigo": 0, "oom": False, "sin_conclusion": [], "desfase": None,
                   "motivo_desfase": "sin medir", "inicio_vm": None, "fin_vm": None, "k6_id": ID_K6}
@@ -7509,7 +7507,7 @@ class M1Informativo(GuardaSinProcesos, unittest.TestCase):
         return (t + self.DESFASE, {"Name": nombre, "CPUPerc": f"{cpu:.2f}%"})
 
     def cada_2_s(self, desde, hasta, cpu=180.0):
-        return [self.muestra(desde + 2 * i, cpu) for i in range(int(round((hasta - desde) / 2)) + 1)]
+        return [self.muestra(desde + 2 * i, cpu) for i in range(round((hasta - desde) / 2) + 1)]
 
     def cpu(self, muestras, desfase=DESFASE, t0=T0):
         with mock.patch.object(L, "leer_estadisticas", lambda ruta: list(muestras)):
@@ -7597,7 +7595,7 @@ class M1Informativo(GuardaSinProcesos, unittest.TestCase):
 
     def test_agregado_en_l2_y_l3b_no_cambia_finales(self):
         for modo, nombre in (("l2", "l2"), ("l3b", "l3b-b")):
-            sin_m1, lineas_sin = self.agregar(modo, [None] * 3, con_m1=False)
+            sin_m1, _lineas_sin = self.agregar(modo, [None] * 3, con_m1=False)
             if sin_m1[nombre][0] != "FALLA":
                 self.fail(f"SIN CONCLUSION: las víctimas de control no dan FALLA en {nombre}")
             con, lineas = self.agregar(modo, [200.0, 190.0, 100.0])
@@ -7637,7 +7635,7 @@ class M1Informativo(GuardaSinProcesos, unittest.TestCase):
 
         def vigilar(*a):
             return {"fallos": [], "muertes": [], "reinicios": 0, "etiquetados": {}, "eventos": []}
-        ej = types.SimpleNamespace(eventos=types.SimpleNamespace(copia=lambda: []), mantenimientos=[], reinicios={},
+        ej = types.SimpleNamespace(eventos=types.SimpleNamespace(copia=list), mantenimientos=[], reinicios={},
                                    d2=d2)
         k6 = {"registro": "", "codigo": 0, "oom": False, "sin_conclusion": [], "desfase": None,
               "motivo_desfase": "sin medir", "inicio_vm": None, "fin_vm": None, "k6_id": ID_K6}
@@ -7680,7 +7678,7 @@ class H4ConHuecos(unittest.TestCase):
 
     @staticmethod
     def cada_2_s(desde, hasta, cpu=95.0):
-        return [(desde + 2 * i, cpu) for i in range(int(round((hasta - desde) / 2)) + 1)]
+        return [(desde + 2 * i, cpu) for i in range(round((hasta - desde) / 2) + 1)]
 
     def cpu(self, d, muestras):
         return L.cpu_api_en_carga(self.escribir(d, muestras), self.DESFASE, self.T0, L.fases_de("l7"))
@@ -7787,7 +7785,9 @@ class OrigenGitAlArrancar(unittest.TestCase):
             with self.subTest(funcion=funcion.__name__):
                 vistas = []
 
-                def bien(args, timeout=900):
+                # vistas se enlaza al definir la función (B023): cada vuelta del
+                # bucle anota en su propia lista.
+                def bien(args, timeout=900, vistas=vistas):
                     vistas.append(list(args))
                     return L.R(0, "H app/a.py\n", "")
                 with mock.patch.object(L, "ejecutar", bien):
