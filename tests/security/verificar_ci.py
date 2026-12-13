@@ -4,15 +4,17 @@ Comprueba con una lista blanca .github/ (los dos workflows y dependabot.yml)
 y lo que el CI exige del código de tests/ (C1, el modo hostil, el detalle de
 negativo(), la cadena prohibida del mecanismo de desactivar C1 y K5, lo que
 puede llegar a una línea que publica el filtro, y C5: el RUN chmod literal
-tras los COPY del contexto de las imágenes, y las dos invocaciones de ruff
-sin huecos ni solapes, y las líneas MEDIDA de las baterías: nombre y claves
-de las listas de ejecutar_ci.py y copias iguales de sus funciones, y C3:
+tras los COPY del contexto de las imágenes, y la única invocación de ruff
+sobre app, tests y scripts sin exclusiones, y las líneas MEDIDA de las
+baterías: nombre y claves de las listas de ejecutar_ci.py y copias iguales de
+sus funciones, y C3:
 .gitleaksignore como lista literal con sus huellas atadas, y cómo lo usa b) de
 verificar_escaneos.py, y la auditoría de dependencias: solo por
 ejecutar_ci.py, con C1 y en modo hostil, y literales_dependencias.py solo con
 constantes literales, y el plazo global de la auditoría con sus literales, y
-los jobs pip_audit y npm_audit con lo que llega a ejecutarse en ellos).
-Después aplica 265 mutantes, cada
+los jobs pip_audit y npm_audit con lo que llega a ejecutarse en ellos, y
+que ningún .py de app, tests o scripts lleva shebang).
+Después aplica 266 mutantes, cada
 uno sobre una copia en memoria, y exige que salga
 su motivo literal entre los motivos (o entre los SIN CONCLUSION, en los
 mutantes de la firma y de los prefijos) (plan del CI, v3 §5.1 a v9, y oleada 1). Los de ejecución (MUTANTES_EJECUCION) se miden con
@@ -32,7 +34,9 @@ npm, las opciones y los ficheros de pip-audit, el guion de pip y dónde se
 leen y se llaman las órdenes (R2 a R6). 262 a 265 son los de PENDIENTE en las
 líneas publicables (plan C5.4 v2.1, §2 y §4): 262, K5a con pendiente(); 263,
 de ejecución, rompe la lista publicada exacta; 264 (los prefijos) y 265 (la
-firma de pendiente()) dan SIN CONCLUSION.
+firma de pendiente()) dan SIN CONCLUSION. 201 a 206 son los de la única
+invocación de ruff (plan C-ruff v2, §5; reutilizan los números de la
+oleada 1c) y 266, el de la regla de los shebang.
 Además, 6 casos de YAML fuera del subconjunto que se admite tienen que dar SIN
 CONCLUSION.
 
@@ -117,11 +121,9 @@ for _b in BATERIAS:
 DISPARADORES = {CI: ("pull_request", "push", "workflow_dispatch", "schedule"), CONTROL: ("workflow_dispatch",)}
 RUTAS_PROHIBIDAS = ("tests/produccion", "tests/estres", "verificar_google_real", "trazas/", "informe_bruto",
                     "datos.json", "secretos.json")
-# Oleada 1c (enmienda B de P3): las rutas de las dos invocaciones de ruff en
-# suborden_ruff, literales escritos a mano. La deuda solo puede nombrarse en
-# ejecutar_ci.py, nunca en el workflow (RUTAS_PROHIBIDAS).
+# Las rutas de la única invocación de ruff en suborden_ruff, literales
+# escritos a mano: todo el código, sin exclusiones (plan C-ruff v2, §5).
 RUTAS_RUFF = ("app", "tests", "scripts")
-RUTAS_DEUDA_RUFF = ("tests/estres", "tests/produccion")
 LINEA_TOKEN = "GH_TOKEN: ${{ github.token }}"
 
 # Los 19 ficheros con llamadas a fijar_modos: una justo antes de cada
@@ -1354,16 +1356,17 @@ def _reglas_up(ruta, arbol_ast):
     return motivos
 
 
-def _leer_ruff(lista, primera):
-    """Las rutas y las exclusiones de una invocación de ruff (la lista literal
-    que recibe ejecutar() en suborden_ruff), o None si no tiene exactamente la
-    forma de la primera o de la segunda: delante de IMAGEN_RUFF exactamente
-    [*montajes, "-w", "/io"] (los mismos montajes y el mismo ruff.toml: un
-    --mount, un -w, un -e o un --entrypoint de más cambiarían lo que ve ruff),
-    IMAGEN_RUFF una vez, "check", --no-cache, --output-format concise y, solo
-    la primera, --extend-exclude y --force-exclude. Cualquier otra opción
-    (--config, --isolated...) cambiaría la configuración de una de las dos y
-    deja de contar como invocación."""
+def _leer_ruff(lista):
+    """Las rutas de la invocación de ruff (la lista literal que recibe
+    ejecutar() en suborden_ruff), o None si no tiene exactamente su forma:
+    delante de IMAGEN_RUFF exactamente [*montajes, "-w", "/io"] (los mismos
+    montajes y el mismo ruff.toml: un --mount, un -w, un -e o un --entrypoint
+    de más cambiarían lo que ve ruff), IMAGEN_RUFF una vez, "check",
+    --no-cache, --output-format concise y después solo rutas. Cualquier otra
+    opción que empiece por "-" (--extend-exclude, --exclude, --force-exclude,
+    --config, --isolated...) cambiaría lo que se analiza o con qué
+    configuración, y la invocación deja de reconocerse: así una exclusión no
+    puede volver a entrar sin que salga un motivo."""
     elementos = lista.elts
     imagen = [i for i, e in enumerate(elementos) if isinstance(e, ast.Name) and e.id == "IMAGEN_RUFF"]
     if len(imagen) != 1:
@@ -1380,61 +1383,50 @@ def _leer_ruff(lista, primera):
     valores = [e.value for e in resto]
     if valores[:4] != ["check", "--no-cache", "--output-format", "concise"]:
         return None
-    rutas, exclusiones, forzar, i = [], [], False, 4
-    while i < len(valores):
-        if valores[i] == "--extend-exclude" and primera and i + 1 < len(valores):
-            exclusiones.append(valores[i + 1])
-            i += 2
-            continue
-        if valores[i] == "--force-exclude" and primera:
-            forzar = True
-        elif valores[i].startswith("-"):
-            return None
-        else:
-            rutas.append(valores[i])
-        i += 1
-    if primera and not forzar:
+    rutas = valores[4:]
+    if any(ruta.startswith("-") for ruta in rutas):
         return None
-    return rutas, exclusiones
+    return rutas
 
 
 def _reglas_ruff(funcion, motivos):
-    """Oleada 1c (enmienda B de P3): ruff en dos invocaciones. La primera sobre
-    RUTAS_RUFF sin RUTAS_DEUDA_RUFF; la segunda solo sobre RUTAS_DEUDA_RUFF. La
-    unión cubre app, tests y scripts sin huecos ni solapes, y no hay otra ruta.
-    El solape lo da esta regla, no ruff: una ruta de la deuda pasada a la
-    primera de forma explícita es un solape aunque --force-exclude la excluya."""
+    """Plan C-ruff v2, §5: ruff en UNA sola invocación, sobre exactamente
+    RUTAS_RUFF (app, tests y scripts enteros) y sin exclusiones. Sustituye a
+    las dos invocaciones de la oleada 1c, que existían solo para la deuda de
+    tests/estres y tests/produccion, ya saldada. Una segunda invocación, una
+    invocación con otra forma, una ruta de menos o una de más dan motivo."""
     llamadas = sorted((c for c in _llamadas(funcion, "ejecutar") if c.args and isinstance(c.args[0], ast.List)
                        and any(isinstance(e, ast.Name) and e.id == "IMAGEN_RUFF" for e in c.args[0].elts)),
                       key=lambda c: (c.lineno, c.col_offset)) if funcion else []
-    leidas = [_leer_ruff(c.args[0], i == 0) for i, c in enumerate(llamadas)]
-    if len(leidas) != 2 or None in leidas:
-        motivos.append("ruff sin las dos invocaciones")
+    if len(llamadas) != 1:
+        motivos.append(f"ruff con {len(llamadas)} invocaciones, se espera 1")
         return
-    (rutas, exclusiones), (rutas_deuda, _) = leidas
+    rutas = _leer_ruff(llamadas[0].args[0])
+    if rutas is None:
+        motivos.append("ruff con una invocacion no reconocida")
+        return
+    propios = [f"ruff con un hueco: {ruta}" for ruta in RUTAS_RUFF if ruta not in rutas]
+    propios += [f"ruff con otra ruta: {ruta}" for ruta in rutas if ruta not in RUTAS_RUFF]
+    # Las mismas rutas pero repetidas o en otro orden: no abren un hueco, pero
+    # ya no son exactamente el literal, y la regla no admite variantes.
+    if not propios and tuple(rutas) != RUTAS_RUFF:
+        propios.append("ruff con rutas distintas de RUTAS_RUFF")
+    motivos.extend(propios)
 
-    def en_deuda(ruta):
-        return any(ruta == d or ruta.startswith(d + "/") for d in RUTAS_DEUDA_RUFF)
 
-    for ruta in RUTAS_RUFF:
-        if ruta not in rutas:
-            motivos.append(f"ruff con un hueco: {ruta}")
-    for ruta in RUTAS_DEUDA_RUFF:
-        if ruta not in rutas_deuda:
-            motivos.append(f"ruff con un hueco: {ruta}")
-        if ruta not in exclusiones:
-            motivos.append(f"ruff con un solape: {ruta}")
-    for ruta in exclusiones:
-        if ruta not in RUTAS_DEUDA_RUFF:
-            motivos.append(f"ruff con un hueco: {ruta}")
-    for ruta in rutas:
-        if en_deuda(ruta):
-            motivos.append(f"ruff con un solape: {ruta}")
-        elif ruta not in RUTAS_RUFF:
-            motivos.append(f"ruff con otra ruta: {ruta}")
-    for ruta in rutas_deuda:
-        if ruta not in RUTAS_DEUDA_RUFF:
-            motivos.append(f"ruff con otra ruta: {ruta}")
+# Regla (d) del plan C-ruff v2, §5: ningún .py de app, tests o scripts con
+# "#!" en la línea 1. Precedentes: ruff.toml desactiva EXE002 y no EXE001
+# (ruff.toml:18), y los ficheros van en git como 100644. Un shebang en un
+# fichero no ejecutable es EXE001, pero solo en el runner: montado desde
+# Windows todo parece ejecutable y ruff no lo marca, así que en el PC pasaría
+# y en el CI daría FALLA. Esta regla lo ve igual en los dos sitios.
+PREFIJOS_SHEBANG = ("app/", "tests/", "scripts/")
+
+
+def _reglas_shebang(arbol, motivos):
+    for ruta, contenido in sorted(arbol.items()):
+        if ruta.endswith(".py") and ruta.startswith(PREFIJOS_SHEBANG) and contenido.startswith(b"#!"):
+            motivos.append(f"shebang en la linea 1: {ruta}")
 
 
 def _reglas_codigo(arbol, motivos, sin_conclusion):
@@ -1927,6 +1919,7 @@ def revisar(arbol):
     _reglas_plazo(arbol, motivos)
     _reglas_timeout_auditoria(motivos)
     _reglas_auditoria(arbol, motivos)
+    _reglas_shebang(arbol, motivos)
     return motivos, sin_conclusion
 
 
@@ -2313,6 +2306,8 @@ GOOGLE_REAL = "tests/security/verificar_google_real.py"
 REGISTRO = "tests/security/verificar_registro.py"
 PERSONAL = "tests/security/verificar_personal.py"
 MODOS = "tests/security/modos_montaje.py"
+# El fichero del mutante 266 (regla (d)): tenía shebang hasta bc7651e.
+B1_CAUSA_P6 = "tests/produccion/b1_causa_p6.py"
 DOCKERFILE = "Dockerfile"
 PROXY_DOCKERFILE = "proxy/Dockerfile"
 COPY_API = "COPY app/ /srv/app/\n"
@@ -2685,33 +2680,36 @@ MUTANTES = [
      "up sin lista de servicios: tests/security/verificar_inyeccion.py:869"),
     (200, en_fichero(INYECCION, UP_INYECCION, UP_INYECCION.replace('"--wait", ', '"--wait", "--scale", "api=2", ')),
      "up con una opcion desconocida: tests/security/verificar_inyeccion.py:869: --scale"),
-    # Oleada 1c (§2.3, enmienda B de P3): ruff en dos invocaciones sin huecos
-    # ni solapes. 201, sin scripts en la primera; 202, sin la exclusión de
-    # produccion; 203, un fichero de estres pasado a la primera de forma
-    # explícita (--force-exclude lo excluiría, pero la regla lo da por
-    # solape); 204, la segunda ya no llama a ruff; 205 (no estaba en el plan:
-    # cubre "ni hay otra ruta" del §2.3), una ruta de más en la primera.
-    (201, en_fichero(EJECUTAR_CI, '"--force-exclude", "app", "tests", "scripts"]',
-                     '"--force-exclude", "app", "tests"]'),
+    # Plan C-ruff v2, §5 (y K3 de la v2.1): ruff en una sola invocación sobre
+    # app, tests y scripts, sin exclusiones. Los mutantes 201 a 206 de la
+    # oleada 1c (las dos invocaciones de la deuda) se retiraron con la deuda;
+    # sus números se reutilizan porque la lista tiene que ser 1..N contigua
+    # (bateria) y siguen en MUTANTES_K5, con el mismo control. 201, sin
+    # scripts; 202 y 203, una exclusión reintroducida (--extend-exclude y
+    # --exclude): cualquier otra opción con "-" hace que la invocación no se
+    # reconozca, así que su motivo es ese y no uno de rutas; 204, una segunda
+    # invocación; 205, una ruta de más; 206, otro ruff.toml montado encima
+    # del del proyecto (un --mount de más delante de la imagen).
+    (201, en_fichero(EJECUTAR_CI, '"app", "tests", "scripts"], timeout=600)', '"app", "tests"], timeout=600)'),
      "ruff con un hueco: scripts"),
-    (202, en_fichero(EJECUTAR_CI, '"--extend-exclude", "tests/produccion",', ""),
-     "ruff con un solape: tests/produccion"),
-    (203, en_fichero(EJECUTAR_CI, '"--force-exclude", "app",', '"--force-exclude", "tests/estres/lanzar.py", "app",'),
-     "ruff con un solape: tests/estres/lanzar.py"),
-    (204, en_fichero(EJECUTAR_CI,
-                     'codigo_deuda, salida_deuda = ejecutar([*montajes, "-w", "/io", IMAGEN_RUFF, "check",',
-                     'codigo_deuda, salida_deuda = dict([*montajes, "-w", "/io", "check",'),
-     "ruff sin las dos invocaciones"),
+    (202, en_fichero(EJECUTAR_CI, '"app", "tests", "scripts"], timeout=600)',
+                     '"--extend-exclude", "tests/estres", "app", "tests", "scripts"], timeout=600)'),
+     "ruff con una invocacion no reconocida"),
+    (203, en_fichero(EJECUTAR_CI, '"app", "tests", "scripts"], timeout=600)',
+                     '"--exclude", "tests/produccion", "app", "tests", "scripts"], timeout=600)'),
+     "ruff con una invocacion no reconocida"),
+    (204, en_fichero(EJECUTAR_CI, '    (temporal / "ruff.salida").write_text(salida, encoding="utf-8")\n',
+                     '    (temporal / "ruff.salida").write_text(salida, encoding="utf-8")\n'
+                     '    codigo_2, salida_2 = ejecutar([*montajes, "-w", "/io", IMAGEN_RUFF, "check", "--no-cache", '
+                     '"--output-format", "concise", "app", "tests", "scripts"], timeout=600)\n'),
+     "ruff con 2 invocaciones, se espera 1"),
     (205, en_fichero(EJECUTAR_CI, '"app", "tests", "scripts"], timeout=600)',
                      '"app", "tests", "scripts", "docs"], timeout=600)'),
      "ruff con otra ruta: docs"),
-    # 206 (condición de seguridad y QA sobre 4d): la segunda invocación monta
-    # otro ruff.toml encima del del proyecto; ya no es la misma configuración.
-    (206, en_fichero(EJECUTAR_CI,
-                     'codigo_deuda, salida_deuda = ejecutar([*montajes, "-w", "/io", IMAGEN_RUFF,',
-                     'codigo_deuda, salida_deuda = ejecutar([*montajes, "--mount", '
-                     '"type=bind,src=/tmp/otro.toml,dst=/io/ruff.toml,readonly", "-w", "/io", IMAGEN_RUFF,'),
-     "ruff sin las dos invocaciones"),
+    (206, en_fichero(EJECUTAR_CI, 'ejecutar([*montajes, "-w", "/io", IMAGEN_RUFF,',
+                     'ejecutar([*montajes, "--mount", "type=bind,src=/tmp/otro.toml,dst=/io/ruff.toml,readonly", '
+                     '"-w", "/io", IMAGEN_RUFF,'),
+     "ruff con una invocacion no reconocida"),
     # Plan v3.1, §3.1 (C2a, S3): la forma cerrada de las líneas MEDIDA, medida
     # con la autoprueba de la copia mutada. 207, MEDIDA con texto libre (sin la
     # comprobación de forma); 208, sin fullmatch (basta un comienzo válido);
@@ -2927,6 +2925,14 @@ MUTANTES = [
      "prefijos del filtro distintos de los de K5"),
     (265, en_fichero(ESCANEOS, "def pendiente(texto):\n", "def pendiente(prefijo, texto):\n"),
      f"firma distinta de la tabla K5: {ESCANEOS}"),
+    # Plan C-ruff v2, §5, regla (d): el shebang que quitó bc7651e, vuelto a
+    # poner en la línea 1 de b1_causa_p6.py. Estático y fuera de MUTANTES_K5:
+    # depende solo del control general (los ficheros reales no dan ningún
+    # motivo, y entre ellos ninguno de la regla (d)).
+    (266, en_fichero(B1_CAUSA_P6, '"""B1 del bloque 1: causa de las 2 aceptadas (404) ambiguas de A en P6.\n',
+                     '#!/usr/bin/env python3\n'
+                     '"""B1 del bloque 1: causa de las 2 aceptadas (404) ambiguas de A en P6.\n'),
+     "shebang en la linea 1: tests/produccion/b1_causa_p6.py"),
 ]
 # Los mutantes cuyo motivo esperado sale como SIN CONCLUSION, no como motivo.
 MUTANTES_SIN_CONCLUSION = {93, 264, 265}
@@ -3151,8 +3157,8 @@ def bateria(arbol):
         for motivo in sin_conclusion:
             p(f"SIN CONCLUSION control: {motivo}")
     numeros = [n for n, _, _ in MUTANTES]
-    if numeros != list(range(1, 266)):
-        p(f"FALLA la lista de mutantes no es 1-265: {numeros}")
+    if numeros != list(range(1, 267)):
+        p(f"FALLA la lista de mutantes no es 1-266: {numeros}")
         mal = True
     control_k5 = control_k5_estatico(arbol) and control_k5_ejecucion(arbol)
     if not control_k5:
