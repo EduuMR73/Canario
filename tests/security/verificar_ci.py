@@ -16,7 +16,7 @@ los jobs pip_audit y npm_audit con lo que llega a ejecutarse en ellos, y
 que ningún .py de app, tests o scripts lleva shebang, y ruff.toml con
 exactamente sus claves y valores, sin otra configuración de ruff en app,
 tests o scripts ni exenciones de fichero en sus .py).
-Después aplica 269 mutantes, cada
+Después aplica 270 mutantes, cada
 uno sobre una copia en memoria, y exige que salga
 su motivo literal entre los motivos (o entre los SIN CONCLUSION, en los
 mutantes de la firma y de los prefijos) (plan del CI, v3 §5.1 a v9, y oleada 1). Los de ejecución (MUTANTES_EJECUCION) se miden con
@@ -39,7 +39,9 @@ de ejecución, rompe la lista publicada exacta; 264 (los prefijos) y 265 (la
 firma de pendiente()) dan SIN CONCLUSION. 201 a 206 son los de la única
 invocación de ruff (plan C-ruff v2, §5; reutilizan los números de la
 oleada 1c) y 266, el de la regla de los shebang. 267 a 269, los de ruff.toml
-y las configuraciones anidadas (plan C-ruff v2.1, commit 3).
+y las configuraciones anidadas (plan C-ruff v2.1, commit 3). 270, la copia
+del detector de forma en verificar_spa.py distinta de la de ejecutar_ci.py
+(plan diez v3.6, commit 1).
 Además, 6 casos de YAML fuera del subconjunto que se admite tienen que dar SIN
 CONCLUSION.
 
@@ -1796,6 +1798,51 @@ def _reglas_medida(arbol, motivos, sin_conclusion):
                 motivos.append(f"MEDIDA con unas claves no literales: {ruta}:{nodo.lineno}")
 
 
+# Plan diez v3.6, commit 1 (condición de seguridad): verificar_spa.py lleva una
+# copia del detector de forma de ejecutar_ci.py para el diagnóstico de un corte
+# de l). Como con las funciones MEDIDA, la copia tiene que ser igual por AST a
+# la de referencia; aquí además las constantes que usa y la copia es
+# obligatoria: sin ella el diagnóstico no pasaría por el detector.
+COPIAS_FILTRO = {"tests/security/verificar_spa.py": (
+    "_tras_digest", "detector_forma", "SUBCADENAS_SECRETO", "PATRON_URLSAFE", "PATRON_HEX", "PATRON_BASE32",
+    "PATRON_DIGEST", "PREFIJO_DIGEST")}
+
+
+def _definiciones(arbol_ast, nombres):
+    """{nombre: ast.dump} de las funciones y asignaciones de nivel de módulo
+    con esos nombres. Una asignación a varios nombres o repetida da None."""
+    vistas = {}
+    for nodo in arbol_ast.body:
+        if isinstance(nodo, ast.FunctionDef) and nodo.name in nombres:
+            vistas[nodo.name] = None if nodo.name in vistas else ast.dump(nodo)
+        elif isinstance(nodo, ast.Assign) and any(isinstance(o, ast.Name) and o.id in nombres for o in nodo.targets):
+            nombre = next(o.id for o in nodo.targets if isinstance(o, ast.Name) and o.id in nombres)
+            vistas[nombre] = None if (nombre in vistas or len(nodo.targets) != 1) else ast.dump(nodo)
+    return vistas
+
+
+def _reglas_copias_filtro(arbol, motivos, sin_conclusion):
+    """Cada nombre de COPIAS_FILTRO está una vez en ejecutar_ci.py y en la
+    batería, con el mismo AST."""
+    try:
+        referencia = _definiciones(ast.parse(arbol[EJECUTAR_CI].decode("utf-8")),
+                                   {n for nombres in COPIAS_FILTRO.values() for n in nombres})
+    except (KeyError, SyntaxError, UnicodeDecodeError):
+        sin_conclusion.append("copia del filtro: ejecutar_ci.py no se puede leer")
+        return
+    for ruta, nombres in COPIAS_FILTRO.items():
+        try:
+            copia = _definiciones(ast.parse(arbol[ruta].decode("utf-8")), set(nombres))
+        except (KeyError, SyntaxError, UnicodeDecodeError):
+            sin_conclusion.append(f"copia del filtro: {ruta} no se puede leer")
+            continue
+        for nombre in nombres:
+            if referencia.get(nombre) is None:
+                sin_conclusion.append(f"copia del filtro: falta la referencia en ejecutar_ci.py: {nombre}")
+            elif copia.get(nombre) != referencia[nombre]:
+                motivos.append(f"copia del filtro distinta de ejecutar_ci.py: {nombre}: {ruta}")
+
+
 # C3 (plan v3.1, §3.3): .gitleaksignore y la parte de b) de
 # verificar_escaneos.py que lo usa, sin Docker. La batería comprueba lo mismo
 # al ejecutarse (y además que cada huella casa con un hallazgo real); esto lo
@@ -1992,6 +2039,7 @@ def revisar(arbol):
             sin_conclusion.append(f"yaml fuera del subconjunto en {DEPENDABOT}: {error}")
     _reglas_codigo(arbol, motivos, sin_conclusion)
     _reglas_medida(arbol, motivos, sin_conclusion)
+    _reglas_copias_filtro(arbol, motivos, sin_conclusion)
     _reglas_gitleaks(arbol, motivos)
     _reglas_literales(arbol, motivos)
     _reglas_plazo(arbol, motivos)
@@ -3032,6 +3080,11 @@ MUTANTES = [
     (269, en_fichero(B1_CAUSA_P6, '"""B1 del bloque 1: causa de las 2 aceptadas (404) ambiguas de A en P6.\n',
                      '\x23 ruff: noqa\n"""B1 del bloque 1: causa de las 2 aceptadas (404) ambiguas de A en P6.\n'),
      "noqa de fichero en la linea 1: tests/produccion/b1_causa_p6.py"),
+    # Plan diez v3.6, commit 1: la copia del detector de forma de verificar_spa
+    # con la racha de base64url a 44 deja de ser la de ejecutar_ci.py.
+    (270, en_fichero("tests/security/verificar_spa.py", 'PATRON_URLSAFE = re.compile(r"[A-Za-z0-9_-]{43,}")',
+                     'PATRON_URLSAFE = re.compile(r"[A-Za-z0-9_-]{44,}")'),
+     "copia del filtro distinta de ejecutar_ci.py: PATRON_URLSAFE: tests/security/verificar_spa.py"),
 ]
 # Los mutantes cuyo motivo esperado sale como SIN CONCLUSION, no como motivo.
 MUTANTES_SIN_CONCLUSION = {93, 264, 265}
@@ -3256,8 +3309,8 @@ def bateria(arbol):
         for motivo in sin_conclusion:
             p(f"SIN CONCLUSION control: {motivo}")
     numeros = [n for n, _, _ in MUTANTES]
-    if numeros != list(range(1, 270)):
-        p(f"FALLA la lista de mutantes no es 1-269: {numeros}")
+    if numeros != list(range(1, 271)):
+        p(f"FALLA la lista de mutantes no es 1-270: {numeros}")
         mal = True
     control_k5 = control_k5_estatico(arbol) and control_k5_ejecucion(arbol)
     if not control_k5:

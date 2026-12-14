@@ -330,6 +330,7 @@ import hashlib
 import hmac
 import http.client
 import importlib.util
+import inspect
 import json
 import os
 import pathlib
@@ -1249,7 +1250,10 @@ async def ejecutar(spki, pasos):
         try:
             await pasos(contexto)
         except Exception as e:
-            res["excepcion"] = f"{type(e).__name__}: {e}"[:600]
+            # Entero: el host lo pasa por el detector de forma antes de
+            # recortarlo (texto_excepcion), para que un recorte no deje el
+            # trozo de un token de una URL (activar() navega al enlace).
+            res["excepcion"] = f"{type(e).__name__}: {e}"
         res["consola"], res["errores"] = consola, errores
         await navegador.close()
     print(json.dumps(res, ensure_ascii=False))
@@ -1493,11 +1497,26 @@ async def pasos(contexto):
 asyncio.run(ejecutar(spki, pasos))
 '''
 
+def marca_del_fallo(error, pasos):
+    """La última marca de un corte: la variable local marca de la función de
+    pasos en el momento del fallo, leída del marco que guarda la traza, sin
+    tocar las marcas del recorrido. None si el fallo llega antes de la
+    primera. Va en el host, y no solo en el script del navegador, para que la
+    autoprueba de l) pruebe esta misma función: NAVEGADOR_PERSONAL lleva su
+    código fuente (inspect.getsource)."""
+    marca, traza = None, error.__traceback__
+    while traza is not None:
+        if traza.tb_frame.f_code is pasos.__code__:
+            marca = traza.tb_frame.f_locals.get("marca")
+        traza = traza.tb_next
+    return marca if isinstance(marca, int) else None
+
+
 # Parte común de los scripts de l) y m): varias cuentas del personal, cada una
 # en su contexto (con sus cookies). Las funciones usan spki, identificador y
 # contrasena, que cada script define antes de llamarlas, y usados, donde cada
 # script pone el último paso TOTP del admin.
-NAVEGADOR_PERSONAL = NAVEGADOR_COMUN + r'''
+NAVEGADOR_PERSONAL = NAVEGADOR_COMUN + inspect.getsource(marca_del_fallo) + r'''
 import re
 ENLACE = re.compile(r"https://localhost:8445/activacion#[0-9a-f]{32}\.[A-Za-z0-9_-]{43}")
 # El último paso TOTP usado por cada secreto: cada cuenta lleva el suyo, así
@@ -1570,6 +1589,57 @@ async def avisos_visibles():
         except Exception as e:
             vistos[nombre] = [f"no se pudo leer: {type(e).__name__}"]
     return vistos
+
+
+# Diagnóstico de un corte (plan v3.3 §5.2): cuántos eventos de la API se
+# guardan. Son los más recientes, los más cerca del fallo; el total va aparte
+# para que se vea si hubo más. Los textos van enteros: los recorta el host
+# después de pasarlos por el detector de forma, porque un recorte aquí podría
+# dejar pasar el trozo de un secreto más corto que lo que el detector mira.
+EVENTOS_CORTE = 20
+# Los botones de envío (texto, aria-disabled y disabled), checkValidity() de
+# cada formulario (id o null) y el id (o la etiqueta) de cada elemento
+# :invalid. Nunca el valor de un campo: separa ocupado() (aria-disabled y
+# "Invitando..."), la validación nativa (un form que no valida) y un clic que
+# no llegó (todo válido y sin POST).
+FORMULARIOS = """() => ({
+  botones: [...document.querySelectorAll('button[type=submit], form button:not([type]), input[type=submit]')]
+    .map((b) => [b.textContent.trim(), b.getAttribute('aria-disabled'), b.disabled]),
+  formularios: [...document.forms].map((f) => [f.id || null, f.checkValidity()]),
+  invalidos: [...document.querySelectorAll(':invalid')].map((e) => e.id || e.tagName.toLowerCase())
+})"""
+
+
+async def leer_corto(lectura):
+    # all_inner_texts y evaluate no esperan a que un elemento aparezca, y el
+    # plazo de 3 s acota una página que no responde: leer el DOM tras un fallo
+    # no puede colgar el informe ni lanzar otra excepción que tape la original.
+    try:
+        return await asyncio.wait_for(lectura, 3)
+    except Exception as e:
+        return [f"no se pudo leer: {type(e).__name__}"]
+
+
+async def diagnostico_corte(error, pasos, corte):
+    # Lo que distingue las causas de un timeout esperando un aviso (plan v3.3
+    # §5.2): qué pidió la página desde la última marca y qué le respondió la
+    # API (método, ruta sin consulta y estado; nunca cuerpos ni cabeceras), si
+    # salió algún POST, qué dicen #cuentas-error y cada role=alert, y el estado
+    # de los botones y formularios (FORMULARIOS). Cada evento lleva su página:
+    # en l) hay varias. corte es len(eventos) al entrar en el except: lo que
+    # llega después no cuenta.
+    marca = marca_del_fallo(error, pasos)
+    api = [e for e in eventos[marca or 0:corte] if e["ruta"].startswith("/v1/")]
+    textos = {}
+    for nombre, pagina in paginas.items():
+        textos[nombre] = {"cuentas_error": await leer_corto(pagina.locator("#cuentas-error").all_inner_texts()),
+                          "alertas": await leer_corto(pagina.get_by_role("alert").all_inner_texts()),
+                          "formularios": await leer_corto(pagina.evaluate(FORMULARIOS))}
+    return {"marca": marca, "eventos_api": len(api),
+            "api": [[e["pagina"], e["metodo"], e["ruta"]] + ([e["estado"]] if e["tipo"] == "respuesta" else [])
+                    for e in api[-EVENTOS_CORTE:]],
+            "post": any(e["tipo"] == "peticion" and e["metodo"] == "POST" for e in api),
+            "textos": textos}
 
 
 async def h1(pagina):
@@ -1662,7 +1732,17 @@ async def ejecutar_personal(pasos):
         try:
             await pasos(navegador)
         except Exception as e:
-            res["excepcion"] = f"{type(e).__name__}: {e}"[:600]
+            # Entero: el host lo pasa por el detector de forma antes de
+            # recortarlo (texto_excepcion), para que un recorte no deje el
+            # trozo de un token de una URL (activar() navega al enlace).
+            res["excepcion"] = f"{type(e).__name__}: {e}"
+            corte = len(eventos)
+            # Un fallo del diagnóstico queda marcado en él y no tapa la
+            # excepción del recorrido, que ya está guardada.
+            try:
+                res["diagnostico"] = await diagnostico_corte(e, pasos, corte)
+            except Exception as fallo:
+                res["diagnostico"] = {"fallo": type(fallo).__name__}
             res["avisos_visibles"] = await avisos_visibles()
         res["consola"], res["errores"] = consola, errores
         await navegador.close()
@@ -3789,7 +3869,7 @@ def seccion_i():
         sinc("i) no se pudo ejecutar el navegador")
         return
     if "excepcion" in res:
-        pasa(False, f"i) el recorrido se interrumpe: {res['excepcion']}")
+        pasa(False, f"i) el recorrido se interrumpe: {texto_excepcion(res['excepcion'])}")
     SECRETO_ADMIN, ULTIMO_PASO = res.get("secreto", ""), res.get("ultimo_paso", -1)
 
     # Activación.
@@ -3929,7 +4009,7 @@ def seccion_j():
         sinc("j) no se pudo ejecutar el navegador")
         return
     if "excepcion" in res:
-        pasa(False, f"j) la verificacion se interrumpe: {res['excepcion']}")
+        pasa(False, f"j) la verificacion se interrumpe: {texto_excepcion(res['excepcion'])}")
     pasa(res.get("url") == ORIGEN_SPA + "/registro/verificacion" and res.get("fragmento") == ""
          and res.get("token_en_pagina") is False and res.get("almacen") == [0, 0],
          f"j) tras abrir el enlace, el token no queda en la URL, la pagina ni el almacenamiento ({res.get('url')!r})")
@@ -4180,9 +4260,221 @@ def revisar_base(nombre, css, parejas, control_formula):
              control_variable, "control: una variable que no existe no se detecta")
 
 
+# Detector de forma (plan v3.3 §5.2, condición de seguridad): copia literal del
+# de tests/security/ejecutar_ci.py, que lo prueba su autoprueba, para el
+# diagnóstico de un corte de l). verificar_ci.py exige que las dos funciones
+# y las seis constantes sean iguales por AST (COPIAS_FILTRO), como con las
+# funciones MEDIDA: se copia y no se carga para que spa no dependa de
+# ejecutar_ci.py.
+SUBCADENAS_SECRETO = ("otpauth://", "secret=", "token_invitacion=", "-----BEGIN")
+PATRON_URLSAFE = re.compile(r"[A-Za-z0-9_-]{43,}")
+PATRON_HEX = re.compile(r"[0-9a-fA-F]{64,}")
+PATRON_BASE32 = re.compile(r"[A-Z2-7]{32,}")
+PATRON_DIGEST = re.compile(r"[0-9a-f]{64}")
+PREFIJO_DIGEST = "sha256:"
+
+
+def _tras_digest(linea, inicio, texto):
+    """Un hex de 64 justo detrás de "sha256:" es un digest, no un secreto."""
+    return linea[max(0, inicio - len(PREFIJO_DIGEST)):inicio] == PREFIJO_DIGEST and PATRON_DIGEST.fullmatch(texto)
+
+
+def detector_forma(linea):
+    """Devuelve el motivo si la línea tiene forma de secreto, o None."""
+    for subcadena in SUBCADENAS_SECRETO:
+        if subcadena in linea:
+            return subcadena
+    for m in PATRON_HEX.finditer(linea):
+        if not _tras_digest(linea, m.start(), m.group()):
+            return "hex de 64 fuera de sha256:"
+    for m in PATRON_URLSAFE.finditer(linea):
+        if not _tras_digest(linea, m.start(), m.group()):
+            return "base64url de 43 o mas"
+    if PATRON_BASE32.search(linea):
+        return "base32 de 32 o mas"
+    return None
+
+
+# l) Topes del diagnóstico de un corte en la línea FALLA. La línea "avisos a
+# la vista" va sangrada y el filtro del CI no la publica: lo que distingue un
+# 401 de otro estado, de ocupado() o de un envío que no sale tiene que ir en la
+# propia FALLA. Cada texto se recorta a LARGO_AVISO y la línea entera a
+# LARGO_DIAGNOSTICO: queda legible en el log aunque la página entre en un
+# bucle de peticiones o enseñe un texto enorme; si se recorta, lo dice.
+LARGO_AVISO = 200
+LARGO_DIAGNOSTICO = 1500
+# El mensaje de la excepción de un recorrido, con el mismo tope que tenía en el
+# script del navegador.
+LARGO_EXCEPCION = 600
+OMITIDO = "[omitido]"
+# Lo único que se publica de los formularios de una página (FORMULARIOS, en
+# el script del navegador): una clave de más, aunque la trajera el script, no
+# sale.
+CLAVES_FORMULARIOS = ("botones", "formularios", "invalidos")
+
+
+def sin_forma_de_secreto(valor, largo=LARGO_AVISO):
+    """Cada texto del diagnóstico, antes de recortarlo: si su forma publicada
+    (ascii(), la de !a) tiene forma de secreto para el detector del filtro,
+    se cambia por OMITIDO; si no, se recorta a LARGO_AVISO. El detector va
+    antes del recorte porque un recorte podría dejar un trozo de secreto más
+    corto que lo que el detector mira, y sobre ascii() porque es lo que llega
+    al log (un escape \\xe1 junto a letras alarga la racha), y también sobre
+    el texto tal cual, que es como sale el mensaje de una excepción. Recortar
+    después solo quita caracteres y no puede crear una racha nueva."""
+    if isinstance(valor, str):
+        if detector_forma(valor) is not None or detector_forma(ascii(valor)) is not None:
+            return OMITIDO
+        return valor[:largo]
+    if isinstance(valor, list):
+        return [sin_forma_de_secreto(v, largo) for v in valor]
+    if isinstance(valor, dict):
+        return {sin_forma_de_secreto(k, largo): sin_forma_de_secreto(v, largo) for k, v in valor.items()}
+    return valor
+
+
+def texto_excepcion(excepcion):
+    """El mensaje de la excepción de un recorrido para su línea FALLA: por el
+    detector de forma entero y después recortado a LARGO_EXCEPCION.
+    Límite declarado: aquí solo se aplica el detector de forma. El detector
+    exacto (los valores de secrets/*.txt) se aplica únicamente en el filtro
+    del CI, sobre la línea ya recortada, así que un valor exacto corto partido
+    justo en el corte no lo vería ninguno de los dos. Hoy es residual: los
+    mensajes de Playwright no incluyen el valor que se pasa a fill()."""
+    return sin_forma_de_secreto(excepcion, LARGO_EXCEPCION)
+
+
+def solo_estados(formularios):
+    """De los formularios de una página, solo CLAVES_FORMULARIOS. Si la
+    lectura falló, llega la lista con su "no se pudo leer" y sale tal cual."""
+    if isinstance(formularios, dict):
+        return {clave: formularios.get(clave) for clave in CLAVES_FORMULARIOS}
+    return formularios
+
+
+def texto_diagnostico(diagnostico):
+    """El diagnóstico de un corte de l), en ASCII (!a) para la línea FALLA:
+    página, método, ruta y estado de cada evento de la API desde la última
+    marca, si salió un POST, los textos de #cuentas-error y de cada role=alert,
+    y por página los botones de envío, checkValidity() de cada formulario y
+    los id de los elementos :invalid."""
+    if not isinstance(diagnostico, dict):
+        return " | diagnostico: ninguno"
+    diagnostico = sin_forma_de_secreto(diagnostico)
+    if "fallo" in diagnostico:
+        return f" | diagnostico: no se pudo leer ({diagnostico['fallo']!a})"
+    marca = diagnostico.get("marca")
+    api = diagnostico.get("api") or []
+    textos = diagnostico.get("textos") or {}
+    texto = (f" | api desde la marca {marca if marca is not None else 'inicial (sin marca)'}"
+             f" ({diagnostico.get('eventos_api')} eventos, los {len(api)} ultimos): {api!a}"
+             f" | sale un POST: {'si' if diagnostico.get('post') else 'no'}"
+             f" | #cuentas-error: {({n: t.get('cuentas_error') for n, t in textos.items()})!a}"
+             f" | role=alert: {({n: t.get('alertas') for n, t in textos.items()})!a}"
+             f" | formularios: {({n: solo_estados(t.get('formularios')) for n, t in textos.items()})!a}")
+    if len(texto) > LARGO_DIAGNOSTICO:
+        texto = texto[:LARGO_DIAGNOSTICO] + " ...(recortado)"
+    return texto
+
+
+def autoprueba_diagnostico():
+    """Autoprueba de l), sin Docker ni navegador: texto_diagnostico (fallo,
+    None, recorte, detector) y marca_del_fallo con una excepción lanzada desde
+    una corrutina. Cada caso de detección lleva su control. Devuelve si todo
+    pasa."""
+    resultados = []
+
+    # anotar y no caso: caso() es un ayudante de K5 con otra firma.
+    def anotar(cond, texto):
+        pasa(cond, "l) autoprueba del diagnostico: " + texto)
+        resultados.append(cond)
+
+    anotar(texto_diagnostico({"fallo": "TimeoutError"}) == " | diagnostico: no se pudo leer ('TimeoutError')",
+           "un fallo de la lectura se dice como tal")
+    anotar(texto_diagnostico(None) == " | diagnostico: ninguno", "sin diagnostico lo dice")
+    base = {"marca": 3, "eventos_api": 1, "api": [["admin", "POST", "/v1/personal/usuarios", 409]], "post": True,
+            "textos": {"admin": {"cuentas_error": ["Ya existe."], "alertas": ["Ya existe."],
+                                 "formularios": {"botones": [["Invitar", None, False]], "formularios": [[None, True]],
+                                                 "invalidos": []}}}}
+    corto = texto_diagnostico(base)
+    largo = texto_diagnostico(dict(base, eventos_api=200,
+                                   api=[["admin", "GET", "/v1/personal/yo", 200]] * 100))
+    anotar(len(corto) < LARGO_DIAGNOSTICO and not corto.endswith("(recortado)")
+           and len(largo) == LARGO_DIAGNOSTICO + len(" ...(recortado)") and largo.endswith(" ...(recortado)"),
+           f"la linea se recorta a {LARGO_DIAGNOSTICO} y lo dice; control: una corta no se recorta")
+    # Sin rachas largas, para que no lo omita el detector.
+    frase = "ab " * 100
+    recortado = texto_diagnostico(dict(base, textos={"admin": dict(base["textos"]["admin"], alertas=[frase])}))
+    anotar(frase[:LARGO_AVISO] + "'" in recortado and frase[:LARGO_AVISO + 1] not in recortado,
+           f"cada texto se recorta a {LARGO_AVISO}")
+    # Una racha de 60 letras y cifras que el recorte a LARGO_AVISO dejaría en
+    # 20, por debajo de lo que mira el detector: se omite porque el detector
+    # va antes. Control: recortada, el detector no la ve.
+    secreto = "." * (LARGO_AVISO - 20) + "Zq9" * 20
+    marcado = texto_diagnostico(dict(base, textos={"admin": dict(base["textos"]["admin"], alertas=[secreto])}))
+    anotar(OMITIDO in marcado and "Zq9" not in marcado and OMITIDO not in corto
+           and detector_forma(secreto[:LARGO_AVISO]) is None,
+           "un texto con forma de secreto se omite antes de recortarlo; control: un texto normal se publica")
+    # Con el ascii() de lo publicado: 40 letras tras una "á" son 43 con su escape.
+    escapado = texto_diagnostico(dict(base, textos={"admin": dict(base["textos"]["admin"],
+                                                                  cuentas_error=["\u00e1" + "b" * 40])}))
+    anotar(OMITIDO in escapado and "b" * 40 not in escapado,
+           "el detector mira la forma publicada (\\xe1 junto a letras alarga la racha)")
+
+    # La excepción, entera por el detector antes del recorte a LARGO_EXCEPCION:
+    # un Timeout de Playwright con la URL de activación y un token falso de 43,
+    # que el recorte dejaría en 13. Control: un mensaje normal sale tal cual.
+    timeout = ("TimeoutError: Page.goto: Timeout 30000ms exceeded. Call log: navigating to "
+               "\"https://localhost:8445/activacion#" + "0123456789abcdef" * 2 + "." + "Ab9_-" * 9 + "\"")
+    timeout = "." * (LARGO_EXCEPCION - len(timeout) + 13) + timeout
+    normal = "TimeoutError: Locator.wait_for: Timeout 30000ms exceeded."
+    anotar(texto_excepcion(timeout) == OMITIDO and detector_forma(timeout[:LARGO_EXCEPCION]) is None
+           and texto_excepcion(normal) == normal,
+           "un Timeout con un token en la URL se omite antes del recorte; control: uno normal se publica")
+    # De los formularios solo salen las claves de CLAVES_FORMULARIOS (textos de
+    # botones, ids y estados): una clave "valores" sintética con lo escrito en
+    # un campo no llega a la línea. Control: las claves de la lista, sí.
+    con_valor = texto_diagnostico(dict(base, textos={"admin": dict(
+        base["textos"]["admin"], formularios={"botones": [["Invitar", "true", False]],
+                                             "formularios": [["cuentas-invitar", False]],
+                                             "invalidos": ["cuentas-invitar-codigo"],
+                                             "valores": ["escrito-en-el-campo"]})}))
+    anotar("escrito-en-el-campo" not in con_valor and "valores" not in con_valor
+           and "cuentas-invitar-codigo" in con_valor and "'true'" in con_valor,
+           "de los formularios solo se publican ids, textos de botones y estados, nunca valores")
+
+    # marca_del_fallo: la marca vigente al fallar, desde una corrutina anidada.
+    async def hondo():
+        raise TimeoutError("sintetica")
+
+    async def pasos_prueba():
+        marca = 3
+        marca = 7
+        await hondo()
+        return marca
+
+    async def sin_marca():
+        await hondo()
+
+    def lanzar(corrutina, pasos):
+        try:
+            corrutina.send(None)
+        except TimeoutError as e:
+            return marca_del_fallo(e, pasos)
+        return "sin excepcion"
+
+    anotar(lanzar(pasos_prueba(), pasos_prueba) == 7 and lanzar(sin_marca(), sin_marca) is None,
+           "marca_del_fallo lee la ultima marca de la corrutina que falla; control: sin marca, None")
+    return all(resultados)
+
+
 def seccion_l():
     global ULTIMO_PASO
     p("=== l) pantallas por rol en Chromium: menu, guard, solicitudes, cuentas y contrasena")
+    # Antes que nada, y aunque i) no terminara: el diagnóstico de un corte
+    # de l) se publica en el log y tiene que estar probado (como la autoprueba
+    # de auditar_dependencias.py al empezar cada suborden).
+    autoprueba_diagnostico()
     if not PATRON_SECRETO_TOTP.fullmatch(SECRETO_ADMIN):
         sinc("l) sin el secreto TOTP del admin (i no termino) no se pueden probar las pantallas")
         return
@@ -4193,7 +4485,8 @@ def seccion_l():
         sinc("l) no se pudo ejecutar el navegador")
         return
     if "excepcion" in res:
-        pasa(False, f"l) el recorrido se interrumpe: {res['excepcion']}")
+        pasa(False, f"l) el recorrido se interrumpe: {texto_excepcion(res['excepcion'])}"
+                    f"{texto_diagnostico(res.get('diagnostico'))}")
         p(f"   avisos a la vista en cada pagina: {res.get('avisos_visibles')}")
     ULTIMO_PASO = res.get("ultimo_paso_admin", ULTIMO_PASO)
 
@@ -4421,7 +4714,7 @@ def seccion_m():
         sinc("m) no se pudo ejecutar el navegador")
         return
     if "excepcion" in res:
-        pasa(False, f"m) el recorrido se interrumpe: {res['excepcion']}")
+        pasa(False, f"m) el recorrido se interrumpe: {texto_excepcion(res['excepcion'])}")
         p(f"   avisos a la vista en cada pagina: {res.get('avisos_visibles')}")
     ULTIMO_PASO = res.get("ultimo_paso_admin", ULTIMO_PASO)
     ruta_d1 = f"/v1/personal/denuncias/{d1}"
@@ -4606,7 +4899,7 @@ def seccion_n():
         sinc("n) no se pudo ejecutar el navegador")
         return
     if "excepcion" in res:
-        pasa(False, f"n) el recorrido se interrumpe: {res['excepcion']}")
+        pasa(False, f"n) el recorrido se interrumpe: {texto_excepcion(res['excepcion'])}")
         p(f"   avisos a la vista en cada pagina: {res.get('avisos_visibles')}")
     ULTIMO_PASO = res.get("ultimo_paso_admin", ULTIMO_PASO)
 
@@ -4749,7 +5042,7 @@ def seccion_o():
         sinc("o) no se pudo ejecutar el navegador")
         return
     if "excepcion" in res:
-        pasa(False, f"o) el recorrido se interrumpe: {res['excepcion']}")
+        pasa(False, f"o) el recorrido se interrumpe: {texto_excepcion(res['excepcion'])}")
         p(f"   avisos a la vista en cada pagina: {res.get('avisos_visibles')}")
     ULTIMO_PASO = res.get("ultimo_paso_admin", ULTIMO_PASO)
 
@@ -4815,7 +5108,7 @@ def seccion_p():
         sinc("p) no se pudo ejecutar el navegador")
         return
     if "excepcion" in res:
-        pasa(False, f"p) el recorrido se interrumpe: {res['excepcion']}")
+        pasa(False, f"p) el recorrido se interrumpe: {texto_excepcion(res['excepcion'])}")
         p(f"   avisos a la vista en cada pagina: {res.get('avisos_visibles')}")
     ULTIMO_PASO = res.get("ultimo_paso_admin", ULTIMO_PASO)
 
@@ -5041,7 +5334,7 @@ def seccion_q():
         sinc("q) no se pudo ejecutar el navegador")
         return
     if "excepcion" in res:
-        pasa(False, f"q) el recorrido se interrumpe: {res['excepcion']}")
+        pasa(False, f"q) el recorrido se interrumpe: {texto_excepcion(res['excepcion'])}")
 
     # El recorrido: cada página es la que se espera, y la denuncia enviada
     # por el formulario se lee en el expediente.
@@ -5115,7 +5408,7 @@ def seccion_r():
         sinc("r) no se pudo ejecutar el navegador")
         return
     if "excepcion" in res:
-        pasa(False, f"r) el recorrido se interrumpe: {res['excepcion']}")
+        pasa(False, f"r) el recorrido se interrumpe: {texto_excepcion(res['excepcion'])}")
         p(f"   avisos a la vista en cada pagina: {res.get('avisos_visibles')}")
     ULTIMO_PASO = res.get("ultimo_paso_admin", ULTIMO_PASO)
 
@@ -5238,7 +5531,7 @@ def seccion_s():
         sinc("s) no se pudo ejecutar el navegador")
         return
     if "excepcion" in res:
-        pasa(False, f"s) el recorrido se interrumpe: {res['excepcion']}")
+        pasa(False, f"s) el recorrido se interrumpe: {texto_excepcion(res['excepcion'])}")
         p(f"   avisos a la vista en cada pagina: {res.get('avisos_visibles')}")
     ULTIMO_PASO = res.get("ultimo_paso_admin", ULTIMO_PASO)
 
@@ -5382,6 +5675,12 @@ ESTADO_GIT_ARRANQUE = None
 
 def main():
     global ESTADO_GIT_ARRANQUE, TEMPORAL
+    # Sola con autoprueba: la del diagnóstico de l), sin Docker, sin Git y sin
+    # navegador (como auditar_dependencias.py autoprueba).
+    if sys.argv[1:] == ["autoprueba"]:
+        p("=== l) autoprueba del diagnostico de un corte, sin Docker")
+        autoprueba_diagnostico()
+        terminar()
     # Estado de Git al arrancar, antes de levantar Docker: t) lo compara con el final.
     ESTADO_GIT_ARRANQUE = estado_git()
     # Precondiciones: si fallan, no se limpia nada (podrían ser recursos ajenos).
