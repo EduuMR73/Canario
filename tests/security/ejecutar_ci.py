@@ -140,6 +140,10 @@ NOMBRES_MEDIDA = (
     "personal_d_par_inexistente_2_en_espera",
     # verificar_personal.py, n) mamparo: los ms de los ocupantes y de las pruebas.
     "personal_n_ocupantes", "personal_n_pruebas",
+    # verificar_registro.py, C2b (plan diez v3.2, §3.3, y v3.3, §3.3): la
+    # semilla del orden de P2, la parada, TCP_NODELAY, la anchura de cada IC
+    # del 99 % y P1 (los tres caminos con PostgreSQL en pausa y el fin).
+    "registro_d_semilla", "registro_d_parada", "registro_d_nodelay", "registro_d_anchura", "registro_p_sin_bd",
 )
 CLAVES_MEDIDA = (
     "mediana", "riq", "n", "ic_inf", "ic_sup",
@@ -149,11 +153,12 @@ CLAVES_MEDIDA = (
     "inexistente_sin_hash", "inexistente_erronea", "inexistente_2_en_espera",
     "ocupante_1", "ocupante_2", "ocupante_3", "ocupante_4",
     "prueba_1", "prueba_2", "prueba_3", "prueba_4",
+    "semilla", "muestras", "mirada", "conexiones", "activas", "control", "inexistente", "cuenta", "nuevo", "fin_s",
 )
 # Decimal con signo opcional, acotado a lo que de verdad se publica (S1 de
 # seguridad): hasta 7 cifras enteras y hasta 3 decimales. Caben los ms con 3
-# decimales (hasta casi 10 000 s), n y los recuentos de peticiones; una semilla
-# de C2b tendrá que caber también o cambiar este literal con su porqué. Ni
+# decimales (hasta casi 10 000 s), n y los recuentos de peticiones, y la
+# semilla de C2b (secrets.randbelow(10**7), como mucho 7 cifras). Ni
 # exponente, ni nan, ni inf, ni ".5". La cota quita sitio a un valor largo con
 # forma de secreto aunque sea solo de cifras.
 NUMERO_MEDIDA = r"[+-]?[0-9]{1,7}(?:\.[0-9]{1,3})?"
@@ -473,6 +478,129 @@ def resumen_pareado(diferencias):
     resumen["ic_inf"] = intervalo[0] if intervalo else None
     resumen["ic_sup"] = intervalo[1] if intervalo else None
     return resumen
+
+
+def intervalo_mediana_99(muestras):
+    """Intervalo de confianza de la mediana al 99 % o más (plan diez v3.2,
+    §1.1, C2b): la misma cuenta que intervalo_mediana, con 1/200 en lugar de
+    1/40. Con las muestras ordenadas, [x(k), x(n-k+1)] con el k mayor tal que
+    200 * suma(comb(n, j), j <= k-1) <= 2**n. Con menos de 8 muestras no
+    existe y devuelve None. Supone muestras independientes."""
+    ordenadas = sorted(muestras)
+    n = len(ordenadas)
+    k = 0
+    acumulada = 0
+    for i in range(n + 1):
+        acumulada += math.comb(n, i)
+        if acumulada * 200 > 2 ** n:
+            break
+        k = i + 1
+    if k == 0:
+        return None
+    return ordenadas[k - 1], ordenadas[n - k]
+
+
+def resumen_pareado_99(diferencias):
+    """Como resumen_pareado, con el intervalo de la mediana al 99 % (plan
+    diez v3.2, P7: las MEDIDA registro_d_par_* publican el intervalo que
+    decide, con el mismo nombre)."""
+    resumen = resumen_muestras(diferencias)
+    intervalo = intervalo_mediana_99(diferencias)
+    resumen["ic_inf"] = intervalo[0] if intervalo else None
+    resumen["ic_sup"] = intervalo[1] if intervalo else None
+    return resumen
+
+
+# ---------------------------------------------------------------------------
+# Veredictos de registro d) y P1 (plan diez v3.3, §1.1 y §3.7; v3.4, §3.2 y
+# §3.3; v3.6, §1). Copia de referencia, como las funciones MEDIDA: la prueba
+# la autoprueba de este fichero y verificar_ci.py exige que la copia de
+# verificar_registro.py sea igual por AST. Los intervalos llegan en µs
+# enteros (en Python, 0.3 - 0.1 no da 0.2) y los umbrales los pasa la
+# batería, que tiene los literales sellados.
+# ---------------------------------------------------------------------------
+
+def veredicto_entre_caminos(ic, banda):
+    """Dos caminos del registro tardan lo mismo: PASA si el IC entero queda
+    dentro de la banda abierta (-banda, banda); FALLA si queda entero fuera;
+    SIN CONCLUSION en otro caso (también con un extremo justo en el borde) o
+    sin intervalo."""
+    if ic is None:
+        return "SIN CONCLUSION"
+    inferior, superior = ic
+    if -banda < inferior and superior < banda:
+        return "PASA"
+    if superior <= -banda or inferior >= banda:
+        return "FALLA"
+    return "SIN CONCLUSION"
+
+
+def veredicto_camino_422(ic, tolerancia):
+    """Un camino del registro no tarda tolerancia más que un 422, unilateral:
+    PASA si el extremo superior queda por debajo; FALLA si el inferior llega
+    a ella; SIN CONCLUSION en otro caso (también un superior justo en ella)."""
+    if ic is None:
+        return "SIN CONCLUSION"
+    inferior, superior = ic
+    if superior < tolerancia:
+        return "PASA"
+    if inferior >= tolerancia:
+        return "FALLA"
+    return "SIN CONCLUSION"
+
+
+def veredicto_control(ic, suelo, cota):
+    """El brazo de control se distingue de un 422 con el efecto construido:
+    PASA si el IC entero queda en [suelo, cota], cerrado; si no, SIN
+    CONCLUSION (es un control: nunca FALLA)."""
+    if ic is None:
+        return "SIN CONCLUSION"
+    inferior, superior = ic
+    if inferior >= suelo and superior <= cota:
+        return "PASA"
+    return "SIN CONCLUSION"
+
+
+def decidir_parada(intervalos, n, miradas, anchura_parada):
+    """Parada por precisión de P2: solo se mira en las miradas. En las
+    intermedias, "parar" si todos los intervalos existen y miden
+    estrictamente menos que anchura_parada; en la última se decide siempre
+    con el IC, sea cual sea su anchura (P2 (b), aprobada por Eduardo el
+    14/12). Fuera de las miradas, "seguir"."""
+    if n not in miradas:
+        return "seguir"
+    if n == miradas[-1]:
+        return "parar"
+    if all(ic is not None and ic[1] - ic[0] < anchura_parada for ic in intervalos):
+        return "parar"
+    return "seguir"
+
+
+def clasificar_colgada(respuesta):
+    """P1: con PostgreSQL en pausa, la verificación no tiene que responder.
+    "colgada" solo si el cliente se rindió por su plazo (TimeoutError);
+    cualquier respuesta, también un 5xx, es "responde"; otro error, "otro"."""
+    if "estado" in respuesta:
+        return "responde"
+    if respuesta.get("error") == "TimeoutError":
+        return "colgada"
+    return "otro"
+
+
+def condicion_fin(correo, activas, recuentos, estable_s):
+    """P1, condición de fin tras reanudar PostgreSQL (plan v3.1, §3.1, Q3):
+    ha llegado el correo de recuperación, no hay consultas activas de la API
+    y el recuento de EVENTO registro_fallido no cambia en estable_s
+    segundos. recuentos son pares (segundos, recuento) en orden: cuentan
+    desde la última muestra anterior o igual al comienzo de la ventana, que
+    tiene que existir (sin ella no se ha mirado la ventana entera)."""
+    if not correo or activas != 0 or not recuentos:
+        return False
+    ultimo_t, ultimo_n = recuentos[-1]
+    previas = [t for t, _ in recuentos if t <= ultimo_t - estable_s]
+    if not previas:
+        return False
+    return all(n == ultimo_n for t, n in recuentos if t >= max(previas))
 
 
 def medida_cerrada(linea):
@@ -1250,6 +1378,88 @@ def autoprueba():
     caso(resumen_pareado([-1.0, 0.0, 1.0, 2.0, 3.0, 4.0])
          == {"mediana": 1.5, "riq": 2.5, "n": 6, "ic_inf": -1.0, "ic_sup": 4.0},
          "medida: resumen_pareado junta mediana, riq, n y los extremos del intervalo")
+
+    # -- Registro P1 y P2 (plan diez v3.3, §3.7; v3.4, §3.2 y §3.3; v3.6) ---
+    # intervalo_mediana_99: rangos de la tabla binomial al 99 % (v3.2, §1.1),
+    # escritos a mano: n = 8 -> (1, 8); n = 40 -> (12, 29); n = 60 ->
+    # (20, 41); n = 80 -> (29, 52); n = 7 -> no hay intervalo.
+    control_ic99 = intervalo_mediana_99(list(range(8, 0, -1))) == (1, 8)
+    caso(control_ic99, "medida: intervalo de la mediana al 99 % con n = 8 es [x(1), x(8)]")
+    for n_ic, esperado_ic in ((40, (12, 29)), (60, (20, 41)), (80, (29, 52))):
+        negativo(intervalo_mediana_99(list(range(n_ic, 0, -1))) == esperado_ic, control_ic99,
+                 f"medida: intervalo de la mediana al 99 % con n = {n_ic} es {esperado_ic}")
+    negativo(intervalo_mediana_99([1, 2, 3, 4, 5, 6, 7]) is None, control_ic99,
+             "medida: con n = 7 no hay intervalo de la mediana al 99 %")
+    caso(resumen_pareado_99([-1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+         == {"mediana": 2.5, "riq": 3.5, "n": 8, "ic_inf": -1.0, "ic_sup": 6.0},
+         "medida: resumen_pareado_99 junta mediana, riq, n y los extremos del intervalo al 99 %")
+    # Veredictos en µs enteros con los literales sellados de registro d),
+    # escritos aquí a mano: banda 500, tolerancia 1000, control [1500, 2500].
+    # Cada caso de frontera rompe una sola condición; su control es un caso
+    # claro del mismo veredicto.
+    control_caminos = (veredicto_entre_caminos((-100, 200), 500) == "PASA"
+                       and veredicto_entre_caminos((600, 900), 500) == "FALLA"
+                       and veredicto_entre_caminos((300, 600), 500) == "SIN CONCLUSION")
+    caso(control_caminos, "tiempos: entre caminos (-100, 200) us da PASA, (600, 900) FALLA y (300, 600) SIN CONCLUSION")
+    negativo(veredicto_entre_caminos((-500, 100), 500) == "SIN CONCLUSION", control_caminos,
+             "tiempos: entre caminos (-500, 100) us da SIN CONCLUSION")
+    negativo(veredicto_entre_caminos((-499, 499), 500) == "PASA", control_caminos,
+             "tiempos: entre caminos (-499, 499) us da PASA")
+    negativo(veredicto_entre_caminos(None, 500) == "SIN CONCLUSION", control_caminos,
+             "tiempos: entre caminos sin intervalo da SIN CONCLUSION")
+    control_422 = (veredicto_camino_422((200, 500), 1000) == "PASA"
+                   and veredicto_camino_422((800, 1100), 1000) == "SIN CONCLUSION")
+    caso(control_422, "tiempos: camino menos 422 (200, 500) us da PASA y (800, 1100) SIN CONCLUSION")
+    negativo(veredicto_camino_422((800, 1000), 1000) == "SIN CONCLUSION", control_422,
+             "tiempos: camino menos 422 (800, 1000) us da SIN CONCLUSION")
+    negativo(veredicto_camino_422((800, 999), 1000) == "PASA", control_422,
+             "tiempos: camino menos 422 (800, 999) us da PASA")
+    negativo(veredicto_camino_422((1000, 1300), 1000) == "FALLA", control_422,
+             "tiempos: camino menos 422 (1000, 1300) us da FALLA")
+    control_brazo = (veredicto_control((1900, 2100), 1500, 2500) == "PASA"
+                     and veredicto_control((1400, 2000), 1500, 2500) == "SIN CONCLUSION")
+    caso(control_brazo, "tiempos: control (1900, 2100) us da PASA y (1400, 2000) SIN CONCLUSION")
+    negativo(veredicto_control((1500, 2000), 1500, 2500) == "PASA", control_brazo,
+             "tiempos: control (1500, 2000) us da PASA")
+    negativo(veredicto_control((2000, 2500), 1500, 2500) == "PASA", control_brazo,
+             "tiempos: control (2000, 2500) us da PASA")
+    negativo(veredicto_control((2001, 2501), 1500, 2500) == "SIN CONCLUSION", control_brazo,
+             "tiempos: control (2001, 2501) us da SIN CONCLUSION")
+    negativo(veredicto_control((2100, 2600), 1500, 2500) == "SIN CONCLUSION", control_brazo,
+             "tiempos: control (2100, 2600) us da SIN CONCLUSION")
+    # Parada: miradas (40, 60, 80) y anchura de 200 µs, a mano.
+    estrechos = [(0, 100)] * 7
+    control_parada = (decidir_parada(estrechos, 40, (40, 60, 80), 200) == "parar"
+                      and decidir_parada([(0, 250)] + estrechos[1:], 40, (40, 60, 80), 200) == "seguir")
+    caso(control_parada, "tiempos: a 40 muestras con los 7 IC estrechos para y con uno de 250 us sigue")
+    negativo(decidir_parada([(0, 200)] + estrechos[1:], 40, (40, 60, 80), 200) == "seguir", control_parada,
+             "tiempos: una anchura de 200 us exacta sigue midiendo")
+    negativo(decidir_parada([(0, 199)] + estrechos[1:], 60, (40, 60, 80), 200) == "parar", control_parada,
+             "tiempos: una anchura de 199 us para a 60 muestras")
+    negativo(decidir_parada([None] + estrechos[1:], 40, (40, 60, 80), 200) == "seguir", control_parada,
+             "tiempos: un IC que no existe sigue midiendo")
+    negativo(decidir_parada(estrechos, 50, (40, 60, 80), 200) == "seguir", control_parada,
+             "tiempos: fuera de las miradas sigue midiendo")
+    negativo(decidir_parada([(0, 250)] + estrechos[1:], 80, (40, 60, 80), 200) == "parar", control_parada,
+             "tiempos: a 80 muestras se decide con el IC")
+    # P1: la colgada y la condición de fin, con un caso que rompe una sola
+    # condición cada vez.
+    control_colgada = clasificar_colgada({"error": "TimeoutError", "metodo": "POST", "ruta": "/x"}) == "colgada"
+    caso(control_colgada, "colgada p: un TimeoutError del cliente da colgada")
+    negativo(clasificar_colgada({"estado": 503, "ms": 3.0}) == "responde", control_colgada,
+             "colgada p: una respuesta 503 da responde, no colgada")
+    negativo(clasificar_colgada({"error": "ConnectionRefusedError"}) == "otro", control_colgada,
+             "colgada p: un ConnectionRefusedError da otro, no colgada")
+    estables = [(0.0, 3), (5.0, 3), (10.0, 3), (15.0, 3)]
+    control_fin = condicion_fin(True, 0, estables, 15)
+    caso(control_fin, "fin p: correo, 0 consultas activas y el recuento estable 15 s dan True")
+    negativo(not condicion_fin(False, 0, estables, 15), control_fin, "fin p: sin el correo da False")
+    negativo(not condicion_fin(True, 1, estables, 15), control_fin,
+             "fin p: una consulta activa de canario-api da False")
+    negativo(not condicion_fin(True, 0, [(0.0, 2), (5.0, 3), (10.0, 3), (15.0, 3)], 15), control_fin,
+             "fin p: un recuento que cambia dentro de los 15 s da False")
+    negativo(not condicion_fin(True, 0, estables[1:], 15), control_fin,
+             "fin p: sin una muestra al comienzo de los 15 s da False")
 
     # -- Detector exacto, con secretos sintéticos de la autoprueba ---------
     with tempfile.TemporaryDirectory() as temporal:

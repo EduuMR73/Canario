@@ -221,6 +221,12 @@ MUTANTES = [
      "if sum(self._usados.values()) >= sum(CUPO_DIARIO.values()):",
      "test_cartero.ColaYCupo.test_cupo_por_categoria_y_por_dia",
      "una avalancha de registros agota el cupo de los avisos de seguridad"),
+    # Hermano del anterior, en la frontera: con > en vez de >= sale el
+    # correo 151 del día y el plan de Mailjet lo rechaza o lo cobra.
+    ("cartero.py", "if self._usados.get(categoria, 0) >= CUPO_DIARIO[categoria]:",
+     "if self._usados.get(categoria, 0) > CUPO_DIARIO[categoria]:",
+     "test_cartero.ColaYCupo.test_cupo_por_categoria_y_por_dia",
+     "el cupo diario deja salir un correo de mas (el 151 de registro)"),
     ("cartero.py", '"certificado", definitiva=True', '"certificado", definitiva=False',
      "test_cartero.Fallos.test_que_se_reintenta", "un certificado que no vale se reintenta como si fuera un corte de red"),
     ("cartero.py", 'model_config = ConfigDict(extra="forbid", strict=True)\n    tipo: validacion.TextoLinea',

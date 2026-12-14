@@ -16,7 +16,7 @@ los jobs pip_audit y npm_audit con lo que llega a ejecutarse en ellos, y
 que ningún .py de app, tests o scripts lleva shebang, y ruff.toml con
 exactamente sus claves y valores, sin otra configuración de ruff en app,
 tests o scripts ni exenciones de fichero en sus .py).
-Después aplica 270 mutantes, cada
+Después aplica 311 mutantes, cada
 uno sobre una copia en memoria, y exige que salga
 su motivo literal entre los motivos (o entre los SIN CONCLUSION, en los
 mutantes de la firma y de los prefijos) (plan del CI, v3 §5.1 a v9, y oleada 1). Los de ejecución (MUTANTES_EJECUCION) se miden con
@@ -41,7 +41,17 @@ invocación de ruff (plan C-ruff v2, §5; reutilizan los números de la
 oleada 1c) y 266, el de la regla de los shebang. 267 a 269, los de ruff.toml
 y las configuraciones anidadas (plan C-ruff v2.1, commit 3). 270, la copia
 del detector de forma en verificar_spa.py distinta de la de ejecutar_ci.py
-(plan diez v3.6, commit 1).
+(plan diez v3.6, commit 1). 271 a 311, los de C2b, registro P1 y P2
+(plan diez v3.6, commit 2, con la numeración +1 de la errata): forma del
+brazo, literales sellados, P1, cupo, control, IC del 99 %, parada,
+TCP_NODELAY, el control viejo y las reglas de uso (302 y 303, condición
+Q2 de QA: un literal de P1 y el uso de condicion_fin; 304 a 307, las copias
+del cupo del cartero y de leer_token y el correo por sección; 308 y 309, el
+día UTC del cartero en r) y su margen; 310 y 311, la tanda del relleno de r)
+como copia de CORREOS_SIMULTANEOS de app/correo.py); 281, 282 y 290 a 296 se
+miden con la autoprueba de la copia mutada de ejecutar_ci.py, y 297, 298
+y 306 (MUTANTES_REGISTRO) con la de la copia mutada de verificar_registro.py, sin
+Docker.
 Además, 6 casos de YAML fuera del subconjunto que se admite tienen que dar SIN
 CONCLUSION.
 
@@ -1706,9 +1716,14 @@ def _reglas_c5(arbol, motivos, sin_conclusion):
 # C2a (plan v3.1, §3.1; condición A de QA): las funciones MEDIDA de las
 # baterías son copias de las de ejecutar_ci.py, y cada llamada a
 # publicar_medida usa un nombre y unas claves literales de sus listas.
-FUNCIONES_MEDIDA = ("publicar_medida", "resumen_muestras", "intervalo_mediana", "resumen_pareado")
+FUNCIONES_MEDIDA = ("publicar_medida", "resumen_muestras", "intervalo_mediana", "resumen_pareado",
+                    "intervalo_mediana_99", "resumen_pareado_99")
 # Los resúmenes cuyas claves se comprueban en su copia de referencia.
-RESUMENES_MEDIDA = ("resumen_muestras", "resumen_pareado")
+RESUMENES_MEDIDA = ("resumen_muestras", "resumen_pareado", "resumen_pareado_99")
+# Plan diez v3.4, §3.5 (C2b): los veredictos de registro d) y p), con la
+# misma regla de copia igual por AST que las funciones MEDIDA.
+FUNCIONES_COPIA = ("veredicto_entre_caminos", "veredicto_camino_422", "veredicto_control", "decidir_parada",
+                   "clasificar_colgada", "condicion_fin")
 
 
 def _claves_resumen(funcion):
@@ -1746,8 +1761,9 @@ def _reglas_medida(arbol, motivos, sin_conclusion):
                 listas[nodo.targets[0].id] = set(ast.literal_eval(nodo.value))
             except ValueError:
                 pass
-    funciones = {f.name: f for f in referencia.body if isinstance(f, ast.FunctionDef) and f.name in FUNCIONES_MEDIDA}
-    if set(listas) != {"NOMBRES_MEDIDA", "CLAVES_MEDIDA"} or set(funciones) != set(FUNCIONES_MEDIDA):
+    funciones = {f.name: f for f in referencia.body
+                 if isinstance(f, ast.FunctionDef) and f.name in FUNCIONES_MEDIDA + FUNCIONES_COPIA}
+    if set(listas) != {"NOMBRES_MEDIDA", "CLAVES_MEDIDA"} or set(funciones) != set(FUNCIONES_MEDIDA + FUNCIONES_COPIA):
         sin_conclusion.append("MEDIDA: faltan las listas literales o las funciones de referencia en ejecutar_ci.py")
         return
     nombres, claves = listas["NOMBRES_MEDIDA"], listas["CLAVES_MEDIDA"]
@@ -1764,11 +1780,13 @@ def _reglas_medida(arbol, motivos, sin_conclusion):
             arbol_ast = ast.parse(arbol[ruta].decode("utf-8"))
         except (SyntaxError, UnicodeDecodeError):
             continue  # Lo informa _reglas_codigo como SIN CONCLUSION.
-        copias = [f for f in arbol_ast.body if isinstance(f, ast.FunctionDef) and f.name in FUNCIONES_MEDIDA]
+        copias = [f for f in arbol_ast.body
+                  if isinstance(f, ast.FunctionDef) and f.name in FUNCIONES_MEDIDA + FUNCIONES_COPIA]
         dentro = set()
         for f in copias:
             if ast.dump(f) != ast.dump(funciones[f.name]):
-                motivos.append(f"MEDIDA con una copia distinta de ejecutar_ci.py: {f.name}: {ruta}")
+                tipo = "MEDIDA con una copia" if f.name in FUNCIONES_MEDIDA else "copia de un veredicto"
+                motivos.append(f"{tipo} distinta de ejecutar_ci.py: {f.name}: {ruta}")
             if f.name == "publicar_medida":
                 dentro |= {id(n) for n in ast.walk(f)}
         for nodo in ast.walk(arbol_ast):
@@ -1841,6 +1859,216 @@ def _reglas_copias_filtro(arbol, motivos, sin_conclusion):
                 sin_conclusion.append(f"copia del filtro: falta la referencia en ejecutar_ci.py: {nombre}")
             elif copia.get(nombre) != referencia[nombre]:
                 motivos.append(f"copia del filtro distinta de ejecutar_ci.py: {nombre}: {ruta}")
+
+
+# C2b (plan diez v3.2, §3.6; v3.3, §3.7; v3.4, §1, §3.3 y §3.4; v3.5, §2 y
+# §4; v3.6, commit 2): registro P1 y P2, sin Docker. Literales sellados
+# escritos a mano aquí, nunca leídos de la batería, y comparados con su tipo;
+# la forma del brazo dentro de CLIENTE_HTTP; y las reglas de uso de las
+# funciones de referencia (sin ellas, los mutantes de ejecución sobre esas
+# funciones no protegerían la batería: bastaría con no llamarlas).
+LITERALES_P2 = {
+    "CONTROL_TIEMPO_MS": 2.0, "SUELO_CONTROL_US": 1500, "COTA_CONTROL_US": 2500, "PARADA_EFECTO_US": 2300,
+    "BANDA_CAMINOS_US": 500, "TOLERANCIA_TIEMPO_US": 1000, "ANCHURA_PARADA_US": 200, "TANDA_MUESTRAS": 20,
+    "MIRADAS": (40, 60, 80), "PAUSA_TIEMPOS": 0.2,
+    "COMPARACIONES_D": ("inexistente_sin_bd", "cuenta_sin_bd", "nuevo_sin_bd", "inexistente_cuenta",
+                        "inexistente_nuevo", "cuenta_nuevo", "control"),
+    "POR_SECCION": {"seccion_a": 0, "seccion_b": 0, "seccion_c": 1, "seccion_d": 3, "seccion_e": 3, "seccion_f": 5,
+                    "seccion_m": 1, "seccion_g": 6, "seccion_h": 10, "seccion_n": 2, "seccion_o": 0, "seccion_q": 2,
+                    "seccion_l": 1, "seccion_i": 2, "seccion_j": 0, "seccion_k": 2, "seccion_r": 2},
+    "POR_MUESTRA": 8, "POR_P1": 5,
+    "CONDICIONALES": {"seccion_f_tras_preparar": 3, "seccion_m_repetido": 1, "seccion_q_ajeno": 1,
+                      "seccion_r_relleno": 150},
+    "CUPO_CORREO_REGISTRO": 150, "MARGEN_MEDIANOCHE_S": 600, "TANDA_RELLENO": 4,
+    "CORREOS_POR_SECCION": {"seccion_c": 2, "seccion_d": 2, "seccion_e": 3, "seccion_f": 7, "seccion_m": 3,
+                            "seccion_g": 1, "seccion_h": 7, "seccion_n": 2, "seccion_o": 0, "seccion_q": 3,
+                            "seccion_l": 1, "seccion_i": 2, "seccion_j": 0, "seccion_p": 4, "seccion_k": 2},
+}
+# Las copias del producto en la batería (QA, causas 1 y 2 del run de C2b): el
+# cupo diario de registro del cartero y la lectura canónica de un token. Y
+# la tanda del relleno de r), que es CORREOS_SIMULTANEOS de la API.
+CARTERO = "app/cartero.py"
+CORREO = "app/correo.py"
+CRIPTO = "app/cripto.py"
+COPIAS_CRIPTO = ("leer_token", "PATRON_TOKEN")
+LITERALES_P1 = {"MAXIMO_SIN_BD_MS": 1000, "PLAZO_CLIENTE_SIN_BD_MS": 1500, "PLAZO_FIN_SIN_BD_S": 60,
+                "ESTABLE_FIN_S": 15}
+# La semilla de P2 cabe en NUMERO_MEDIDA de ejecutar_ci.py (7 cifras enteras).
+MAXIMO_SEMILLA = 10**7
+# Las líneas de seccion_d que deciden, tal como las devuelve ast.unparse.
+CONTROL_BRAZO = ("control_brazo = veredicto_control(ic_us['control'], SUELO_CONTROL_US, COTA_CONTROL_US) == 'PASA' "
+                 "and nodelay_ok")
+NODELAY_OK = "nodelay_ok = nodelay['conexiones'] > 0 and nodelay['activas'] == nodelay['conexiones']"
+INTERVALOS_PARADA = "[ic_us[c] for c in COMPARACIONES_D]"
+VEREDICTOS_D = ("veredicto_entre_caminos", "veredicto_camino_422", "veredicto_control", "decidir_parada")
+# Detalle de la línea del control viejo de d) (la consulta frente al 422).
+DETALLE_CONTROL_VIEJO = "una consulta a la base de datos no se distingue de un 422"
+
+
+def _llamada_a(nodo, nombre):
+    return isinstance(nodo, ast.Call) and _nombre_llamada(nodo) == nombre
+
+
+def _constantes(llamada):
+    return [a.value if isinstance(a, ast.Constant) else None for a in llamada.args]
+
+
+def _valor_entero(nodo):
+    """Un entero escrito como constante o como potencia de dos constantes."""
+    if isinstance(nodo, ast.Constant) and type(nodo.value) is int:
+        return nodo.value
+    if (isinstance(nodo, ast.BinOp) and isinstance(nodo.op, ast.Pow) and isinstance(nodo.left, ast.Constant)
+            and isinstance(nodo.right, ast.Constant) and type(nodo.left.value) is int
+            and type(nodo.right.value) is int and 0 <= nodo.right.value <= 20):
+        return nodo.left.value ** nodo.right.value
+    return None
+
+
+def _asignaciones(funcion, nombre):
+    return [n for n in ast.walk(funcion) if isinstance(n, ast.Assign) and len(n.targets) == 1
+            and isinstance(n.targets[0], ast.Name) and n.targets[0].id == nombre]
+
+
+def _envia_registro(nodo):
+    """Una petición a la regla registro: registro(...) o pt(metodo, ruta) con
+    la ruta literal o RUTA_REGLA_REGISTRO."""
+    for n in ast.walk(nodo):
+        if _llamada_a(n, "registro"):
+            return True
+        if _llamada_a(n, "pt") and len(n.args) > 1 and (
+                (isinstance(n.args[1], ast.Constant) and n.args[1].value == "/v1/personal/registro")
+                or (isinstance(n.args[1], ast.Name) and n.args[1].id == "RUTA_REGLA_REGISTRO")):
+            return True
+    return False
+
+
+def _reglas_registro_p2(arbol, motivos):
+    """Mutantes 271 a 289, 299 a 301, 304, 305 y 307 a 311 (los estáticos de C2b)."""
+    try:
+        modulo = ast.parse(arbol[REGISTRO].decode("utf-8"))
+    except (KeyError, SyntaxError, UnicodeDecodeError):
+        motivos.append(f"registro P2: no se puede leer {REGISTRO}")
+        return
+    valores = {}
+    for nodo in modulo.body:
+        if isinstance(nodo, ast.Assign) and len(nodo.targets) == 1 and isinstance(nodo.targets[0], ast.Name):
+            nombre = nodo.targets[0].id
+            try:
+                valor = ast.literal_eval(nodo.value)
+            except ValueError:
+                valor = None
+            valores[nombre] = None if nombre in valores else valor
+    for parte, literales in (("P2", LITERALES_P2), ("P1", LITERALES_P1)):
+        for nombre, esperado in literales.items():
+            if not _igual_estricto(valores.get(nombre), esperado):
+                motivos.append(f"registro {parte}: literal sellado distinto: {nombre}")
+    funciones = {f.name: f for f in modulo.body if isinstance(f, ast.FunctionDef)}
+    # Copias del producto: el cupo de registro del cartero y leer_token.
+    try:
+        cupos = next(ast.literal_eval(n.value) for n in ast.parse(arbol[CARTERO].decode("utf-8")).body
+                     if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "CUPO_DIARIO")
+        referencia = _definiciones(ast.parse(arbol[CRIPTO].decode("utf-8")), set(COPIAS_CRIPTO))
+    except (KeyError, StopIteration, SyntaxError, UnicodeDecodeError, ValueError):
+        cupos, referencia = {}, {}
+    if not isinstance(cupos, dict) or cupos.get("registro") != valores.get("CUPO_CORREO_REGISTRO"):
+        motivos.append("registro: el cupo de correo de registro de la bateria no es el de app/cartero.py")
+    # La tanda del relleno de r) es CORREOS_SIMULTANEOS de la API: más grande,
+    # la API descarta correos antes del cartero (motivo=envios_simultaneos).
+    try:
+        simultaneos = next(ast.literal_eval(n.value) for n in ast.parse(arbol[CORREO].decode("utf-8")).body
+                           if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "CORREOS_SIMULTANEOS")
+    except (KeyError, StopIteration, SyntaxError, UnicodeDecodeError, ValueError):
+        simultaneos = None
+    if type(simultaneos) is not int or not _igual_estricto(valores.get("TANDA_RELLENO"), simultaneos):
+        motivos.append("registro: la tanda del relleno de r) no es CORREOS_SIMULTANEOS de app/correo.py")
+    copia = _definiciones(modulo, set(COPIAS_CRIPTO))
+    for nombre in COPIAS_CRIPTO:
+        if referencia.get(nombre) is None or copia.get(nombre) != referencia[nombre]:
+            motivos.append(f"registro P1: copia de {nombre} distinta de app/cripto.py")
+    # r) lee el día UTC del cartero al empezar y al acabar (seguridad, 1).
+    seccion_r = funciones.get("seccion_r")
+    if seccion_r is None or sum(_llamada_a(n, "reloj_cartero") for n in ast.walk(seccion_r)) < 2:
+        motivos.append("registro: r) sin el dia UTC del cartero al empezar y al acabar")
+    # La forma del brazo, dentro del código de CLIENTE_HTTP.
+    try:
+        cliente = ast.parse(valores.get("CLIENTE_HTTP") or "")
+    except SyntaxError:
+        cliente = ast.parse("")
+    del_cliente = {f.name: f for f in cliente.body if isinstance(f, ast.FunctionDef)}
+    brazo, una = del_cliente.get("brazo"), del_cliente.get("una")
+    if (brazo is None or not any(_llamada_a(n, "partir_mensaje") for n in ast.walk(brazo))
+            or any(_llamada_a(n, "endheaders") for n in ast.walk(cliente))):
+        motivos.append("registro P2: el brazo envia la linea en blanco antes de la espera")
+    if una is None or not any(_llamada_a(n, "getsockopt") and [ast.unparse(a) for a in n.args]
+                              == ["socket.IPPROTO_TCP", "socket.TCP_NODELAY"] for n in ast.walk(una)):
+        motivos.append("registro P2: una conexion medida no comprueba TCP_NODELAY con getsockopt")
+    pasos = [ast.unparse(s) for s in brazo.body] if brazo else []
+    envio = "conexion.sock.sendall(parte1)"
+    if not (envio in pasos and pasos[pasos.index(envio) + 1:pasos.index(envio) + 3]
+            == ["time.sleep(espera / 1000)", "conexion.sock.sendall(parte2)"]):
+        motivos.append("registro P2: el brazo no espera entre las dos partes")
+    for n in ast.walk(modulo):
+        if _llamada_a(n, "randbelow") and (len(n.args) != 1 or _valor_entero(n.args[0]) is None
+                                           or _valor_entero(n.args[0]) > MAXIMO_SEMILLA):
+            motivos.append("registro P2: la semilla no cabe en NUMERO_MEDIDA")
+    seccion_d, seccion_p = funciones.get("seccion_d"), funciones.get("seccion_p")
+    if seccion_d is None or seccion_p is None:
+        motivos.append("registro P2: falta seccion_d o seccion_p")
+        return
+    # P1: docker pause con su unpause en el finally del mismo try, y los
+    # controles por sus funciones de referencia.
+    pausas = [t for t in ast.walk(seccion_p) if isinstance(t, ast.Try)
+              and any(_llamada_a(n, "dc") and _constantes(n) == ["pause", "postgres"] for s in t.body
+                      for n in ast.walk(s))]
+    if not pausas or not all(any(_llamada_a(n, "dc") and _constantes(n) == ["unpause", "postgres"]
+                                 for s in t.finalbody for n in ast.walk(s)) for t in pausas):
+        motivos.append("registro P1: docker pause sin unpause en finally")
+    colgadas = _asignaciones(seccion_p, "colgada")
+    if not (len(colgadas) == 1 and isinstance(colgadas[0].value, ast.Compare)
+            and _llamada_a(colgadas[0].value.left, "clasificar_colgada")
+            and [type(o) for o in colgadas[0].value.ops] == [ast.Eq]
+            and [ast.unparse(c) for c in colgadas[0].value.comparators] == ["'colgada'"]):
+        motivos.append("registro P1: el control de colgada no usa clasificar_colgada")
+    if not any(_llamada_a(n, "condicion_fin") for n in ast.walk(seccion_p)):
+        motivos.append("registro P1: la condicion de fin no usa condicion_fin")
+    # P2: cupo, control, IC del 99 %, parada y veredictos.
+    if not any(_llamada_a(n, "comprobar_cupo_previo") for n in ast.walk(seccion_d)):
+        motivos.append("registro P2: sin la precondicion del cupo")
+    salidas = [n for n in ast.walk(seccion_d) if _llamada_a(n, "tres_salidas")]
+    control = _asignaciones(seccion_d, "control_brazo")
+    if (not salidas or any(len(n.args) != 3 or ast.unparse(n.args[2]) != "control_brazo" for n in salidas)
+            or [ast.unparse(a) for a in control] != [CONTROL_BRAZO]):
+        motivos.append("registro P2: una linea de d) no depende del control del brazo")
+    if any(_llamada_a(n, "intervalo_mediana") or _llamada_a(n, "resumen_pareado") for n in ast.walk(seccion_d)):
+        motivos.append("registro P2: un veredicto de d) no usa el IC del 99 %")
+    if any(_llamada_a(n, "decidir_parada") and (not n.args or ast.unparse(n.args[0]) != INTERVALOS_PARADA)
+           for n in ast.walk(seccion_d)):
+        motivos.append("registro P2: la parada no mira el IC del control")
+    if [ast.unparse(a) for a in _asignaciones(seccion_d, "nodelay_ok")] != [NODELAY_OK]:
+        motivos.append("registro P2: nodelay 0 no deja el control en SIN CONCLUSION")
+    if DETALLE_CONTROL_VIEJO in arbol[REGISTRO].decode("utf-8") or any(
+            isinstance(n, ast.Compare) and any(isinstance(x, ast.Name) and x.id == "CONTROL_TIEMPO_MS"
+                                               for x in [n.left, *n.comparators]) for n in ast.walk(modulo)):
+        motivos.append("registro P2: vuelve el control viejo de la consulta a la base de datos")
+    if not all(any(_llamada_a(n, nombre) for n in ast.walk(seccion_d)) for nombre in VEREDICTOS_D):
+        motivos.append("registro P2: un veredicto de d) no sale de su funcion de referencia")
+    # Cupo (v3.5, §2): un envío a la regla registro dentro de un if de una
+    # sección lleva su entrada en CUPO_CONDICIONAL en ese mismo if.
+    for nombre, funcion in funciones.items():
+        if not nombre.startswith("seccion_"):
+            continue
+        for nodo in ast.walk(funcion):
+            if not isinstance(nodo, ast.If):
+                continue
+            for rama in (nodo.body, nodo.orelse):
+                envia = any(_envia_registro(s) for s in rama)
+                anotado = any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "add"
+                              and ast.unparse(n.func.value) == "CUPO_CONDICIONAL" and len(n.args) == 1
+                              and isinstance(n.args[0], ast.Constant)
+                              and n.args[0].value in LITERALES_P2["CONDICIONALES"]
+                              for s in rama for n in ast.walk(s))
+                if envia and not anotado:
+                    motivos.append(f"registro P2: envio condicional sin su entrada en el cupo: {nombre}")
 
 
 # C3 (plan v3.1, §3.3): .gitleaksignore y la parte de b) de
@@ -2040,6 +2268,7 @@ def revisar(arbol):
     _reglas_codigo(arbol, motivos, sin_conclusion)
     _reglas_medida(arbol, motivos, sin_conclusion)
     _reglas_copias_filtro(arbol, motivos, sin_conclusion)
+    _reglas_registro_p2(arbol, motivos)
     _reglas_gitleaks(arbol, motivos)
     _reglas_literales(arbol, motivos)
     _reglas_plazo(arbol, motivos)
@@ -2865,8 +3094,10 @@ MUTANTES = [
      "MEDIDA con un nombre fuera de NOMBRES_MEDIDA: tests/security/verificar_registro.py: registro_d_sinbd"),
     (211, en_fichero(PERSONAL, '"ocupante_1": ms_de', '"ocupante_uno": ms_de'),
      "MEDIDA con una clave fuera de CLAVES_MEDIDA: tests/security/verificar_personal.py: ocupante_uno"),
-    (212, en_fichero(REGISTRO, "        if acumulada * 40 > 2 ** n:\n", "        if acumulada * 20 > 2 ** n:\n"),
-     "MEDIDA con una copia distinta de ejecutar_ci.py: intervalo_mediana: tests/security/verificar_registro.py"),
+    # C2b retiró intervalo_mediana de verificar_registro.py; el 212 sigue
+    # vigilando la copia de registro, ahora la de intervalo_mediana_99.
+    (212, en_fichero(REGISTRO, "        if acumulada * 200 > 2 ** n:\n", "        if acumulada * 40 > 2 ** n:\n"),
+     "MEDIDA con una copia distinta de ejecutar_ci.py: intervalo_mediana_99: tests/security/verificar_registro.py"),
     (213, nuevo_al_final(PERSONAL, '\n\ndef _mutante_medida(x):\n    p(f"MEDIDA personal_n_pruebas n={x}")\n'),
      "MEDIDA fuera de publicar_medida: tests/security/verificar_personal.py"),
     (214, en_fichero(EJECUTAR_CI, "        if acumulada * 40 > 2 ** n:\n", "        if acumulada * 20 > 2 ** n:\n"),
@@ -3085,6 +3316,137 @@ MUTANTES = [
     (270, en_fichero("tests/security/verificar_spa.py", 'PATRON_URLSAFE = re.compile(r"[A-Za-z0-9_-]{43,}")',
                      'PATRON_URLSAFE = re.compile(r"[A-Za-z0-9_-]{44,}")'),
      "copia del filtro distinta de ejecutar_ci.py: PATRON_URLSAFE: tests/security/verificar_spa.py"),
+    # Plan diez v3.6, commit 2 (C2b, registro P1 y P2; con la errata de la
+    # numeración, +1 sobre la tabla de la v3.6). Estáticos de forma del brazo
+    # (271 a 273), de los literales sellados (274 a 279 y 284), de P1 (280),
+    # del cupo (283 y 299), del control, el IC, la parada, TCP_NODELAY y el
+    # control viejo (285 a 289) y de uso (300 y 301): dependen del control
+    # general. 281, 282 y 290 a 296 son de ejecución (autoprueba de
+    # ejecutar_ci.py) y 297 y 298, de la autoprueba de verificar_registro.py.
+    (271, en_fichero(REGISTRO, "    parte1, parte2 = partir_mensaje(construir(pt))\n"
+                               "    inicio = time.perf_counter()\n"
+                               "    conexion.sock.sendall(parte1)\n"
+                               "    time.sleep(espera / 1000)\n"
+                               "    conexion.sock.sendall(parte2)\n",
+                     "    inicio = time.perf_counter()\n"
+                     '    conexion.putrequest(pt["metodo"], pt["ruta"])\n'
+                     '    for clave, valor in pt.get("cabeceras", {}).items():\n'
+                     "        conexion.putheader(clave, valor)\n"
+                     "    conexion.endheaders()\n"
+                     "    time.sleep(espera / 1000)\n"
+                     "    conexion.send(cuerpo_de(pt))\n"),
+     "registro P2: el brazo envia la linea en blanco antes de la espera"),
+    (272, en_fichero(REGISTRO, "        nodelay = conexion.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY)\n",
+                     "        nodelay = 1\n"),
+     "registro P2: una conexion medida no comprueba TCP_NODELAY con getsockopt"),
+    (273, en_fichero(REGISTRO, "    conexion.sock.sendall(parte1)\n    time.sleep(espera / 1000)\n",
+                     "    conexion.sock.sendall(parte1)\n"),
+     "registro P2: el brazo no espera entre las dos partes"),
+    (274, en_fichero(REGISTRO, "COTA_CONTROL_US = 2500\n", "COTA_CONTROL_US = 3000\n"),
+     "registro P2: literal sellado distinto: COTA_CONTROL_US"),
+    (275, en_fichero(REGISTRO, "SUELO_CONTROL_US = 1500\n", "SUELO_CONTROL_US = 1000\n"),
+     "registro P2: literal sellado distinto: SUELO_CONTROL_US"),
+    (276, en_fichero(REGISTRO, "BANDA_CAMINOS_US = 500\n", "BANDA_CAMINOS_US = 1000\n"),
+     "registro P2: literal sellado distinto: BANDA_CAMINOS_US"),
+    (277, en_fichero(REGISTRO, "MIRADAS = (40, 60, 80)\n", "MIRADAS = (20, 40, 60, 80)\n"),
+     "registro P2: literal sellado distinto: MIRADAS"),
+    (278, en_fichero(REGISTRO, "ANCHURA_PARADA_US = 200\n", "ANCHURA_PARADA_US = 300\n"),
+     "registro P2: literal sellado distinto: ANCHURA_PARADA_US"),
+    (279, en_fichero(REGISTRO, "    semilla = secrets.randbelow(10**7)\n    publicar_medida(",
+                     "    semilla = secrets.randbelow(10**8)\n    publicar_medida("),
+     "registro P2: la semilla no cabe en NUMERO_MEDIDA"),
+    (280, en_fichero(REGISTRO, '        reanuda = dc("unpause", "postgres")\n', '        reanuda = R(0, "", "")\n'),
+     "registro P1: docker pause sin unpause en finally"),
+    (281, en_fichero(EJECUTAR_CI, '    if "estado" in respuesta:\n        return "responde"\n',
+                     '    if "estado" in respuesta:\n        return "colgada"\n'),
+     "FALLA colgada p: una respuesta 503 da responde, no colgada"),
+    (282, en_fichero(EJECUTAR_CI, "    if not correo or activas != 0 or not recuentos:\n",
+                     "    if not correo or not recuentos:\n"),
+     "FALLA fin p: una consulta activa de canario-api da False"),
+    (283, en_fichero(REGISTRO, "    comprobar_cupo_previo()\n    semilla", "    semilla"),
+     "registro P2: sin la precondicion del cupo"),
+    (284, en_fichero(REGISTRO, '"seccion_g": 6, "seccion_h": 10,', '"seccion_g": 6, "seccion_h": 9,'),
+     "registro P2: literal sellado distinto: POR_SECCION"),
+    (285, en_fichero(REGISTRO, '    control_brazo = veredicto_control(ic_us["control"], SUELO_CONTROL_US, '
+                               'COTA_CONTROL_US) == "PASA" and nodelay_ok\n', "    control_brazo = nodelay_ok\n"),
+     "registro P2: una linea de d) no depende del control del brazo"),
+    (286, en_fichero(REGISTRO, "        ic_us = {comparacion: intervalo_mediana_99(difs[comparacion])",
+                     "        ic_us = {comparacion: intervalo_mediana(difs[comparacion])"),
+     "registro P2: un veredicto de d) no usa el IC del 99 %"),
+    (287, en_fichero(REGISTRO, "decidir_parada([ic_us[c] for c in COMPARACIONES_D], ",
+                     'decidir_parada([ic_us[c] for c in COMPARACIONES_D if c != "control"], '),
+     "registro P2: la parada no mira el IC del control"),
+    (288, en_fichero(REGISTRO, '    nodelay_ok = nodelay["conexiones"] > 0 '
+                               'and nodelay["activas"] == nodelay["conexiones"]\n', "    nodelay_ok = True\n"),
+     "registro P2: nodelay 0 no deja el control en SIN CONCLUSION"),
+    (289, en_fichero(REGISTRO, "    nodelay_ok = nodelay[",
+                     "    control_viejo = ic_us['verificacion'] >= CONTROL_TIEMPO_MS\n    nodelay_ok = nodelay["),
+     "registro P2: vuelve el control viejo de la consulta a la base de datos"),
+    (290, en_fichero(EJECUTAR_CI, "        if acumulada * 200 > 2 ** n:\n", "        if acumulada * 40 > 2 ** n:\n"),
+     "FALLA medida: intervalo de la mediana al 99 % con n = 40 es (12, 29)"),
+    (291, en_fichero(EJECUTAR_CI, "    if superior < tolerancia:\n", "    if superior <= tolerancia:\n"),
+     "FALLA tiempos: camino menos 422 (800, 1000) us da SIN CONCLUSION"),
+    (292, en_fichero(EJECUTAR_CI, "    if inferior >= suelo and superior <= cota:\n",
+                     "    if inferior > suelo and superior <= cota:\n"),
+     "FALLA tiempos: control (1500, 2000) us da PASA"),
+    (293, en_fichero(EJECUTAR_CI, "    if inferior >= suelo and superior <= cota:\n", "    if inferior >= suelo:\n"),
+     "FALLA tiempos: control (2001, 2501) us da SIN CONCLUSION"),
+    (294, en_fichero(EJECUTAR_CI, "    if -banda < inferior and superior < banda:\n",
+                     "    if -banda <= inferior and superior <= banda:\n"),
+     "FALLA tiempos: entre caminos (-500, 100) us da SIN CONCLUSION"),
+    (295, en_fichero(EJECUTAR_CI, "ic[1] - ic[0] < anchura_parada", "ic[1] - ic[0] <= anchura_parada"),
+     "FALLA tiempos: una anchura de 200 us exacta sigue midiendo"),
+    (296, en_fichero(EJECUTAR_CI, '    if n == miradas[-1]:\n        return "parar"\n',
+                     '    if n == miradas[-1]:\n        return "maximo"\n'),
+     "FALLA tiempos: a 80 muestras se decide con el IC"),
+    (297, en_fichero(REGISTRO, "    return mensaje[:i + 2], mensaje[i + 2:]\n",
+                     "    return mensaje[:i + 4], mensaje[i + 4:]\n"),
+     "FALLA autoprueba: la primera parte del brazo no cierra las cabeceras"),
+    (298, en_fichero(REGISTRO, 'HOST, PUERTO = "api", 8000\n', 'HOST, PUERTO = "api2", 8000\n'),
+     "FALLA autoprueba: el brazo da los bytes literales del 422 y del registro"),
+    (299, en_fichero(REGISTRO, '            CUPO_CONDICIONAL.add("seccion_q_ajeno")\n', ""),
+     "registro P2: envio condicional sin su entrada en el cupo: seccion_q"),
+    (300, en_fichero(REGISTRO, '    colgada = clasificar_colgada(sin_bd.get("verificacion", {})) == "colgada"\n',
+                     '    colgada = "error" in sin_bd.get("verificacion", {})\n'),
+     "registro P1: el control de colgada no usa clasificar_colgada"),
+    (301, en_fichero(REGISTRO, "veredicto_entre_caminos(ic, BANDA_CAMINOS_US)", '"PASA"'),
+     "registro P2: un veredicto de d) no sale de su funcion de referencia"),
+    # Condición Q2 de QA: un literal de P1 y la regla de uso de condicion_fin.
+    (302, en_fichero(REGISTRO, "PLAZO_CLIENTE_SIN_BD_MS = 1500\n", "PLAZO_CLIENTE_SIN_BD_MS = 3000\n"),
+     "registro P1: literal sellado distinto: PLAZO_CLIENTE_SIN_BD_MS"),
+    (303, en_fichero(REGISTRO, "        fin = condicion_fin(correo, int(activas) if activas.isdigit() else -1, "
+                               "recuentos, ESTABLE_FIN_S)\n", "        fin = correo\n"),
+     "registro P1: la condicion de fin no usa condicion_fin"),
+    # Causas 1 y 2 del run de C2b (QA, con el visto bueno de seguridad): 304,
+    # el cupo del cartero cambiado en el producto (la copia de la batería ya
+    # no es la suya); 305, la copia de leer_token sin la comprobación de forma
+    # canónica; 306 (MUTANTES_REGISTRO), el token de p) no canónico, que la
+    # autoprueba del registro deja en SIN CONCLUSION; 307, el máximo de
+    # correos de una sección cambiado.
+    (304, en_fichero(CARTERO, 'CUPO_DIARIO = {"registro": 150, "avisos": 50}\n',
+                     'CUPO_DIARIO = {"registro": 149, "avisos": 50}\n'),
+     "registro: el cupo de correo de registro de la bateria no es el de app/cartero.py"),
+    (305, en_fichero(REGISTRO, '    if base64.urlsafe_b64encode(crudo).decode("ascii").rstrip("=") != texto:\n'
+                               "        return None\n", ""),
+     "registro P1: copia de leer_token distinta de app/cripto.py"),
+    (306, en_fichero(REGISTRO, 'TOKEN_P = "A" * 43\n', 'TOKEN_P = "B" * 43\n'),
+     "SIN CONCLUSION autoprueba: el token desconocido de p) es canonico para leer_token"),
+    (307, en_fichero(REGISTRO, '"seccion_f": 7, "seccion_m": 3, "seccion_g": 1,',
+                     '"seccion_f": 6, "seccion_m": 3, "seccion_g": 1,'),
+     "registro P2: literal sellado distinto: CORREOS_POR_SECCION"),
+    # Condición 1 de seguridad: 308, r) sin la fecha del cartero al acabar;
+    # 309, el margen de la medianoche cambiado.
+    (308, en_fichero(REGISTRO, "        fecha_fin, _ = reloj_cartero()\n", "        fecha_fin = fecha_inicio\n"),
+     "registro: r) sin el dia UTC del cartero al empezar y al acabar"),
+    (309, en_fichero(REGISTRO, "MARGEN_MEDIANOCHE_S = 600\n", "MARGEN_MEDIANOCHE_S = 60\n"),
+     "registro P2: literal sellado distinto: MARGEN_MEDIANOCHE_S"),
+    # La tanda del relleno de r), copia de CORREOS_SIMULTANEOS: 310, el
+    # semáforo de la API cambiado en el producto (la copia de la batería ya no
+    # es la suya, como 304); 311, la tanda de la batería cambiada.
+    (310, en_fichero(CORREO, "CORREOS_SIMULTANEOS = 4\n", "CORREOS_SIMULTANEOS = 5\n"),
+     "registro: la tanda del relleno de r) no es CORREOS_SIMULTANEOS de app/correo.py"),
+    (311, en_fichero(REGISTRO, "TANDA_RELLENO = 4\n", "TANDA_RELLENO = 25\n"),
+     "registro P2: literal sellado distinto: TANDA_RELLENO"),
 ]
 # Los mutantes cuyo motivo esperado sale como SIN CONCLUSION, no como motivo.
 MUTANTES_SIN_CONCLUSION = {93, 264, 265}
@@ -3092,7 +3454,17 @@ MUTANTES_SIN_CONCLUSION = {93, 264, 265}
 MUTANTES_K5 = {*range(71, 76), *range(82, 238), *range(262, 266)}
 # Los que se miden también con la autoprueba de la copia mutada de
 # ejecutar_ci.py; dependen del control de ejecución.
-MUTANTES_EJECUCION = {190, 191, 207, 208, 209, 214, 215, 216, 263}
+MUTANTES_EJECUCION = {190, 191, 207, 208, 209, 214, 215, 216, 263, 281, 282, *range(290, 297)}
+# Los que se miden con la autoprueba de la copia mutada de verificar_registro.py
+# (plan diez v3.6, §5); dependen del control del registro.
+MUTANTES_REGISTRO = {297, 298, 306}
+# Control del registro: su autoprueba real tiene que dar OK y contener estas
+# líneas, las de los casos que rompen los mutantes 297, 298 y 306.
+LINEAS_CONTROL_REGISTRO = (
+    "PASA  autoprueba: el brazo da los bytes literales del 422 y del registro",
+    "PASA  autoprueba: la primera parte del brazo no cierra las cabeceras",
+    "PASA  autoprueba: el token desconocido de p) es canonico para leer_token",
+)
 # Los que se miden con la autoprueba de la copia mutada de
 # auditar_dependencias.py; dependen del control de la auditoría.
 MUTANTES_AUDITORIA = {234, 235, *range(239, 247)}
@@ -3125,6 +3497,15 @@ LINEAS_CONTROL_EJECUCION = (
     "PASA  medida: intervalo de la mediana con n = 40 es (14, 27)",
     "PASA  filtro: la salida con PENDIENTE publica exactamente sus dos lineas",
     "PASA  filtro: la linea sangrada del resumen de PENDIENTES no se publica",
+    "PASA  colgada p: una respuesta 503 da responde, no colgada",
+    "PASA  fin p: una consulta activa de canario-api da False",
+    "PASA  medida: intervalo de la mediana al 99 % con n = 40 es (12, 29)",
+    "PASA  tiempos: camino menos 422 (800, 1000) us da SIN CONCLUSION",
+    "PASA  tiempos: control (1500, 2000) us da PASA",
+    "PASA  tiempos: control (2001, 2501) us da SIN CONCLUSION",
+    "PASA  tiempos: entre caminos (-500, 100) us da SIN CONCLUSION",
+    "PASA  tiempos: una anchura de 200 us exacta sigue midiendo",
+    "PASA  tiempos: a 80 muestras se decide con el IC",
 )
 # S2: lo que publica el filtro con el token sintético, con el original (el
 # control) y con el mutante 190 (la guarda). Literales escritos a mano.
@@ -3268,6 +3649,35 @@ def control_auditoria(arbol):
     return ok
 
 
+def autoprueba_registro_de(arbol):
+    """La autoprueba de la copia de verificar_registro.py del árbol (la del
+    brazo, sin Docker), en un subproceso con -I y con su modos_montaje.py al
+    lado (lo carga desde su propia ruta). Devuelve (código, líneas). Nunca se
+    imprime la salida."""
+    with tempfile.TemporaryDirectory() as temporal:
+        base = pathlib.Path(temporal)
+        (base / "verificar_registro.py").write_bytes(arbol[REGISTRO])
+        (base / "modos_montaje.py").write_bytes(arbol[MODOS])
+        r = subprocess.run([sys.executable, "-I", str(base / "verificar_registro.py"), "autoprueba"], cwd=base,
+                           capture_output=True, timeout=600, check=False)
+    return r.returncode, r.stdout.decode("utf-8", "replace").splitlines()
+
+
+def control_registro(arbol):
+    """Control de los mutantes 297, 298 y 306: la autoprueba real del registro da
+    OK y contiene los casos que esos mutantes rompen."""
+    try:
+        codigo, lineas = autoprueba_registro_de(arbol)
+    except Exception:  # noqa: BLE001
+        # Cualquier fallo del propio control: SIN CONCLUSION, no un PASA.
+        codigo, lineas = None, []
+    ok = (codigo == 0 and lineas[-1:] == ["RESULTADO GLOBAL: OK"]
+          and all(linea in lineas for linea in LINEAS_CONTROL_REGISTRO))
+    p(("PASA  " if ok else "SIN CONCLUSION ") + "control del registro: la autoprueba real del brazo de "
+      "verificar_registro da OK con sus bytes literales y la primera parte sin cerrar las cabeceras")
+    return ok
+
+
 def guarda_publicada(arbol):
     """S2: lo que publica publicar_bateria de la copia de ejecutar_ci.py del
     árbol con el token sintético en la línea 1. El módulo se ejecuta solo
@@ -3309,8 +3719,8 @@ def bateria(arbol):
         for motivo in sin_conclusion:
             p(f"SIN CONCLUSION control: {motivo}")
     numeros = [n for n, _, _ in MUTANTES]
-    if numeros != list(range(1, 271)):
-        p(f"FALLA la lista de mutantes no es 1-270: {numeros}")
+    if numeros != list(range(1, 312)):
+        p(f"FALLA la lista de mutantes no es 1-311: {numeros}")
         mal = True
     control_k5 = control_k5_estatico(arbol) and control_k5_ejecucion(arbol)
     if not control_k5:
@@ -3332,9 +3742,13 @@ def bateria(arbol):
     control_aud = control_auditoria(arbol)
     if not control_aud:
         mal = True
+    control_reg = control_registro(arbol)
+    if not control_reg:
+        mal = True
     for n, aplicar, esperado in MUTANTES:
         if (not control or (n == 79 and not control_k6) or (n in MUTANTES_K5 and not control_k5)
-                or (n in MUTANTES_EJECUCION and not control_ej) or (n in MUTANTES_AUDITORIA and not control_aud)):
+                or (n in MUTANTES_EJECUCION and not control_ej) or (n in MUTANTES_AUDITORIA and not control_aud)
+                or (n in MUTANTES_REGISTRO and not control_reg)):
             # mal ya es True: lo marcó el control que falló.
             p(f"SIN CONCLUSION mutante {n}: el control positivo fallo")
             continue
@@ -3372,6 +3786,14 @@ def bateria(arbol):
                 continue
             # Como en los de ejecución: sus motivos son las líneas FALLA y SIN
             # CONCLUSION de la autoprueba de la copia mutada.
+            motivos_m = motivos_m + [linea for linea in lineas_m if linea.startswith(("FALLA ", "SIN CONCLUSION"))]
+        if n in MUTANTES_REGISTRO:
+            try:
+                _, lineas_m = autoprueba_registro_de(copia)
+            except Exception as error:  # noqa: BLE001
+                p(f"SIN CONCLUSION mutante {n}: la copia mutada no se pudo ejecutar ({type(error).__name__})")
+                mal = True
+                continue
             motivos_m = motivos_m + [linea for linea in lineas_m if linea.startswith(("FALLA ", "SIN CONCLUSION"))]
         if n in MUTANTES_SIN_CONCLUSION:
             # Su resultado esperado es justamente un SIN CONCLUSION literal, y

@@ -20,11 +20,14 @@ Qué prueba:
   quien avisar, deja EVENTO aviso_sin_destinatario);
 * d) enumeración: la misma respuesta byte a byte para una empresa que no
   existe, un email con cuenta y uno nuevo; lo que cambia es el correo, que
-  solo lee el dueño del buzón (aviso sin enlace, o nada); y el tiempo
-  (medianas): cada camino tarda como un 422, sin base de datos antes de
-  responder, y los tres lo mismo entre sí, con un control de sensibilidad
-  (una consulta a la base de datos se distingue del 422) mayor que la
-  tolerancia;
+  solo lee el dueño del buzón (aviso sin enlace, o nada); y el tiempo, con
+  muestras pareadas en orden aleatorio y el IC del 99 % de la mediana de
+  las diferencias, en µs enteros: cada camino menos su propio 422 no llega a
+  1,0 ms (sin base de datos antes de responder) y los tres caminos quedan
+  entre sí en la banda (-0,5; 0,5) ms, con un control de sensibilidad (el
+  brazo de 2,0 ms con el último CRLF retenido, dentro de [1,5; 2,5] ms) y
+  TCP_NODELAY comprobado en cada conexión medida; parada en 40 o 60 muestras
+  con los 7 IC por debajo de 0,20 ms, y en 80 se decide con el IC;
 * e) la verificación: un token usado, desconocido, mal formado, caducado o de
   otro tipo (una invitación) da el mismo 401; un token de verificación no
   sirve como invitación;
@@ -50,6 +53,12 @@ Qué prueba:
   emails, ni tokens, ni enlaces en los logs de la API, el cartero, PostgreSQL
   y Redis (el del cartero, con un control: sí registra las entregas);
 * j) sin CANARIO_ORIGEN_PERSONAL, o mal formado, la API no arranca;
+* p) con PostgreSQL en pausa (congelado, no parado), los tres caminos del
+  registro dan el mismo 202 en menos de 1 s, y la verificación de un token
+  desconocido no responde en el plazo del cliente (control: la base de datos
+  estaba de verdad colgada); tras reanudar, la verificación da el 401 y un
+  registro nuevo su correo, y se espera a que no queden consultas activas de
+  la API ni cambie el recuento de EVENTO registro_fallido;
 * k) con PostgreSQL parado, el registro responde el mismo 202 al momento (la
   base de datos va después de responder) y el fallo queda en el log, como
   EVENTO registro_fallido, sin el email;
@@ -80,6 +89,10 @@ Qué prueba:
   motivo=certificado y no hay reintento (es definitivo); control: con la CA
   buena (antes y después, tras volver a crear el cartero) el correo sí llega.
 
+Además, en cada sección terminada, las peticiones a la regla registro del
+limitador son las contadas a mano (POR_SECCION, POR_MUESTRA, POR_P1 y los
+envíos condicionales).
+
 Cada prueba negativa lleva su control positivo: si el control falla, el
 resultado es SIN CONCLUSION, nunca PASA. Los oráculos son literales.
 
@@ -87,6 +100,12 @@ Cómo se ejecuta (desde la raíz del repositorio, en PowerShell, con Docker en
 marcha y los secretos generados con scripts/generar_secretos.py):
 
     python tests/security/verificar_registro.py
+
+Con "autoprueba", solo la autoprueba del brazo de d), sin Docker (la usa
+verificar_ci.py). Con "escalera", la escalera local de d) (plan diez v3.3,
+§3.8): levanta la pila una vez y mide el brazo con s = 2, 4 y 0 y el de C2a;
+es una comprobación previa, no un oráculo del CI, y guarda su salida en
+verificacion_registro_escalera.txt.
 
 Usa un proyecto de Docker propio (canario_registro) con los perfiles
 desarrollo (Mailpit) y gestion. No levanta Caddy: habla con la API por la red
@@ -116,6 +135,7 @@ import json
 import math
 import os
 import pathlib
+import random
 import re
 import secrets
 import shutil
@@ -126,6 +146,7 @@ import sys
 import tempfile
 import time
 import traceback
+from collections import Counter
 from email import message_from_bytes
 from email import policy as politica_email
 
@@ -186,16 +207,106 @@ LIMITES_DESTINATARIO_DIA = ("denuncia=1000/3600,seguimiento=1000/60,mensajes=100
                             "destinatario_dia=2/86400")
 SEGUNDOS_DIA = 86400
 
-# d) Tiempos (medianas, en ms). La tolerancia es menor que el efecto que
-# demuestra el control: si no, aceptaría una fuga del tamaño de lo que dice
-# ver. Medidos antes de fijarlos (informe del bloque 5a-bis).
-TOLERANCIA_TIEMPO_MS = 1.0
-CONTROL_TIEMPO_MS = 2.0
+# d) Tiempos, P2 (plan diez v3.2, §3.2; v3.3, §1.1 y §3; v3.4, §1 y §3.2;
+# v3.6, §1). Literales sellados el 11/12 y el 14/12, antes del primer dato
+# con el brazo nuevo; verificar_ci.py los tiene escritos a mano y los
+# compara. Los umbrales van en µs enteros: cada ms medido pasa a
+# round(ms * 1000) antes de comparar (en Python, 0.3 - 0.1 no da 0.2).
+# Entre caminos, banda abierta de 0,5 ms; camino menos su 422, unilateral
+# con 1,0 ms; el brazo de control menos su 422, dentro de [1,5; 2,5] ms.
+# PARADA_EFECTO_US es la regla de PARADA de la escalera: con s = 2, un
+# extremo superior por encima es PARADA y se busca la causa; nunca se sube
+# la cota. Miradas en 40, 60 y 80 muestras pareadas; en 40 y 60 se para si
+# los 7 IC del 99 % miden menos de 0,20 ms, y en 80 se decide con el IC sea
+# cual sea su anchura (P2 (b), aprobada por Eduardo el 14/12).
+CONTROL_TIEMPO_MS = 2.0  # la espera s del brazo de control
+SUELO_CONTROL_US = 1500
+COTA_CONTROL_US = 2500
+PARADA_EFECTO_US = 2300
+BANDA_CAMINOS_US = 500
+TOLERANCIA_TIEMPO_US = 1000
+ANCHURA_PARADA_US = 200
+TANDA_MUESTRAS = 20
+MIRADAS = (40, 60, 80)
 PAUSA_TIEMPOS = 0.2  # segundos antes de cada petición medida
+# Las 7 comparaciones que deciden: cada camino menos su 422, los caminos
+# entre sí y el control (el brazo menos su 422). La parada mira las 7.
+COMPARACIONES_D = ("inexistente_sin_bd", "cuenta_sin_bd", "nuevo_sin_bd", "inexistente_cuenta", "inexistente_nuevo",
+                   "cuenta_nuevo", "control")
+PAREJAS_D = (("inexistente", "cuenta"), ("inexistente", "nuevo"), ("cuenta", "nuevo"))
 
-# k) Con PostgreSQL parado, un registro que esperase a la base de datos
-# tardaría lo que el pool tarda en rendirse (10 s, app/bd.py).
+# k) y p) Con PostgreSQL parado o en pausa, un registro que esperase a la
+# base de datos tardaría lo que el pool tarda en rendirse (10 s, app/bd.py).
 MAXIMO_SIN_BD_MS = 1000
+# p) (plan v3.1, §3.1, P1; v3.2, §3.4), sellados el 14/12 con C2b, antes de
+# cualquier dato: el plazo propio del cliente con
+# PostgreSQL en pausa, el plazo de la condición de fin tras reanudar (cubre el
+# timeout del pool, 10 s, y el connect_timeout, 5 s, más la estabilidad) y los
+# segundos que el recuento de EVENTO registro_fallido tiene que seguir igual.
+PLAZO_CLIENTE_SIN_BD_MS = 1500
+PLAZO_FIN_SIN_BD_S = 60
+ESTABLE_FIN_S = 15
+SQL_ACTIVAS = ("select count(*) from pg_stat_activity where application_name = 'canario-api' "
+               "and state = 'active';")
+
+# Cupo del limitador (plan diez v3.3, §3.5; v3.4, §3.4; v3.5, §2), contado a
+# mano en el código y escrito también a mano en verificar_ci.py. Peticiones a
+# RUTA_REGLA_REGISTRO por sección, sin las condicionales; d) solo cuenta aquí
+# sus 3 primeras, y P2 suma POR_MUESTRA por cada muestra enviada; p) es
+# POR_P1 (control, los 3 caminos y la recuperación). Inventario de los envíos
+# condicionales a esa ruta (QA lo revisa), cada uno con su entrada en
+# CONDICIONALES, que se suma solo si se envió (CUPO_CONDICIONAL):
+# - seccion_f_tras_preparar: f) repite el registro de una verificada y
+#   el de f.repetida dos veces, solo si las tres solicitudes se prepararon
+#   (si no, f) termina antes con su SIN CONCLUSION);
+# - seccion_m_repetido: el registro de m.repetido, solo si la primera
+#   solicitud se verificó y aparece al admin;
+# - seccion_q_ajeno: el registro con la CA ajena, solo si el cartero se
+#   recreó y la montó (seccion_q);
+# - seccion_r_relleno: los 150 de r) (148 de relleno, el 150 y el 151), solo
+#   si r) empieza a MARGEN_MEDIANOCHE_S o más de las 00:00 UTC del cartero.
+# seccion_r: 2 son los registros de control tras cada una de sus dos
+# recreaciones del cartero (recrear_cartero), que salen siempre.
+POR_SECCION = {"seccion_a": 0, "seccion_b": 0, "seccion_c": 1, "seccion_d": 3, "seccion_e": 3, "seccion_f": 5,
+               "seccion_m": 1, "seccion_g": 6, "seccion_h": 10, "seccion_n": 2, "seccion_o": 0, "seccion_q": 2,
+               "seccion_l": 1, "seccion_i": 2, "seccion_j": 0, "seccion_k": 2, "seccion_r": 2}
+POR_MUESTRA = 8
+POR_P1 = 5
+CONDICIONALES = {"seccion_f_tras_preparar": 3, "seccion_m_repetido": 1, "seccion_q_ajeno": 1,
+                 "seccion_r_relleno": 150}
+# Cupo diario de correo del cartero (app/cartero.py, CUPO_DIARIO["registro"]:
+# verificación, aviso_cuenta, aviso_pendiente e invitación), en memoria y a 0
+# solo al recrear el cartero. Copia escrita a mano; verificar_ci.py la compara
+# con la del producto. CORREOS_POR_SECCION es, contado a mano, el máximo de
+# correos de esa categoría de cada sección (d sin P2): con 80 muestras P2 manda
+# unos 160 y pasa del cupo (los que sobran se descartan, y ningún oráculo de d
+# los lee), así que r) recrea el cartero, lo llena exactamente hasta el cupo y
+# lo vuelve a recrear para el resto de la batería. Precondición: lo de c) y
+# d) antes de P2, y lo de las secciones tras r), caben cada uno en el cupo.
+CUPO_CORREO_REGISTRO = 150
+CORREOS_POR_SECCION = {"seccion_c": 2, "seccion_d": 2, "seccion_e": 3, "seccion_f": 7, "seccion_m": 3, "seccion_g": 1,
+                       "seccion_h": 7, "seccion_n": 2, "seccion_o": 0, "seccion_q": 3, "seccion_l": 1, "seccion_i": 2,
+                       "seccion_j": 0, "seccion_p": 4, "seccion_k": 2}
+# r) no llena el cupo a menos de 10 minutos de las 00:00 UTC por el reloj del
+# cartero: el cartero lo vacía al cambiar el día y el 151 saldría.
+MARGEN_MEDIANOCHE_S = 600
+# Registros por tanda al llenar el cupo en r): copia escrita a mano de
+# CORREOS_SIMULTANEOS de app/correo.py (verificar_ci.py la compara). La API
+# solo pasa 4 correos a la vez al cartero (semáforo sin espera: el quinto se
+# descarta con motivo=envios_simultaneos), y cada registro manda el suyo en una
+# BackgroundTask, así que las tareas de una tanda se solapan. El límite de 4 se
+# cumple porque (a) el cliente HTTP de la batería es secuencial y (b) cada tanda
+# espera a estar entregada antes de enviar la siguiente. Si se paraleliza el
+# cliente o se quita la espera, deja de cumplirse.
+TANDA_RELLENO = 4
+TEXTO_CARTERO_DESCARTADO = "EVENTO correo_descartado: tipo=verificacion motivo=cupo_diario"
+# p) Token desconocido canónico: si no lo fuera, leer_token daría None y la
+# API respondería 401 sin tocar la base de datos (app/personal.py), así que la
+# verificación no se colgaría por la pausa sino por nada. La comprobación usa
+# una copia de leer_token y PATRON_TOKEN de app/cripto.py (verificar_ci.py la
+# compara por AST).
+TOKEN_P = "A" * 43
+PATRON_TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 
 # Mailpit (docker-compose.yml)
 USUARIO_MAILPIT = "10003:10003"
@@ -277,52 +388,134 @@ EMPRESA_INEXISTENTE = "0" * 32
 # Cliente HTTP: corre con la imagen de la API en la red app, directo a la
 # API. Mide cada petición en milisegundos.
 #
-# "espera_cuerpo_ms" (C2a, condición C de QA; plan v3.1, §3.1): la petición
-# se envía en dos partes, las cabeceras y, tras esa espera, el cuerpo, con
-# TCP_NODELAY puesto de forma explícita (http.client ya lo intenta en
-# connect, pero se traga el error si el sistema no lo admite; aquí un fallo
-# es visible: la petición sale con error y sin ms). Sin TCP_NODELAY, Nagle
-# podría retener el cuerpo y la espera medida no sería la construida. Las
-# cabeceras son las mismas y en el mismo orden que las de request(): Host y
-# Accept-Encoding de putrequest, Content-Length y después las de la petición.
+# Toda conexión medida lee TCP_NODELAY con getsockopt y lo devuelve en
+# "nodelay" (plan diez v3.4, §1): connect() de http.client ya lo pone, pero se
+# traga ENOPROTOOPT, y sin él Nagle podría retener bytes y la medida no sería
+# la construida. d) exige que valga 1 en todas (precondición del control).
+#
+# "espera_cuerpo_ms" es el brazo de control de d) (plan diez v3.2, §1.1, y
+# v3.3, §3.1): los bytes exactos de request(), capturados sin conectar, se
+# parten con partir_mensaje en las cabeceras sin el último CRLF y el resto
+# (ese CRLF y el cuerpo), y entre los dos envíos se espera. Así la API no
+# recibe la línea en blanco hasta después de la espera: h11 no crea la
+# petición hasta verla (_receivebuffer.py:44), y el limitador no corre durante
+# la espera, como sí pasaba con el brazo de C2a (cabeceras enteras, espera y
+# cuerpo, que medía la espera menos lo que tarda el limitador). La autoprueba
+# compara las dos partes con literales escritos a mano. "plazo" es el timeout
+# del cliente en segundos (p, con PostgreSQL en pausa). El bloque final solo
+# corre con python -c: la autoprueba carga el cliente con otro __name__.
 CLIENTE_HTTP = r'''
 import base64, http.client, json, socket, sys, time
+
+HOST, PUERTO = "api", 8000
+
+
+class Captura(http.client.HTTPConnection):
+    """No conecta: send() guarda los bytes que request() escribiría."""
+
+    def __init__(self):
+        super().__init__(HOST, PUERTO)
+        self.capturado = b""
+
+    def send(self, datos):
+        self.capturado += datos
+
+
+def cuerpo_de(pt):
+    return base64.b64decode(pt["cuerpo"]) if pt.get("cuerpo") is not None else None
+
+
+def construir(pt):
+    captura = Captura()
+    captura.request(pt["metodo"], pt["ruta"], body=cuerpo_de(pt), headers=pt.get("cabeceras", {}))
+    return captura.capturado
+
+
+def partir_mensaje(mensaje):
+    i = mensaje.index(b"\r\n\r\n")
+    return mensaje[:i + 2], mensaje[i + 2:]
+
+
+def brazo(conexion, pt, espera):
+    parte1, parte2 = partir_mensaje(construir(pt))
+    inicio = time.perf_counter()
+    conexion.sock.sendall(parte1)
+    time.sleep(espera / 1000)
+    conexion.sock.sendall(parte2)
+    respuesta = http.client.HTTPResponse(conexion.sock, method=pt["metodo"])
+    respuesta.begin()
+    return inicio, respuesta
+
 
 def una(pt):
     conexion = None
     # La pausa va antes de conectar y fuera de la medida.
     time.sleep(pt.get("pausa", 0))
     try:
-        conexion = http.client.HTTPConnection("api", 8000, timeout=30)
+        conexion = http.client.HTTPConnection(HOST, PUERTO, timeout=pt.get("plazo", 30))
         conexion.connect()
-        cuerpo = base64.b64decode(pt["cuerpo"]) if pt.get("cuerpo") is not None else None
+        nodelay = conexion.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY)
         espera = pt.get("espera_cuerpo_ms")
-        if espera is not None:
-            conexion.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        inicio = time.perf_counter()
         if espera is None:
-            conexion.request(pt["metodo"], pt["ruta"], body=cuerpo, headers=pt.get("cabeceras", {}))
+            inicio = time.perf_counter()
+            conexion.request(pt["metodo"], pt["ruta"], body=cuerpo_de(pt), headers=pt.get("cabeceras", {}))
+            respuesta = conexion.getresponse()
         else:
-            conexion.putrequest(pt["metodo"], pt["ruta"])
-            conexion.putheader("Content-Length", str(len(cuerpo)))
-            for clave, valor in pt.get("cabeceras", {}).items():
-                conexion.putheader(clave, valor)
-            conexion.endheaders()
-            time.sleep(espera / 1000)
-            conexion.send(cuerpo)
-        respuesta = conexion.getresponse()
+            inicio, respuesta = brazo(conexion, pt, espera)
         datos = respuesta.read()
         ms = (time.perf_counter() - inicio) * 1000
         return {"estado": respuesta.status, "cuerpo": base64.b64encode(datos).decode("ascii"),
-                "cabeceras": {k.lower(): v for k, v in respuesta.getheaders()}, "ms": ms}
+                "cabeceras": {k.lower(): v for k, v in respuesta.getheaders()}, "ms": ms, "nodelay": nodelay}
     except Exception as error:
         return {"error": type(error).__name__, "metodo": pt["metodo"], "ruta": pt["ruta"]}
     finally:
         if conexion is not None:
             conexion.close()
 
-print(json.dumps([una(pt) for pt in json.load(sys.stdin)]))
+
+if __name__ == "__main__":
+    print(json.dumps([una(pt) for pt in json.load(sys.stdin)]))
 '''
+
+# Autoprueba del brazo (plan diez v3.3, §3.6, S2), sin Docker o en la imagen
+# de la API: carga CLIENTE_HTTP con otro __name__ y devuelve, para cada
+# petición, las dos partes de partir_mensaje(construir(pt)) en base64. Los
+# oráculos están en la batería, no aquí.
+AUTOPRUEBA_BRAZO = r'''
+import base64, json, sys
+orden = json.load(sys.stdin)
+cliente = {"__name__": "cliente_http"}
+exec(orden["cliente"], cliente)
+partes = [cliente["partir_mensaje"](cliente["construir"](pt)) for pt in orden["peticiones"]]
+print(json.dumps([[base64.b64encode(x).decode("ascii") for x in par] for par in partes]))
+'''
+# Literales de la autoprueba, escritos a mano (los de http.client de Python
+# 3.12, capturados el 14/12 para el plan v3.3, §3.1): un 422 (sin email) y un
+# registro, con sus bytes completos partidos donde los tiene que partir el
+# brazo: la primera parte acaba en el CRLF de Content-Type y la segunda
+# empieza por el CRLF de la línea en blanco.
+IDENT_AUTOPRUEBA = "0123456789abcdef0123456789abcdef"
+EMAIL_AUTOPRUEBA = "autoprueba@registro.test"
+PARTES_AUTOPRUEBA = [
+    ((b"POST /v1/personal/registro HTTP/1.1\r\nHost: api:8000\r\nAccept-Encoding: identity\r\n"
+      b"Content-Length: 47\r\nContent-Type: application/json\r\n"),
+     b'\r\n{"empresa": "0123456789abcdef0123456789abcdef"}'),
+    ((b"POST /v1/personal/registro HTTP/1.1\r\nHost: api:8000\r\nAccept-Encoding: identity\r\n"
+      b"Content-Length: 84\r\nContent-Type: application/json\r\n"),
+     b'\r\n{"empresa": "0123456789abcdef0123456789abcdef", "email": "autoprueba@registro.test"}'),
+]
+# Control positivo del detector: el corte del brazo de C2a (en i + 4) sí
+# cierra las cabeceras en la primera parte.
+CORTE_C2A_AUTOPRUEBA = (b"POST /v1/personal/registro HTTP/1.1\r\nHost: api:8000\r\nAccept-Encoding: identity\r\n"
+                        b"Content-Length: 47\r\nContent-Type: application/json\r\n\r\n")
+# La línea en blanco como la busca h11 0.16.0 (_receivebuffer.py:44).
+LINEA_EN_BLANCO = re.compile(b"\n\r?\n")
+# Escalera (plan diez v3.3, §3.8; v3.4, §1.2): el brazo de C2a se reproduce
+# con el mismo cliente partido en i + 4 (cabeceras enteras, espera y cuerpo).
+PARTIR_BRAZO = "    return mensaje[:i + 2], mensaje[i + 2:]\n"
+PARTIR_C2A = "    return mensaje[:i + 4], mensaje[i + 4:]\n"
+MUESTRAS_ESCALERA = 80
+SALIDA_ESCALERA = pathlib.Path(tempfile.gettempdir()) / "verificacion_registro_escalera.txt"
 
 # Lector del buzón de Mailpit por su API HTTP, desde la red correo (la única
 # donde está). "borrar" vacía el buzón.
@@ -426,10 +619,10 @@ def p(texto=""):
     lineas_salida.append(texto)
 
 
-# Funciones MEDIDA (plan v3.1, §3.1, C2a): copia literal de las de
-# tests/security/ejecutar_ci.py, que las prueba su autoprueba. verificar_ci.py
-# exige que sean iguales por AST: esta batería corre con -I y no puede
-# importarlas.
+# Funciones MEDIDA (plan v3.1, §3.1, C2a) y de los veredictos de d) y p)
+# (plan diez v3.4, §3.5): copia literal de las de tests/security/ejecutar_ci.py,
+# que las prueba su autoprueba. verificar_ci.py exige que sean iguales por AST:
+# esta batería corre con -I y no puede importarlas.
 def publicar_medida(nombre, valores):
     """Una línea MEDIDA (plan v3.1, §3.1, C2a) con los datos de tiempo que
     solo iban en líneas sangradas. El filtro solo la publica con su forma
@@ -468,21 +661,19 @@ def resumen_muestras(muestras):
     return resumen
 
 
-def intervalo_mediana(muestras):
-    """Intervalo de confianza de la mediana, al 95 % o más, por estadísticos
-    de orden y sin supuesto de distribución (binomial): con las muestras
-    ordenadas x(1) <= ... <= x(n), es [x(k), x(n-k+1)] con el k mayor tal que
-    P(B <= k-1) <= 0,025, B ~ Binomial(n, 1/2). La cuenta es exacta, en
-    enteros: P(B <= i) <= 1/40 equivale a 40 * suma(comb(n, j), j <= i) <=
-    2**n. Con menos de 6 muestras no existe (P(B <= 0) = 1/2**n pasa de
-    0,025) y devuelve None. Supone muestras independientes."""
+def intervalo_mediana_99(muestras):
+    """Intervalo de confianza de la mediana al 99 % o más (plan diez v3.2,
+    §1.1, C2b): la misma cuenta que intervalo_mediana, con 1/200 en lugar de
+    1/40. Con las muestras ordenadas, [x(k), x(n-k+1)] con el k mayor tal que
+    200 * suma(comb(n, j), j <= k-1) <= 2**n. Con menos de 8 muestras no
+    existe y devuelve None. Supone muestras independientes."""
     ordenadas = sorted(muestras)
     n = len(ordenadas)
     k = 0
     acumulada = 0
     for i in range(n + 1):
         acumulada += math.comb(n, i)
-        if acumulada * 40 > 2 ** n:
+        if acumulada * 200 > 2 ** n:
             break
         k = i + 1
     if k == 0:
@@ -490,30 +681,114 @@ def intervalo_mediana(muestras):
     return ordenadas[k - 1], ordenadas[n - k]
 
 
-def resumen_pareado(diferencias):
-    """Resumen de unas diferencias pareadas (condición B de QA): el de
-    resumen_muestras y los dos extremos del intervalo de la mediana (None si
-    no hay muestras suficientes)."""
+def resumen_pareado_99(diferencias):
+    """Como resumen_pareado, con el intervalo de la mediana al 99 % (plan
+    diez v3.2, P7: las MEDIDA registro_d_par_* publican el intervalo que
+    decide, con el mismo nombre)."""
     resumen = resumen_muestras(diferencias)
-    intervalo = intervalo_mediana(diferencias)
+    intervalo = intervalo_mediana_99(diferencias)
     resumen["ic_inf"] = intervalo[0] if intervalo else None
     resumen["ic_sup"] = intervalo[1] if intervalo else None
     return resumen
 
 
-def diferencia(mediana, a, b):
-    """mediana[a] - mediana[b], o None si falta alguna (publicar_medida lo
-    anota en una línea sangrada)."""
-    if a in mediana and b in mediana:
-        return mediana[a] - mediana[b]
-    return None
+def veredicto_entre_caminos(ic, banda):
+    """Dos caminos del registro tardan lo mismo: PASA si el IC entero queda
+    dentro de la banda abierta (-banda, banda); FALLA si queda entero fuera;
+    SIN CONCLUSION en otro caso (también con un extremo justo en el borde) o
+    sin intervalo."""
+    if ic is None:
+        return "SIN CONCLUSION"
+    inferior, superior = ic
+    if -banda < inferior and superior < banda:
+        return "PASA"
+    if superior <= -banda or inferior >= banda:
+        return "FALLA"
+    return "SIN CONCLUSION"
 
 
-def pareadas(bloques, a, b):
-    """Las diferencias a - b de los bloques que tienen las dos medidas: cada
-    par sale del mismo bloque intercalado, así que comparten el estado del
-    entorno en ese momento."""
-    return [bloque[a] - bloque[b] for bloque in bloques if a in bloque and b in bloque]
+def veredicto_camino_422(ic, tolerancia):
+    """Un camino del registro no tarda tolerancia más que un 422, unilateral:
+    PASA si el extremo superior queda por debajo; FALLA si el inferior llega
+    a ella; SIN CONCLUSION en otro caso (también un superior justo en ella)."""
+    if ic is None:
+        return "SIN CONCLUSION"
+    inferior, superior = ic
+    if superior < tolerancia:
+        return "PASA"
+    if inferior >= tolerancia:
+        return "FALLA"
+    return "SIN CONCLUSION"
+
+
+def veredicto_control(ic, suelo, cota):
+    """El brazo de control se distingue de un 422 con el efecto construido:
+    PASA si el IC entero queda en [suelo, cota], cerrado; si no, SIN
+    CONCLUSION (es un control: nunca FALLA)."""
+    if ic is None:
+        return "SIN CONCLUSION"
+    inferior, superior = ic
+    if inferior >= suelo and superior <= cota:
+        return "PASA"
+    return "SIN CONCLUSION"
+
+
+def decidir_parada(intervalos, n, miradas, anchura_parada):
+    """Parada por precisión de P2: solo se mira en las miradas. En las
+    intermedias, "parar" si todos los intervalos existen y miden
+    estrictamente menos que anchura_parada; en la última se decide siempre
+    con el IC, sea cual sea su anchura (P2 (b), aprobada por Eduardo el
+    14/12). Fuera de las miradas, "seguir"."""
+    if n not in miradas:
+        return "seguir"
+    if n == miradas[-1]:
+        return "parar"
+    if all(ic is not None and ic[1] - ic[0] < anchura_parada for ic in intervalos):
+        return "parar"
+    return "seguir"
+
+
+def clasificar_colgada(respuesta):
+    """P1: con PostgreSQL en pausa, la verificación no tiene que responder.
+    "colgada" solo si el cliente se rindió por su plazo (TimeoutError);
+    cualquier respuesta, también un 5xx, es "responde"; otro error, "otro"."""
+    if "estado" in respuesta:
+        return "responde"
+    if respuesta.get("error") == "TimeoutError":
+        return "colgada"
+    return "otro"
+
+
+def condicion_fin(correo, activas, recuentos, estable_s):
+    """P1, condición de fin tras reanudar PostgreSQL (plan v3.1, §3.1, Q3):
+    ha llegado el correo de recuperación, no hay consultas activas de la API
+    y el recuento de EVENTO registro_fallido no cambia en estable_s
+    segundos. recuentos son pares (segundos, recuento) en orden: cuentan
+    desde la última muestra anterior o igual al comienzo de la ventana, que
+    tiene que existir (sin ella no se ha mirado la ventana entera)."""
+    if not correo or activas != 0 or not recuentos:
+        return False
+    ultimo_t, ultimo_n = recuentos[-1]
+    previas = [t for t, _ in recuentos if t <= ultimo_t - estable_s]
+    if not previas:
+        return False
+    return all(n == ultimo_n for t, n in recuentos if t >= max(previas))
+
+
+# Copia literal de app/cripto.py (verificar_ci.py la compara por AST).
+def leer_token(texto):
+    """Bytes del token, o None si no tiene la forma exacta.
+
+    Solo la forma canónica: 43 caracteres son 258 bits para 256, así que el
+    último lleva 2 bits sobrantes, y sin esta comprobación cuatro textos
+    distintos darían el mismo token.
+    """
+    if not isinstance(texto, str) or not PATRON_TOKEN.fullmatch(texto):
+        return None
+    crudo = base64.urlsafe_b64decode(texto + "=")
+    if base64.urlsafe_b64encode(crudo).decode("ascii").rstrip("=") != texto:
+        return None
+    return crudo
 
 
 def ejecutar(args, entrada=None, timeout=900):
@@ -622,19 +897,25 @@ SENSIBLES = set()
 # scope["path"] antes de llegar a la ruta (app/limitador.py, regla_de y
 # RUTAS_REGISTRO), así que la gastan también los 422. Se cuentan todas las
 # peticiones que la batería envía a esa ruta, por cualquier método, y la
-# cuenta sale en la MEDIDA registro_cupo. Solo es un dato: no decide nada.
+# cuenta sale en la MEDIDA registro_cupo. Además, desde C2b, la cuenta de cada
+# sección se compara con la contada a mano (comprobar_cupo_final).
 RUTA_REGLA_REGISTRO = "/v1/personal/registro"
 CUPO_REGISTRO = {"peticiones": 0}
+# Cupo por sección (plan diez v3.4, §3.4): el delta de cada sección terminada,
+# los envíos condicionales que salieron y las muestras de P2 enviadas.
+CUPO_POR_SECCION = {}
+CUPO_CONDICIONAL = set()
+P2_MUESTRAS = {"muestras": 0}
 
 
 # ---------------------------------------------------------------------------
 # HTTP, correo y TOTP de la batería
 # ---------------------------------------------------------------------------
-def http(peticiones):
+def http(peticiones, cliente=CLIENTE_HTTP):
     CUPO_REGISTRO["peticiones"] += sum(1 for x in peticiones if x["ruta"].split("?")[0] == RUTA_REGLA_REGISTRO)
     r = ejecutar(["docker", "run", "--rm", "-i", "--network", f"{PROYECTO}_app", "--read-only",
                   "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
-                  "--entrypoint", "python", IMAGEN_API, "-c", CLIENTE_HTTP],
+                  "--entrypoint", "python", IMAGEN_API, "-c", cliente],
                  entrada=json.dumps(peticiones).encode("utf-8"))
     try:
         respuestas = json.loads(r.out.strip().splitlines()[-1])
@@ -1145,65 +1426,49 @@ def seccion_d():
              len(aviso) == 1 and aviso[0]["asunto"] == ASUNTO_AVISO_CUENTA and "https://" not in aviso[0]["texto"],
              control, f"correos: {aviso}")
 
-    # Tiempos. La propiedad: la respuesta sale antes de tocar la base de
-    # datos (app/solicitudes.py, procesar). Se afirma con dos comparaciones:
-    # cada camino del registro tarda como un 422 (que no llega a la ruta) y
-    # los tres caminos tardan lo mismo entre sí. Control de sensibilidad: una
-    # verificación con un token desconocido de una empresa real, que SÍ
-    # consulta la base de datos antes de responder, se distingue del 422 en
-    # al menos CONTROL_TIEMPO_MS. La tolerancia es menor que ese efecto: si
-    # no, la prueba aceptaría una fuga del tamaño de lo que dice ver.
-    # Muestras intercaladas, cada email nuevo distinto (cada uno crea su
-    # solicitud), y una pausa antes de cada petición para que la tarea de la
-    # anterior haya terminado: lo que se mide es la respuesta de cada camino,
-    # no la competencia con el trabajo de otro (ese residual queda
-    # documentado en docs/threat-model.md, 8).
-    caminos = ["inexistente", "cuenta", "nuevo", "sin_bd", "verificacion"]
-    muestras = {k: [] for k in caminos}
+    # Tiempos, P2 (plan diez v3.2, §3.2; v3.3, §1 y §3; v3.4, §1 y §3.2;
+    # v3.6, §1). La propiedad: la respuesta sale antes de tocar la base de
+    # datos (app/solicitudes.py, procesar). Muestras pareadas de 9 peticiones
+    # (muestra_p2) en orden aleatorio con una semilla publicada, en tandas de
+    # TANDA_MUESTRAS, con una pausa antes de cada petición. Cada camino menos
+    # su propio 422 (que no llega a la ruta) no pasa de 1,0 ms, unilateral, y
+    # los caminos entre sí quedan en la banda (-0,5; 0,5) ms, todo con el IC
+    # del 99 % de la mediana de las diferencias. Control: el brazo de 2,0 ms
+    # con el último CRLF retenido menos su 422, con el IC dentro de [1,5;
+    # 2,5] ms. Sustituye al control viejo (una verificación con base de datos
+    # frente al 422, que medía la velocidad de una consulta del producto en la
+    # máquina del runner); la verificación sigue como MEDIDA, sin decidir.
+    # Cambio de alcance declarado en docs/pruebas.md: el camino menos el 422
+    # es unilateral porque el 422 hace menos trabajo (no llega a la ruta), y
+    # el desfase se publica como MEDIDA.
+    brazo_imagen = autoprueba_brazo("d) control: autoprueba del brazo en la imagen de la API", python_imagen())
+    if not (estado.get("brazo_local") and brazo_imagen):
+        sinc("d) tiempos: sin la autoprueba del brazo, en el runner y en la imagen, P2 no se mide")
+        return
+    comprobar_cupo_previo()
+    semilla = secrets.randbelow(10**7)
+    publicar_medida("registro_d_semilla", {"semilla": semilla})
+    orden = random.Random(semilla)
     desconocido = f"{ident}.{'A' * 43}"
-    # Diagnóstico de C2a (condiciones B y C de QA), que no decide nada:
-    # bloques guarda, por vuelta e índice i, los ms de los 5 caminos y del
-    # brazo "espera" (el mismo 422 que sin_bd, enviado en dos partes con
-    # CONTROL_TIEMPO_MS entre las cabeceras y el cuerpo). Va el último de cada
-    # bloque para que los 5 caminos de los oráculos sigan en su orden, y sus
-    # ms nunca entran en muestras. Cupo: 40 peticiones más a la regla registro
-    # (los 422 también la gastan, limitador.py, regla_de); la cuenta de la
-    # batería entera sale en la MEDIDA registro_cupo.
-    bloques = []
-    validez = {"respuestas_422": 0, "excluidas": 0}
-    for vuelta in range(10):
-        tanda = []
-        for i in range(4):
-            espera = pt("POST", "/v1/personal/registro", {"empresa": ident})
-            espera["espera_cuerpo_ms"] = CONTROL_TIEMPO_MS
-            tanda += [registro(EMPRESA_INEXISTENTE, "tiempos@registro.test"),
-                      registro(ident, ADMINS["A"].email),
-                      registro(ident, f"tiempo.{vuelta}.{i}@registro.test"),
-                      pt("POST", "/v1/personal/registro", {"empresa": ident}),
-                      verificacion(desconocido),
-                      espera]
-        for peticion in tanda:
+    muestras = []
+    decision = "seguir"
+    parada_en = None
+    while decision == "seguir" and len(muestras) < MIRADAS[-1]:
+        tanda = [muestra_p2(ident, desconocido, len(muestras) + i) for i in range(TANDA_MUESTRAS)]
+        for muestra in tanda:
+            orden.shuffle(muestra)
+        peticiones = [peticion for muestra in tanda for _, peticion in muestra]
+        for peticion in peticiones:
             peticion["pausa"] = PAUSA_TIEMPOS
-        res = http(tanda)
-        for i in range(4):
-            bloque = res[i * 6:(i + 1) * 6]
-            for nombre, respuesta in zip(caminos, bloque[:5]):
-                if "ms" in respuesta:
-                    muestras[nombre].append(respuesta["ms"])
-            medidas = {nombre: respuesta["ms"] for nombre, respuesta in zip(caminos, bloque[:5]) if "ms" in respuesta}
-            # El brazo y su pareja de sin_bd solo cuentan si los dos dan el
-            # 422 con el cuerpo literal: un 429 del limitador o un error
-            # medirían otra cosa que la espera construida. Si no, la pareja
-            # se excluye y se cuenta (MEDIDA registro_d_espera_validez).
-            espera_422 = len(bloque) == 6 and es(bloque[5], 422, CUERPO_422) and "ms" in bloque[5]
-            sin_bd_422 = len(bloque) == 6 and es(bloque[3], 422, CUERPO_422) and "ms" in bloque[3]
-            validez["respuestas_422"] += espera_422
-            if espera_422 and sin_bd_422:
-                medidas["espera"] = bloque[5]["ms"]
-                medidas["sin_bd_pareja"] = bloque[3]["ms"]
-            else:
-                validez["excluidas"] += 1
-            bloques.append(medidas)
+        P2_MUESTRAS["muestras"] += TANDA_MUESTRAS
+        res = http(peticiones)
+        for i, muestra in enumerate(tanda):
+            muestras.append(dict(zip([clave for clave, _ in muestra], res[i * 9:(i + 1) * 9])))
+        difs, validez = diferencias_d(muestras)
+        ic_us = {comparacion: intervalo_mediana_99(difs[comparacion]) for comparacion in COMPARACIONES_D}
+        decision = decidir_parada([ic_us[c] for c in COMPARACIONES_D], len(muestras), MIRADAS, ANCHURA_PARADA_US)
+        if decision == "parar":
+            parada_en = len(muestras)
     # La empresa inexistente no deja ni correo ni fila. Se mira aquí, tras
     # las muestras de tiempo (decenas de segundos): su tarea se hace después
     # de responder, y mirarlo antes podría dar 0 solo porque aún no ha
@@ -1212,54 +1477,381 @@ def seccion_d():
              correos_para("inexistente@registro.test") == [], control)
     filas = valor("select count(*) from canal.solicitud_registro where email = 'inexistente@registro.test';")
     negativo(f"d) ni se guarda nada ({filas} filas)", filas == "0", control)
-    mediana = {k: statistics.median(v) for k, v in muestras.items() if v}
-    p("   medianas en ms: " + ", ".join(f"{k}={v:.2f}" for k, v in mediana.items()))
-    # MEDIDA (plan v3.1, §3.1, C2a). Diagnóstico: ningún oráculo de abajo lo
-    # lee. Por camino, la mediana, el rango intercuartílico y n; después, cada
-    # diferencia de medianas que comparan los oráculos (camino - sin_bd, entre
-    # caminos y el control verificacion - sin_bd), con su signo (entre caminos
-    # el oráculo usa el valor absoluto). Por último, las diferencias pareadas
-    # por bloque (vuelta e índice i), con mediana, rango, n y el intervalo de
-    # la mediana al 95 % por estadísticos de orden (condición B de QA), y el
-    # efecto pareado del brazo de espera frente al 422 normal (condición C).
-    # Nombres y claves literales: verificar_ci.py los comprueba por AST.
-    publicar_medida("registro_d_inexistente", resumen_muestras(muestras["inexistente"]))
-    publicar_medida("registro_d_cuenta", resumen_muestras(muestras["cuenta"]))
-    publicar_medida("registro_d_nuevo", resumen_muestras(muestras["nuevo"]))
-    publicar_medida("registro_d_sin_bd", resumen_muestras(muestras["sin_bd"]))
-    publicar_medida("registro_d_verificacion", resumen_muestras(muestras["verificacion"]))
-    publicar_medida("registro_d_espera", resumen_muestras([b["espera"] for b in bloques if "espera" in b]))
-    publicar_medida("registro_d_diferencias", {
-        "inexistente_sin_bd": diferencia(mediana, "inexistente", "sin_bd"),
-        "cuenta_sin_bd": diferencia(mediana, "cuenta", "sin_bd"),
-        "nuevo_sin_bd": diferencia(mediana, "nuevo", "sin_bd"),
-        "inexistente_cuenta": diferencia(mediana, "inexistente", "cuenta"),
-        "inexistente_nuevo": diferencia(mediana, "inexistente", "nuevo"),
-        "cuenta_nuevo": diferencia(mediana, "cuenta", "nuevo"),
-        "verificacion_sin_bd": diferencia(mediana, "verificacion", "sin_bd")})
-    publicar_medida("registro_d_par_inexistente_sin_bd", resumen_pareado(pareadas(bloques, "inexistente", "sin_bd")))
-    publicar_medida("registro_d_par_cuenta_sin_bd", resumen_pareado(pareadas(bloques, "cuenta", "sin_bd")))
-    publicar_medida("registro_d_par_nuevo_sin_bd", resumen_pareado(pareadas(bloques, "nuevo", "sin_bd")))
-    publicar_medida("registro_d_par_inexistente_cuenta", resumen_pareado(pareadas(bloques, "inexistente", "cuenta")))
-    publicar_medida("registro_d_par_inexistente_nuevo", resumen_pareado(pareadas(bloques, "inexistente", "nuevo")))
-    publicar_medida("registro_d_par_cuenta_nuevo", resumen_pareado(pareadas(bloques, "cuenta", "nuevo")))
-    publicar_medida("registro_d_par_verificacion_sin_bd",
-                    resumen_pareado(pareadas(bloques, "verificacion", "sin_bd")))
-    publicar_medida("registro_d_par_espera_sin_bd", resumen_pareado(pareadas(bloques, "espera", "sin_bd_pareja")))
+    # MEDIDA, sin decidir nada: cada camino y cada 422 (en ms), el brazo, las
+    # diferencias pareadas con el IC del 99 % (registro_d_par_*, el intervalo
+    # que decide, con el mismo nombre: P7), la anchura de cada IC, la parada,
+    # TCP_NODELAY y la validez de los 422. Nombres y claves literales:
+    # verificar_ci.py los comprueba por AST.
+    medidos = [r for muestra in muestras for r in muestra.values()]
+    nodelay = {"conexiones": sum(1 for r in medidos if "nodelay" in r),
+               "activas": sum(1 for r in medidos if r.get("nodelay") == 1)}
+    publicar_medida("registro_d_nodelay", {"conexiones": nodelay["conexiones"], "activas": nodelay["activas"]})
+    publicar_medida("registro_d_parada", {"muestras": len(muestras), "mirada": parada_en})
+
+    def ms_de(clave):
+        return [m[clave]["ms"] for m in muestras if "ms" in m[clave]]
+
+    def en_ms(comparacion):
+        return [d / 1000 for d in difs[comparacion]]
+    publicar_medida("registro_d_inexistente", resumen_muestras(ms_de("inexistente")))
+    publicar_medida("registro_d_cuenta", resumen_muestras(ms_de("cuenta")))
+    publicar_medida("registro_d_nuevo", resumen_muestras(ms_de("nuevo")))
+    publicar_medida("registro_d_verificacion", resumen_muestras(ms_de("verificacion")))
+    publicar_medida("registro_d_espera", resumen_muestras(ms_de("espera")))
+    publicar_medida("registro_d_sin_bd", resumen_muestras([r["ms"] for m in muestras for c, r in m.items()
+                                                           if c.startswith("sin_bd") and "ms" in r]))
+    publicar_medida("registro_d_par_inexistente_sin_bd", resumen_pareado_99(en_ms("inexistente_sin_bd")))
+    publicar_medida("registro_d_par_cuenta_sin_bd", resumen_pareado_99(en_ms("cuenta_sin_bd")))
+    publicar_medida("registro_d_par_nuevo_sin_bd", resumen_pareado_99(en_ms("nuevo_sin_bd")))
+    publicar_medida("registro_d_par_inexistente_cuenta", resumen_pareado_99(en_ms("inexistente_cuenta")))
+    publicar_medida("registro_d_par_inexistente_nuevo", resumen_pareado_99(en_ms("inexistente_nuevo")))
+    publicar_medida("registro_d_par_cuenta_nuevo", resumen_pareado_99(en_ms("cuenta_nuevo")))
+    publicar_medida("registro_d_par_espera_sin_bd", resumen_pareado_99(en_ms("control")))
+    publicar_medida("registro_d_par_verificacion_sin_bd", resumen_pareado_99(en_ms("verificacion_sin_bd")))
+    anchuras = {c: None if ic_us[c] is None else (ic_us[c][1] - ic_us[c][0]) / 1000 for c in COMPARACIONES_D}
+    publicar_medida("registro_d_anchura", {
+        "inexistente_sin_bd": anchuras["inexistente_sin_bd"], "cuenta_sin_bd": anchuras["cuenta_sin_bd"],
+        "nuevo_sin_bd": anchuras["nuevo_sin_bd"], "inexistente_cuenta": anchuras["inexistente_cuenta"],
+        "inexistente_nuevo": anchuras["inexistente_nuevo"], "cuenta_nuevo": anchuras["cuenta_nuevo"],
+        "control": anchuras["control"]})
     publicar_medida("registro_d_espera_validez", {"respuestas_422": validez["respuestas_422"],
                                                   "excluidas": validez["excluidas"]})
-    if len(mediana) != len(caminos):
-        sinc("d) faltan muestras de tiempo")
-        return
-    control = mediana["verificacion"] - mediana["sin_bd"] >= CONTROL_TIEMPO_MS
-    detalle = f"control: una consulta a la base de datos no se distingue de un 422 ({mediana})"
+    # Precondición: TCP_NODELAY en todas las conexiones medidas. El control
+    # del brazo decide las 6 líneas: si no es PASA, son SIN CONCLUSION.
+    nodelay_ok = nodelay["conexiones"] > 0 and nodelay["activas"] == nodelay["conexiones"]
+    control_brazo = veredicto_control(ic_us["control"], SUELO_CONTROL_US, COTA_CONTROL_US) == "PASA" and nodelay_ok
+    pasa_o_sinc(nodelay_ok, f"d) control: TCP_NODELAY activo (getsockopt) en las {nodelay['conexiones']} conexiones "
+                            f"medidas ({nodelay['activas']} activas)")
+    pasa_o_sinc(control_brazo, f"d) control: el brazo de 2.0 ms con el ultimo CRLF retenido se distingue de un 422 "
+                               f"(IC 99 % {ic_en_ms(ic_us['control'])} ms dentro de [1.5, 2.5])")
+    if len(muestras) < MIRADAS[-1]:
+        pasa(True, f"d) parada: los 7 IC del 99 % miden menos de 0.20 ms con {len(muestras)} muestras")
+    else:
+        pasa(True, f"d) parada: a las {len(muestras)} muestras se decide con el IC del 99 %, sea cual sea su anchura "
+                   f"(MEDIDA registro_d_anchura)")
     for camino in ("inexistente", "cuenta", "nuevo"):
-        negativo(f"d) tiempos: el registro ({camino}) tarda como un 422, sin base de datos antes de responder "
-                 f"(menos de {TOLERANCIA_TIEMPO_MS} ms)",
-                 mediana[camino] - mediana["sin_bd"] < TOLERANCIA_TIEMPO_MS, control, detalle)
-    for a, b in (("inexistente", "cuenta"), ("inexistente", "nuevo"), ("cuenta", "nuevo")):
-        negativo(f"d) tiempos: {a} y {b} difieren menos de {TOLERANCIA_TIEMPO_MS} ms",
-                 abs(mediana[a] - mediana[b]) < TOLERANCIA_TIEMPO_MS, control, detalle)
+        ic = ic_us[f"{camino}_sin_bd"]
+        tres_salidas(f"d) tiempos: el registro ({camino}) no tarda 1.0 ms mas que un 422 (IC 99 % {ic_en_ms(ic)} ms, "
+                     f"extremo superior por debajo de 1.0)",
+                     veredicto_camino_422(ic, TOLERANCIA_TIEMPO_US), control_brazo)
+    for a, b in PAREJAS_D:
+        ic = ic_us[f"{a}_{b}"]
+        tres_salidas(f"d) tiempos: {a} y {b} tardan lo mismo (IC 99 % {ic_en_ms(ic)} ms dentro de (-0.5, 0.5))",
+                     veredicto_entre_caminos(ic, BANDA_CAMINOS_US), control_brazo)
+
+
+def muestra_p2(ident, desconocido, indice):
+    """Una muestra pareada de P2: los 3 caminos, un 422 propio de cada uno, el
+    brazo de control y su 422 (8 peticiones a la regla registro, POR_MUESTRA)
+    y la verificación de un token desconocido (otra regla; solo MEDIDA), con
+    su clave. El orden lo baraja seccion_d."""
+    espera = pt("POST", RUTA_REGLA_REGISTRO, {"empresa": ident})
+    espera["espera_cuerpo_ms"] = CONTROL_TIEMPO_MS
+    return [("inexistente", registro(EMPRESA_INEXISTENTE, "tiempos@registro.test")),
+            ("sin_bd_inexistente", pt("POST", RUTA_REGLA_REGISTRO, {"empresa": ident})),
+            ("cuenta", registro(ident, ADMINS["A"].email)),
+            ("sin_bd_cuenta", pt("POST", RUTA_REGLA_REGISTRO, {"empresa": ident})),
+            ("nuevo", registro(ident, f"tiempo.{indice}@registro.test")),
+            ("sin_bd_nuevo", pt("POST", RUTA_REGLA_REGISTRO, {"empresa": ident})),
+            ("espera", espera),
+            ("sin_bd_espera", pt("POST", RUTA_REGLA_REGISTRO, {"empresa": ident})),
+            ("verificacion", verificacion(desconocido))]
+
+
+def diferencias_d(muestras):
+    """Las diferencias pareadas en µs enteros de cada comparación (y de la
+    verificación frente al 422 del brazo, solo MEDIDA), con la validez: el
+    brazo y cada 422 solo cuentan si dan el 422 con el cuerpo literal, y cada
+    camino si da su 202 literal (un 429 del limitador, un 500 o un error
+    medirían otra cosa); si no, sus parejas se excluyen y se cuenta en
+    excluidas (S2 de seguridad)."""
+    difs = {c: [] for c in (*COMPARACIONES_D, "verificacion_sin_bd")}
+    validez = {"respuestas_422": 0, "excluidas": 0}
+    for muestra in muestras:
+        us = {}
+        for clave, respuesta in muestra.items():
+            if clave == "espera" or clave.startswith("sin_bd"):
+                if not (es(respuesta, 422, CUERPO_422) and "ms" in respuesta):
+                    validez["excluidas"] += 1
+                    continue
+                validez["respuestas_422"] += 1
+            elif clave in ("inexistente", "cuenta", "nuevo") and not (es(respuesta, 202, CUERPO_202)
+                                                                      and "ms" in respuesta):
+                validez["excluidas"] += 1
+                continue
+            if "ms" in respuesta:
+                us[clave] = round(respuesta["ms"] * 1000)
+        pares = [(f"{c}_sin_bd", c, f"sin_bd_{c}") for c in ("inexistente", "cuenta", "nuevo")]
+        pares += [(f"{a}_{b}", a, b) for a, b in PAREJAS_D]
+        pares += [("control", "espera", "sin_bd_espera"), ("verificacion_sin_bd", "verificacion", "sin_bd_espera")]
+        for comparacion, a, b in pares:
+            if a in us and b in us:
+                difs[comparacion].append(us[a] - us[b])
+    return difs, validez
+
+
+def ic_en_ms(ic):
+    return "sin IC" if ic is None else f"[{ic[0] / 1000:.3f}, {ic[1] / 1000:.3f}]"
+
+
+def pasa_o_sinc(cond, texto):
+    """Un control o una precondición: si no se cumple, SIN CONCLUSION, nunca
+    FALLA."""
+    if cond:
+        pasa(True, texto)
+    else:
+        sinc(texto)
+
+
+def tres_salidas(nombre, veredicto, control_ok):
+    """Una línea de d) con su veredicto: sin el control, SIN CONCLUSION; con
+    él, PASA o FALLA, o SIN CONCLUSION si el IC no queda entero a un lado."""
+    if control_ok and veredicto == "SIN CONCLUSION":
+        sinc(f"{nombre}: el IC del 99 % no queda entero a un lado del limite")
+        return
+    negativo(nombre, veredicto == "PASA", control_ok)
+
+
+def python_imagen():
+    """python de la imagen de la API, sin red, de solo lectura y sin
+    capacidades: la autoprueba del brazo con el http.client que mide."""
+    return ["docker", "run", "--rm", "-i", "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt",
+            "no-new-privileges:true", "--entrypoint", "python", IMAGEN_API, "-I"]
+
+
+def autoprueba_brazo(etiqueta, python):
+    """La autoprueba del brazo (plan diez v3.3, §3.6) con ese python: las dos
+    partes de cada petición son los literales, la primera no cierra las
+    cabeceras para h11 y con el CRLF siguiente sí; control del detector: el
+    corte de C2a sí las cierra. Cierto si todo pasa."""
+    peticiones = [pt("POST", RUTA_REGLA_REGISTRO, {"empresa": IDENT_AUTOPRUEBA}),
+                  pt("POST", RUTA_REGLA_REGISTRO, {"empresa": IDENT_AUTOPRUEBA, "email": EMAIL_AUTOPRUEBA})]
+    r = ejecutar([*python, "-c", AUTOPRUEBA_BRAZO],
+                 entrada=json.dumps({"cliente": CLIENTE_HTTP, "peticiones": peticiones}).encode("utf-8"), timeout=300)
+    try:
+        partes = [tuple(base64.b64decode(x) for x in par) for par in json.loads(r.out.strip().splitlines()[-1])]
+    except (ValueError, IndexError, TypeError):
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        sinc(f"{etiqueta}: el cliente no devuelve las dos partes del brazo")
+        return False
+    literales = partes == PARTES_AUTOPRUEBA
+    pasa(literales, f"{etiqueta}: el brazo da los bytes literales del 422 y del registro")
+    control = (LINEA_EN_BLANCO.search(CORTE_C2A_AUTOPRUEBA) is not None
+               and LINEA_EN_BLANCO.search(PARTES_AUTOPRUEBA[0][0]) is None)
+    pasa(control, f"{etiqueta}: control: el corte de C2a (en i + 4) si cierra las cabeceras en la primera parte")
+    no_cierra = bool(partes) and all(len(par) == 2 and LINEA_EN_BLANCO.search(par[0]) is None
+                                     and LINEA_EN_BLANCO.search(par[0] + par[1][:2]) is not None for par in partes)
+    negativo(f"{etiqueta}: la primera parte del brazo no cierra las cabeceras", no_cierra, control)
+    return literales and control and no_cierra
+
+
+def seccion_r():
+    p("=== r) el cartero descarta el correo que pasa del cupo diario de registro y sigue entregando")
+    # Va justo después de d): con 80 muestras, P2 pasa del cupo (150). Se
+    # recrea el cartero (cupo a 0), se llena exactamente hasta el cupo y se
+    # vuelve a recrear, así que la propiedad se ve siempre, con 40, 60 u 80
+    # muestras, sin cambiar P2, y el resto de la batería tiene su cupo entero.
+    # El día UTC se lee con el reloj del cartero, que es el que vacía su cupo.
+    ident = EMPRESAS["A"][1]
+    fecha_inicio, segundos = reloj_cartero()
+    lejos = segundos is not None and SEGUNDOS_DIA - segundos % SEGUNDOS_DIA >= MARGEN_MEDIANOCHE_S
+    recreado = recrear_cartero("r.control.1@registro.test")
+    if lejos:
+        # Envío condicional (CONDICIONALES): los 150 del cupo y el excedente.
+        CUPO_CONDICIONAL.add("seccion_r_relleno")
+        enviados, al_dia, respuestas_ok = 1, True, True
+        # Diferencial del log de la API: d) ya deja ahí descartes cupo_diario.
+        api_antes = eventos_api(log_de("api"))
+        for primero in range(0, CUPO_CORREO_REGISTRO - 2, TANDA_RELLENO):
+            cuantos = min(TANDA_RELLENO, CUPO_CORREO_REGISTRO - 2 - primero)
+            respuestas = http([registro(ident, f"r.relleno.{primero + i}@registro.test") for i in range(cuantos)])
+            respuestas_ok = (respuestas_ok and len(respuestas) == cuantos
+                             and all(es(x, 202, CUERPO_202) for x in respuestas))
+            enviados += cuantos
+            # Cada tanda entregada antes de la siguiente (TANDA_RELLENO): si
+            # no, la API descartaría con motivo=envios_simultaneos, y la cola
+            # del cartero llena, con motivo=cola_llena, no por el cupo. Sin
+            # break: el relleno sale entero (CONDICIONALES lo cuenta), pero
+            # tras un fallo ya no se espera en cada tanda.
+            al_dia = al_dia and entregados_al_menos(enviados)
+        buzon("borrar")
+        ultimo = una(registro(ident, "r.ultimo@registro.test"))
+        llega_ultimo = es(ultimo, 202, CUERPO_202) and len(esperar_correos("r.ultimo@registro.test", 1)) == 1
+        # Medidas de ANTES del excedente: son el control. Todo lo que se mide
+        # después es la negativa; si estuviera en el control, un cupo roto
+        # daría SIN CONCLUSION en vez de FALLA. El cartero entrega a Mailpit
+        # (entregar_uno, app/cartero.py:349) y escribe EVENTO correo_entregado
+        # después (l.365): que el último esté en Mailpit no garantiza que su
+        # línea ya esté en el log. Por eso primero se espera a que haya al
+        # menos 150 y después se exige que sean exactamente 150 (desde la
+        # recreación: 1 de control, 148 de relleno y el último).
+        entregados_al_menos(CUPO_CORREO_REGISTRO)
+        log_antes = log_de("cartero")
+        entregados_antes = log_antes.count(TEXTO_CARTERO_ENTREGADO)
+        cartero_antes = eventos_cartero(log_antes)
+        api_previa = eventos_api(log_de("api"))
+        # Diferencial del relleno, vacío: ningún correo perdido antes del
+        # cartero (envios_simultaneos, cola_llena, registro_fallido por un
+        # PoolTimeout...). Con alguno, el cupo no lo llenan exactamente los
+        # 150 de la batería y el excedente no sería el 151.
+        diferencial_relleno = api_previa - api_antes
+        excedente = una(registro(ident, "r.excedente@registro.test"))
+        # Medidas de DESPUÉS del excedente: la negativa. El evento de la API
+        # llega tras el 429 del cartero, en la BackgroundTask, así que se
+        # espera a él y no a un tiempo fijo. Después, el recuento de entregas
+        # quieto 5 s (cola_vacia): si el cartero dejara salir el excedente,
+        # su EVENTO correo_entregado aparecería antes de leer el recuento.
+        aparece = esperar(lambda: TEXTO_CARTERO_DESCARTADO in log_de("cartero"), 30)
+        esperar(lambda: (eventos_api(log_de("api")) - api_previa)["cupo_diario"] >= 1, 30)
+        quieto = cola_vacia()
+        log_despues = log_de("cartero")
+        lineas = [l for l in log_despues.splitlines() if "EVENTO correo_descartado" in l]
+        entregados_despues = log_despues.count(TEXTO_CARTERO_ENTREGADO)
+        cartero_excedente = eventos_cartero(log_despues) - cartero_antes
+        # El excedente deja un descarte en la API, y solo ese: el cartero lo
+        # rechaza con 429 (app/cartero.py:452-454) y la API lo registra como
+        # EVENTO correo_descartado motivo=cupo_diario (app/correo.py:59 y
+        # 101-102). Cualquier otro evento nuevo es un correo perdido.
+        diferencial_excedente = eventos_api(log_de("api")) - api_previa
+        # El día, al final y tras las últimas lecturas: si cambia en medio,
+        # el cartero vació su cupo y el excedente pudo salir con razón.
+        fecha_fin, _ = reloj_cartero()
+        mismo_dia = fecha_inicio is not None and fecha_fin == fecha_inicio
+        pasa_o_sinc(mismo_dia, "r) control: el dia UTC del cartero es el mismo al empezar y tras el excedente")
+        # El 202 del excedente es control y no negativa: la respuesta sale
+        # antes de la BackgroundTask (app/rutas_personal.py:697-699) y no
+        # depende del cartero.
+        control = (recreado and respuestas_ok and al_dia and llega_ultimo
+                   and entregados_antes == CUPO_CORREO_REGISTRO and diferencial_relleno == Counter()
+                   and es(excedente, 202, CUERPO_202) and mismo_dia)
+        pasa_o_sinc(control, f"r) control: con el cartero recreado salen exactamente los {CUPO_CORREO_REGISTRO} "
+                             "correos del cupo antes del excedente, todos los registros dan 202, el ultimo llega "
+                             "a Mailpit y la API no pierde ninguno")
+        # Solo contadores y nombres de motivo, de clase o de evento, nunca
+        # emails: dos líneas sangradas, que el filtro del CI no publica. La
+        # de antes es el control y la de después la negativa, para distinguir
+        # un fallo de otro.
+        p(f"   antes del excedente: recreado={recreado} respuestas_ok={respuestas_ok} al_dia={al_dia} "
+          f"llega_ultimo={llega_ultimo} correo_entregado={entregados_antes} api: {desglose_api(diferencial_relleno)} "
+          f"cartero: {desglose_cartero(cartero_antes)}")
+        p(f"   despues del excedente: excedente_202={es(excedente, 202, CUERPO_202)} mismo_dia={mismo_dia} "
+          f"aparece={aparece} quieto={quieto} lineas_descartado={len(lineas)} correo_entregado={entregados_despues} "
+          f"api: {desglose_api(diferencial_excedente)} cartero: {desglose_cartero(cartero_excedente)}")
+        negativo("r) el correo que pasa del cupo diario de registro no sale y deja EVENTO correo_descartado "
+                 "motivo=cupo_diario, sin email ni destinatario",
+                 quieto and aparece and len(lineas) == 1 and lineas[0].rstrip().endswith(TEXTO_CARTERO_DESCARTADO)
+                 and "@" not in lineas[0] and correos_para("r.excedente@registro.test") == []
+                 and entregados_despues == CUPO_CORREO_REGISTRO
+                 and diferencial_excedente == Counter({"cupo_diario": 1}),
+                 control, f"{len(lineas)} lineas")
+    else:
+        sinc("r) a menos de 10 minutos de las 00:00 UTC del cartero, o sin su reloj: no se llena el cupo")
+    restaurado = recrear_cartero("r.control.2@registro.test")
+    pasa_o_sinc(restaurado, "r) control: el cartero se vuelve a crear con su configuracion y el correo llega")
+
+
+def reloj_cartero():
+    """La fecha UTC y los segundos de época del reloj del cartero (date -u en
+    su contenedor), o (None, None)."""
+    r = dc("exec", "-T", "cartero", "date", "-u", "+%F %s")
+    partes = r.out.split()
+    if r.rc != 0 or len(partes) != 2 or not partes[1].isdigit():
+        return None, None
+    return partes[0], int(partes[1])
+
+
+def entregados_al_menos(cuantos, maximo=120):
+    """El log del cartero actual tiene al menos cuantos EVENTO
+    correo_entregado de verificación."""
+    return esperar(lambda: log_de("cartero").count(TEXTO_CARTERO_ENTREGADO) >= cuantos, maximo)
+
+
+MOTIVO_EVENTO_API = re.compile(r"EVENTO correo_descartado: .*\bmotivo=([A-Za-z0-9_]+)")
+ERROR_EVENTO_API = re.compile(r"EVENTO (registro_fallido|correo_fallido): .*\berror=([A-Za-z0-9_]+)")
+MOTIVOS_DESGLOSE = ("envios_simultaneos", "cola_llena", "cupo_diario")
+
+
+def eventos_api(log):
+    """Recuento de los eventos de pérdida de correo del log de la API: cada
+    EVENTO correo_descartado por su motivo (sea cual sea), y cada
+    registro_fallido y correo_fallido por la clase del error. Solo nombres,
+    nunca emails."""
+    cuenta = Counter()
+    for linea in log.splitlines():
+        if "EVENTO correo_descartado" in linea:
+            motivo = MOTIVO_EVENTO_API.search(linea)
+            cuenta[motivo.group(1) if motivo else "sin_motivo"] += 1
+        elif "EVENTO registro_fallido" in linea or "EVENTO correo_fallido" in linea:
+            error = ERROR_EVENTO_API.search(linea)
+            evento = "registro_fallido" if "EVENTO registro_fallido" in linea else "correo_fallido"
+            clase = error.group(2) if error else "sin_error"
+            cuenta[f"{evento}[{clase}]"] += 1
+    return cuenta
+
+
+def desglose_api(cuenta):
+    """Texto de eventos_api: los motivos habituales y el total de cada fallo
+    siempre, aunque sean 0, y después cada clave que haya."""
+    partes = [f"{m}={cuenta[m]}" for m in MOTIVOS_DESGLOSE]
+    for evento in ("registro_fallido", "correo_fallido"):
+        total = sum(v for k, v in cuenta.items() if k.startswith(evento + "["))
+        partes.append(f"{evento}={total}")
+    partes += [f"{k}={v}" for k, v in sorted(cuenta.items()) if k not in MOTIVOS_DESGLOSE]
+    return " ".join(partes)
+
+
+EVENTOS_CARTERO = ("correo_aplazado", "correo_fallido", "correo_descartado")
+MOTIVO_EVENTO_CARTERO = re.compile(
+    r"EVENTO (correo_aplazado|correo_fallido|correo_descartado): .*\bmotivo=([A-Za-z0-9_]+)")
+
+
+def eventos_cartero(log):
+    """Recuento de los eventos de pérdida o retraso del log del cartero
+    (correo_aplazado, correo_fallido y correo_descartado) por su motivo. El
+    motivo se lee con [A-Za-z0-9_]+: solo nombres fijos, nunca un email."""
+    cuenta = Counter()
+    for linea in log.splitlines():
+        for evento in EVENTOS_CARTERO:
+            if f"EVENTO {evento}:" in linea:
+                motivo = MOTIVO_EVENTO_CARTERO.search(linea)
+                cuenta[f"{evento}[{motivo.group(2) if motivo else 'sin_motivo'}]"] += 1
+    return cuenta
+
+
+def desglose_cartero(cuenta):
+    """Texto de eventos_cartero: el total de cada evento siempre, aunque sea
+    0, y después cada motivo que haya."""
+    partes = [f"{e}={sum(v for k, v in cuenta.items() if k.startswith(e + '['))}" for e in EVENTOS_CARTERO]
+    partes += [f"{k}={v}" for k, v in sorted(cuenta.items())]
+    return " ".join(partes)
+
+
+def cola_vacia(maximo=120):
+    """(A de seguridad) La cola del cartero vacía: el recuento de EVENTO
+    correo_entregado no cambia en 5 s."""
+    visto = [None, time.monotonic()]
+
+    def quieto():
+        cuantos = log_de("cartero").count(TEXTO_CARTERO_ENTREGADO)
+        if cuantos != visto[0]:
+            visto[:] = [cuantos, time.monotonic()]
+        return time.monotonic() - visto[1] >= 5
+    return esperar(quieto, maximo)
+
+
+def recrear_cartero(email):
+    """Recrea el cartero con su configuración normal (la CA buena, no la
+    ajena), como q): antes, la cola vacía y su log guardado en
+    LOGS_CARTERO_PREVIOS (A); después, la CA buena montada y un correo de
+    control que llega (B). Cierto si todo se cumple."""
+    vacia = cola_vacia()
+    LOGS_CARTERO_PREVIOS.append(log_de("cartero"))
+    r = ejecutar(BASE + ["up", "-d", "--force-recreate", "--wait", "cartero"])
+    montaje = montaje_ca("cartero") if r.rc == 0 else []
+    control = una(registro(EMPRESAS["A"][1], email))
+    return (vacia and r.rc == 0 and len(montaje) == 1 and montaje[0][0].endswith("correo_ca.pem")
+            and es(control, 202, CUERPO_202) and len(esperar_correos(email, 1)) == 1)
 
 
 def seccion_e():
@@ -1324,6 +1916,9 @@ def seccion_f():
         if token is None or una(verificacion(token)).get("estado") != 204:
             sinc(f"f) no se pudo preparar la solicitud verificada de {e}")
             return
+    # Envío condicional (CONDICIONALES): los 3 registros que siguen solo salen
+    # si las tres solicitudes se prepararon.
+    CUPO_CONDICIONAL.add("seccion_f_tras_preparar")
     ids = {e: id_de(SESIONES["A"], e) for e in emails}
     control = all(ids.values())
     pasa(control, "f) control: las tres solicitudes verificadas aparecen al admin de A")
@@ -1468,6 +2063,8 @@ def seccion_m():
          f"({bueno.get('estado')}, {cuentas} cuentas, {len(invitaciones)} correos)")
     # Código repetido: el que acaba de gastarse, sobre otra solicitud verificada.
     otro = "m.repetido@registro.test"
+    # Envío condicional (CONDICIONALES): solo si la primera se verificó.
+    CUPO_CONDICIONAL.add("seccion_m_repetido")
     http([registro(ident, otro)])
     correos = esperar_correos(otro, 1)
     token = token_de(correos[0], PATRON_VERIFICACION) if correos else None
@@ -1495,14 +2092,15 @@ def seccion_g():
              "g@registro.test\x00", "g\x00@registro.test", "g@registro.test\r"]
     respuestas = http([pt("POST", "/v1/personal/registro", {"empresa": ident, "email": m}) for m in malos])
     control = una(registro(ident, "g@registro.test"))
-    control_ok = es(control, 202, CUERPO_202)
+    # El correo del control es parte del control, no del oráculo.
+    llegados = esperar_correos("g@registro.test", 1)
+    control_ok = es(control, 202, CUERPO_202) and len(llegados) == 1
     for m, r in zip(malos, respuestas):
         negativo(f"g) email {m!r} -> 422 ({r.get('estado')})", es(r, 422, CUERPO_422), control_ok)
-    llegados = esperar_correos("g@registro.test", 1)
     otros = [c for c in buzon() if c["para"] != ["g@registro.test"]]
     filas = valor("select count(*) from canal.solicitud_registro where email like 'g@%' or email like 'g%otro%';")
     negativo(f"g) solo existe la solicitud y el correo del control ({filas} filas, {len(otros)} correos ajenos)",
-             filas == "1" and not otros and len(llegados) == 1, control_ok)
+             filas == "1" and not otros, control_ok)
 
 
 def seccion_h():
@@ -1645,6 +2243,79 @@ def seccion_j():
                  f"log: {log.strip()[-300:]!r}")
 
 
+def seccion_p():
+    p("=== p) con PostgreSQL en pausa, el registro responde el mismo 202 al momento y la verificacion se cuelga")
+    # Plan v3.1, §3.1, P1, y v3.2, §3.4: k) para PostgreSQL con stop y la
+    # conexión se rompe; aquí se congela (docker pause), el caso que una fuga
+    # por tiempo explotaría. Va antes de k), que sigue siendo la última.
+    ident = EMPRESAS["A"][1]
+    control = una(registro(ident, "p.control@registro.test"))
+    control_ok = es(control, 202, CUERPO_202) and len(esperar_correos("p.control@registro.test", 1)) == 1
+    pasa(control_ok, f"p) control: con PostgreSQL en marcha, 202 y llega el correo ({control.get('estado')})")
+    desconocido = f"{ident}.{TOKEN_P}"
+    canonico = leer_token(TOKEN_P) is not None
+    pasa_o_sinc(canonico, "p) control: el token desconocido es canonico para leer_token (copia del producto)")
+    caminos = {"inexistente": registro(EMPRESA_INEXISTENTE, "p.inexistente@registro.test"),
+               "cuenta": registro(ident, ADMINS["A"].email),
+               "nuevo": registro(ident, "p.nuevo@registro.test")}
+    # Cada petición con el plazo propio del cliente: la verificación tiene
+    # que quedarse colgada, no fallar.
+    peticiones = [dict(peticion, plazo=PLAZO_CLIENTE_SIN_BD_MS / 1000)
+                  for peticion in (*caminos.values(), verificacion(desconocido))]
+    sin_bd = {}
+    try:
+        pausa = dc("pause", "postgres")
+        sin_bd = dict(zip([*caminos, "verificacion"], http(peticiones)))
+    finally:
+        # Siempre se reanuda, pase lo que pase en la prueba.
+        reanuda = dc("unpause", "postgres")
+    if reanuda.rc != 0:
+        # Fallo del entorno, no del producto: k) correría con PostgreSQL en
+        # pausa (S1 de seguridad).
+        raise Parada("no se pudo reanudar PostgreSQL (docker unpause)")
+    inicio = time.monotonic()
+    colgada = clasificar_colgada(sin_bd.get("verificacion", {})) == "colgada"
+    # Recuperación: la misma verificación da el 401 literal y un registro
+    # nuevo da 202 y su correo.
+    recuperacion = una(verificacion(desconocido))
+    nuevo = una(registro(ident, "p.recuperacion@registro.test"))
+    llega = len(esperar_correos("p.recuperacion@registro.test", 1)) == 1
+    recuperada = es(recuperacion, 401, CUERPO_401) and es(nuevo, 202, CUERPO_202) and llega
+    # Condición de fin (v3.1, §3.1, Q3): las tareas que se quedaron con una
+    # conexión terminan cuando quieran, así que el número de eventos no es
+    # fijo. Se espera al correo, a que no haya consultas activas de la API
+    # (leído como superusuario en el contenedor de postgres, no por la API) y
+    # a que el recuento de EVENTO registro_fallido no cambie en ESTABLE_FIN_S.
+    recuentos = []
+    fin = False
+    while not fin and time.monotonic() - inicio < PLAZO_FIN_SIN_BD_S:
+        correo = bool(correos_para("p.recuperacion@registro.test"))
+        activas = valor(SQL_ACTIVAS)
+        recuentos.append((time.monotonic() - inicio, log_de("api").count(TEXTO_EVENTO_REGISTRO_FALLIDO)))
+        fin = condicion_fin(correo, int(activas) if activas.isdigit() else -1, recuentos, ESTABLE_FIN_S)
+        if not fin:
+            time.sleep(1)
+    fin_s = time.monotonic() - inicio
+    detalle = sin_bd.get("verificacion", {}).get("error") or sin_bd.get("verificacion", {}).get("estado")
+    pasa_o_sinc(canonico and pausa.rc == 0 and reanuda.rc == 0 and colgada,
+                f"p) control: con PostgreSQL en pausa, la verificacion de un token desconocido no responde en "
+                f"{PLAZO_CLIENTE_SIN_BD_MS} ms ({detalle})")
+    # Control de recuperación (plan v3.1, §3.1, P1, paso 6): si no se cumple,
+    # SIN CONCLUSION, nunca FALLA.
+    pasa_o_sinc(recuperada, f"p) control: tras reanudar, la verificacion da el 401 literal y un registro nuevo da 202 "
+                            f"y su correo ({recuperacion.get('estado')}, {nuevo.get('estado')}, {llega})")
+    ms = {k: sin_bd.get(k, {}).get("ms") for k in caminos}
+    negativo(f"p) con PostgreSQL en pausa: inexistente, cuenta y nuevo dan el 202 literal en menos de "
+             f"{MAXIMO_SIN_BD_MS} ms ({[None if v is None else round(v) for v in ms.values()]})",
+             all(es(sin_bd.get(k, {}), 202, CUERPO_202) and (ms[k] or float("inf")) < MAXIMO_SIN_BD_MS
+                 for k in caminos),
+             control_ok and canonico and pausa.rc == 0 and reanuda.rc == 0 and colgada and recuperada)
+    pasa_o_sinc(fin, f"p) fin: correo de recuperacion, ninguna consulta activa de canario-api y EVENTO "
+                     f"registro_fallido estable {ESTABLE_FIN_S} s, en menos de {PLAZO_FIN_SIN_BD_S} s ({fin_s:.0f} s)")
+    publicar_medida("registro_p_sin_bd", {"inexistente": ms["inexistente"], "cuenta": ms["cuenta"],
+                                          "nuevo": ms["nuevo"], "fin_s": fin_s})
+
+
 def seccion_k():
     p("=== k) con PostgreSQL parado, el registro responde el mismo 202 al momento y el fallo queda en el log")
     # La última sección: deja PostgreSQL parado unos segundos y la API con
@@ -1759,7 +2430,7 @@ def seccion_q():
     antes_ok, ajeno, despues_ok = "q.antes@registro.test", "q.ajena@registro.test", "q.despues@registro.test"
     r = una(registro(ident, antes_ok))
     llega_antes = es(r, 202, CUERPO_202) and len(esperar_correos(antes_ok, 1)) == 1
-    pasa(llega_antes, "q) control: con la CA buena, el correo llega a Mailpit (verificado por TLS)")
+    pasa_o_sinc(llega_antes, "q) control: con la CA buena, el correo llega a Mailpit (verificado por TLS)")
     LOGS_CARTERO_PREVIOS.append(log_de("cartero"))
     recreado = montado = aparece = False
     log_ajena = ""
@@ -1772,6 +2443,8 @@ def seccion_q():
         montaje = montaje_ca("cartero") if recreado else []
         montado = len(montaje) == 1 and montaje[0][0].endswith("ca_ajena.pem")
         if recreado and montado:
+            # Envío condicional (CONDICIONALES).
+            CUPO_CONDICIONAL.add("seccion_q_ajeno")
             una(registro(ident, ajeno))
             aparece = esperar(lambda: TEXTO_CARTERO_CERTIFICADO in log_de("cartero"), 60)
             log_ajena = log_de("cartero")
@@ -1886,15 +2559,160 @@ def seccion_s():
 
 
 # ---------------------------------------------------------------------------
+# Cupo del limitador por sección (plan diez v3.3, §3.5; v3.4, §3.4; v3.5, §2)
+# ---------------------------------------------------------------------------
+def limite_registro():
+    """El límite de la regla registro, leído del literal de LIMITES_PRUEBA (no
+    se copia), o None."""
+    limite = re.search(r"(?:^|,)registro=([0-9]+)/3600(?:,|$)", LIMITES_PRUEBA)
+    return int(limite.group(1)) if limite else None
+
+
+def cupo_fijo(nombre):
+    return POR_P1 if nombre == "seccion_p" else POR_SECCION[nombre]
+
+
+def comprobar_cupo_previo():
+    """Precondición antes de la primera tanda de P2: lo gastado, más el
+    máximo de P2, más lo contado de las secciones que faltan y todos los
+    envíos condicionales posibles, cabe en el límite. Si no, PARADA antes de
+    medir: un 429 a mitad de d) mediría otra cosa."""
+    nombres = [s.__name__ for s in SECCIONES]
+    pendientes = nombres[nombres.index("seccion_d") + 1:]
+    previsto = (CUPO_REGISTRO["peticiones"] + MIRADAS[-1] * POR_MUESTRA + sum(cupo_fijo(s) for s in pendientes)
+                + sum(CONDICIONALES.values()))
+    limite = limite_registro()
+    p(f"   cupo previsto de la regla registro: {previsto} de {limite}")
+    if limite is None or previsto > limite:
+        raise Parada(f"el cupo previsto de la regla registro ({previsto}) no cabe en el limite ({limite})")
+    # Correo del cartero entre dos recreaciones: c) y d) antes de P2, y lo
+    # que queda tras r).
+    antes_p2 = CORREOS_POR_SECCION["seccion_c"] + CORREOS_POR_SECCION["seccion_d"]
+    tras_r = sum(CORREOS_POR_SECCION[s] for s in pendientes[pendientes.index("seccion_r") + 1:])
+    p(f"   correo previsto del cupo de registro: {antes_p2} antes de P2 y {tras_r} tras r)")
+    if max(antes_p2, tras_r) > CUPO_CORREO_REGISTRO:
+        raise Parada(f"el correo previsto ({antes_p2}, {tras_r}) no cabe en el cupo del cartero")
+
+
+def comprobar_cupo_final():
+    """En cada sección terminada, lo enviado de verdad a la regla registro es
+    lo contado a mano: su literal, más las muestras reales de P2 en d) y los
+    envíos condicionales que sí salieron. Un literal caducado no pasa en
+    silencio. Las secciones no terminadas no se comparan y se nombran."""
+    distintas = 0
+    for nombre, real in CUPO_POR_SECCION.items():
+        contado = cupo_fijo(nombre) + sum(CONDICIONALES[c] for c in CUPO_CONDICIONAL if c.startswith(nombre + "_"))
+        if nombre == "seccion_d":
+            contado += P2_MUESTRAS["muestras"] * POR_MUESTRA
+        if real != contado:
+            distintas += 1
+            pasa(False, f"registro: cupo de la seccion {nombre} real {real} distinto del contado {contado}")
+    if CUPO_POR_SECCION and not distintas:
+        pasa(True, f"registro: el cupo real de las {len(CUPO_POR_SECCION)} secciones terminadas es el contado "
+                   f"({CUPO_REGISTRO['peticiones']} peticiones)")
+    sin_terminar = [s.__name__ for s in SECCIONES if s.__name__ not in CUPO_POR_SECCION]
+    if sin_terminar:
+        p(f"   registro: secciones sin terminar, sin comparar su cupo: {sin_terminar}")
+
+
+# ---------------------------------------------------------------------------
+# Escalera local (plan diez v3.2, §3.7; v3.3, §1.2 y §3.8; v3.4, §1.2): solo
+# medida, no oráculo del CI. Con la pila levantada una vez y el mismo
+# CLIENTE_HTTP, el brazo menos su 422 con s = 2, s = 4 y s = 0 y el brazo de
+# C2a (el mismo cliente partido en i + 4). Lo esperado: s = 2, IC del 99 %
+# dentro de [1,5; 2,3] ms (por encima de 2,3, PARADA y causa; la cota no se
+# toca); s = 4, s = 0 y C2a, SIN CONCLUSION del control.
+# ---------------------------------------------------------------------------
+def medir_brazo(espera, cliente):
+    """IC del 99 % en µs del brazo con esa espera menos su 422, con
+    MUESTRAS_ESCALERA muestras pareadas en orden aleatorio, y las conexiones
+    con TCP_NODELAY (activas, total)."""
+    semilla = secrets.randbelow(10**7)
+    orden = random.Random(semilla)
+    p(f"   escalera: semilla {semilla}")
+    difs, nodelay = [], [0, 0]
+    for _ in range(MUESTRAS_ESCALERA // TANDA_MUESTRAS):
+        tanda = []
+        for _ in range(TANDA_MUESTRAS):
+            brazo = pt("POST", RUTA_REGLA_REGISTRO, {"empresa": EMPRESA_INEXISTENTE})
+            brazo["espera_cuerpo_ms"] = espera
+            muestra = [("espera", brazo), ("sin_bd", pt("POST", RUTA_REGLA_REGISTRO, {"empresa": EMPRESA_INEXISTENTE}))]
+            orden.shuffle(muestra)
+            tanda.append(muestra)
+        peticiones = [dict(peticion, pausa=PAUSA_TIEMPOS) for muestra in tanda for _, peticion in muestra]
+        res = http(peticiones, cliente)
+        nodelay[0] += sum(1 for r in res if r.get("nodelay") == 1)
+        nodelay[1] += sum(1 for r in res if "nodelay" in r)
+        for i, muestra in enumerate(tanda):
+            medidas = dict(zip([clave for clave, _ in muestra], res[i * 2:(i + 1) * 2]))
+            if all(es(r, 422, CUERPO_422) and "ms" in r for r in medidas.values()):
+                difs.append(round(medidas["espera"]["ms"] * 1000) - round(medidas["sin_bd"]["ms"] * 1000))
+    return intervalo_mediana_99(difs), len(difs), nodelay
+
+
+def escalera():
+    preparar()
+    parada = None
+    try:
+        local = autoprueba_brazo("escalera: autoprueba", [sys.executable, "-I"])
+        seccion_a()
+        imagen = autoprueba_brazo("escalera: autoprueba en la imagen de la API", python_imagen())
+        if not (local and imagen):
+            raise Parada("sin la autoprueba del brazo la escalera no mide")
+        if CLIENTE_HTTP.count(PARTIR_BRAZO) != 1:
+            raise Parada("no se encuentra el corte del brazo para reproducir el de C2a")
+        cliente_c2a = CLIENTE_HTTP.replace(PARTIR_BRAZO, PARTIR_C2A)
+        for etiqueta, espera, cliente in (("s = 2", 2.0, CLIENTE_HTTP), ("s = 4", 4.0, CLIENTE_HTTP),
+                                          ("s = 0", 0.0, CLIENTE_HTTP), ("C2a con s = 2", 2.0, cliente_c2a)):
+            ic, n, nodelay = medir_brazo(espera, cliente)
+            veredicto = veredicto_control(ic, SUELO_CONTROL_US, COTA_CONTROL_US)
+            texto = f"escalera {etiqueta}: brazo menos 422, IC 99 % {ic_en_ms(ic)} ms con {n} muestras"
+            pasa_o_sinc(nodelay[1] > 0 and nodelay[0] == nodelay[1],
+                        f"escalera {etiqueta}: TCP_NODELAY activo en {nodelay[0]} de {nodelay[1]} conexiones")
+            if etiqueta != "s = 2":
+                pasa(veredicto == "SIN CONCLUSION", f"{texto}: el control da SIN CONCLUSION")
+            elif ic is not None and ic[1] > PARADA_EFECTO_US:
+                p(f"PARADA: {texto}: el extremo superior pasa de 2.3 ms; se busca la causa y la cota no se toca")
+                estado["falla"] = True
+            else:
+                pasa(ic is not None and ic[0] >= SUELO_CONTROL_US, f"{texto}, dentro de [1.5, 2.3]")
+    except Parada as e:
+        parada = str(e)
+        p(f"PARADA: {parada}")
+    except Exception:  # noqa: BLE001 - error inesperado del propio test: se informa y se limpia
+        parada = "error inesperado en el test"
+        p("ERROR INESPERADO:")
+        p(f"   {traceback.format_exc()!r}")
+    finally:
+        dc("down", "-v", "--rmi", "local")
+        shutil.rmtree(TEMPORAL, ignore_errors=True)
+    if parada is not None:
+        estado["falla"] = True
+    terminar(SALIDA_ESCALERA)
+
+
+def autoprueba():
+    """La parte sin Docker de la batería (plan diez v3.3, §3.6): la
+    autoprueba del brazo con el python que la lanza. La usa verificar_ci.py
+    para medir los mutantes 297 y 298 sobre una copia mutada."""
+    ok = autoprueba_brazo("autoprueba", [sys.executable, "-I"])
+    canonico = leer_token(TOKEN_P) is not None
+    pasa_o_sinc(canonico, "autoprueba: el token desconocido de p) es canonico para leer_token")
+    ok = ok and canonico
+    p("RESULTADO GLOBAL: " + ("OK" if ok else "NO OK"))
+    return ok
+
+
+# ---------------------------------------------------------------------------
 # Arranque y cierre
 # ---------------------------------------------------------------------------
-def terminar():
+def terminar(salida=SALIDA):
     if estado["falla"] or estado["sin_conclusion"]:
         resultado = "NO OK (hay FALLA o SIN CONCLUSION)"
     else:
         resultado = "OK"
     p("RESULTADO GLOBAL: " + resultado)
-    SALIDA.write_text("\n".join(lineas_salida) + "\n", encoding="utf-8", newline="\n")
+    salida.write_text("\n".join(lineas_salida) + "\n", encoding="utf-8", newline="\n")
     sys.exit(0 if resultado == "OK" else 1)
 
 
@@ -1933,10 +2751,10 @@ def subred_ocupada():
     return None
 
 
-def main():
-    global ESTADO_GIT_ARRANQUE, TEMPORAL
-    ESTADO_GIT_ARRANQUE = estado_git()
-    # Precondiciones: si fallan, no se limpia nada (podrían ser recursos ajenos).
+def preparar():
+    """Precondiciones y ficheros auxiliares. Si fallan, no se limpia nada
+    (podrían ser recursos ajenos)."""
+    global TEMPORAL
     if ejecutar(["docker", "info", "--format", "{{.ServerVersion}}"]).rc != 0:
         p("PARADA: docker info falla")
         terminar_con_parada()
@@ -1958,17 +2776,33 @@ def main():
         p(f"   {r.err.strip()[:300]!r}")
         shutil.rmtree(TEMPORAL, ignore_errors=True)
         terminar_con_parada()
+
+
+# l va antes de i: necesita la API y PostgreSQL sanos (p y k, las últimas,
+# dejan el pool reconectando) y para Mailpit, que borra su buzón; i también lo
+# para (y el cartero) y no depende de correos anteriores. n, o y q (el correo
+# del cartero) van tras h y antes de l: q vuelve a crear el cartero (se pierde
+# su log, por eso LOGS_CARTERO_PREVIOS) y deja el cupo diario de correo en
+# cero, y l borra el buzon. r va justo detrás de d: vuelve a poner a 0 el cupo
+# de correo que P2 puede agotar. p va antes de k: congela PostgreSQL y espera a
+# que la API se recupere; k lo para y es la última.
+SECCIONES = (seccion_a, seccion_b, seccion_c, seccion_d, seccion_r, seccion_e, seccion_f, seccion_m, seccion_g, seccion_h,
+             seccion_n, seccion_o, seccion_q, seccion_l, seccion_i, seccion_j, seccion_p, seccion_k)
+
+
+def main():
+    global ESTADO_GIT_ARRANQUE
+    ESTADO_GIT_ARRANQUE = estado_git()
+    # La autoprueba del brazo en el python del runner, antes que nada (sin
+    # Docker); la de la imagen va en d). Si falla, P2 no se mide.
+    estado["brazo_local"] = autoprueba_brazo("autoprueba", [sys.executable, "-I"])
+    preparar()
     parada = None
     try:
-        # l va antes de i: necesita la API y PostgreSQL sanos (k, la última,
-        # deja el pool reconectando) y para Mailpit, que borra su buzón; i
-        # también lo para (y el cartero) y no depende de correos anteriores.
-        # n, o y q (el correo del cartero) van tras h y antes de l: q vuelve a
-        # crear el cartero (se pierde su log, por eso LOGS_CARTERO_PREVIOS) y
-        # deja el cupo diario de correo en cero, y l borra el buzon.
-        for seccion in (seccion_a, seccion_b, seccion_c, seccion_d, seccion_e, seccion_f, seccion_m, seccion_g, seccion_h,
-                        seccion_n, seccion_o, seccion_q, seccion_l, seccion_i, seccion_j, seccion_k):
+        for seccion in SECCIONES:
+            antes = CUPO_REGISTRO["peticiones"]
             seccion()
+            CUPO_POR_SECCION[seccion.__name__] = CUPO_REGISTRO["peticiones"] - antes
     except Parada as e:
         parada = str(e)
         p(f"PARADA: {parada}")
@@ -1979,10 +2813,9 @@ def main():
         p("ERROR INESPERADO:")
         p(f"   {traceback.format_exc()!r}")
     finally:
-        # El límite se lee del literal de LIMITES_PRUEBA, no se copia.
-        limite = re.search(r"(?:^|,)registro=([0-9]+)/3600(?:,|$)", LIMITES_PRUEBA)
-        publicar_medida("registro_cupo", {"peticiones": CUPO_REGISTRO["peticiones"],
-                                          "limite": int(limite.group(1)) if limite else None})
+        publicar_medida("registro_cupo", {"peticiones": CUPO_REGISTRO["peticiones"], "limite": limite_registro()})
+        # También con PARADA, para las secciones terminadas (v3.4, §3.4).
+        comprobar_cupo_final()
         if parada is not None:
             dc("down", "-v", "--rmi", "local")
         else:
@@ -1994,4 +2827,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["autoprueba"]:
+        sys.exit(0 if autoprueba() else 1)
+    elif sys.argv[1:] == ["escalera"]:
+        escalera()
+    else:
+        main()
