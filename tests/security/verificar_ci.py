@@ -13,8 +13,10 @@ verificar_escaneos.py, y la auditoría de dependencias: solo por
 ejecutar_ci.py, con C1 y en modo hostil, y literales_dependencias.py solo con
 constantes literales, y el plazo global de la auditoría con sus literales, y
 los jobs pip_audit y npm_audit con lo que llega a ejecutarse en ellos, y
-que ningún .py de app, tests o scripts lleva shebang).
-Después aplica 266 mutantes, cada
+que ningún .py de app, tests o scripts lleva shebang, y ruff.toml con
+exactamente sus claves y valores, sin otra configuración de ruff en app,
+tests o scripts ni exenciones de fichero en sus .py).
+Después aplica 269 mutantes, cada
 uno sobre una copia en memoria, y exige que salga
 su motivo literal entre los motivos (o entre los SIN CONCLUSION, en los
 mutantes de la firma y de los prefijos) (plan del CI, v3 §5.1 a v9, y oleada 1). Los de ejecución (MUTANTES_EJECUCION) se miden con
@@ -36,7 +38,8 @@ líneas publicables (plan C5.4 v2.1, §2 y §4): 262, K5a con pendiente(); 263,
 de ejecución, rompe la lista publicada exacta; 264 (los prefijos) y 265 (la
 firma de pendiente()) dan SIN CONCLUSION. 201 a 206 son los de la única
 invocación de ruff (plan C-ruff v2, §5; reutilizan los números de la
-oleada 1c) y 266, el de la regla de los shebang.
+oleada 1c) y 266, el de la regla de los shebang. 267 a 269, los de ruff.toml
+y las configuraciones anidadas (plan C-ruff v2.1, commit 3).
 Además, 6 casos de YAML fuera del subconjunto que se admite tienen que dar SIN
 CONCLUSION.
 
@@ -63,6 +66,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 RAIZ = pathlib.Path(__file__).resolve().parent.parent.parent
 
@@ -1429,6 +1433,80 @@ def _reglas_shebang(arbol, motivos):
             motivos.append(f"shebang en la linea 1: {ruta}")
 
 
+# Reglas (a), (b) y (c) del plan C-ruff v2, §5 (commit 3 de la v2.1): lo que
+# ruff analiza no depende solo de la invocación (_reglas_ruff), también de su
+# configuración. (a) ruff.toml, leído con tomllib, tiene exactamente las
+# claves y los valores de hoy, con su tipo: una clave de más (extend-exclude,
+# per-file-ignores, un ignore más largo...) abriría un hueco sin tocar la
+# invocación. Si falta o no se puede leer, también es motivo, nunca una
+# excepción. El literal es el oráculo: no se deriva del fichero.
+RUFF_TOML = "ruff.toml"
+RUFF_TOML_ESPERADO = {"target-version": "py312", "line-length": 120, "lint": {"ignore": ["EXE002"]}}
+# (b) Ruff busca su configuración por directorios: un ruff.toml, .ruff.toml o
+# pyproject.toml dentro de app, tests o scripts sustituiría al de la raíz para
+# los ficheros de debajo. Se compara el nombre exacto del fichero (el último
+# componente de la ruta), a cualquier profundidad, con los mismos prefijos
+# que la regla (d). En la raíz no hace falta: la invocación solo monta app,
+# tests, scripts y ruff.toml (_reglas_ruff y el mutante 206).
+NOMBRES_CONFIG_RUFF = ("ruff.toml", ".ruff.toml", "pyproject.toml")
+# (c) Una exención de fichero deja un .py entero sin analizar aunque esté en
+# RUTAS_RUFF. Atrapa, en cualquier línea de un .py de app, tests o scripts:
+# la almohadilla, la palabra ruff o flake8, los dos puntos (o el igual, que
+# flake8 también admite) y la palabra noqa, con o sin códigos detrás, con
+# cualquier espacio en blanco que no sea un salto de línea entre las piezas
+# (o ninguno) y sin distinguir mayúsculas. Es un superconjunto de lo que
+# reconocen ruff y flake8: también salta si la forma está dentro de una
+# cadena, un falso positivo aceptable (hoy no hay ninguno). El noqa de línea
+# normal (la almohadilla seguida de noqa y sus códigos, como el de PERF101)
+# no salta, porque entre la almohadilla y noqa tiene que estar ruff o
+# flake8. Las formas no se escriben aquí con su almohadilla porque este
+# fichero está en tests/: ruff las leería como una exención de verdad y la
+# regla saltaría sobre sí misma.
+PATRON_NOQA_FICHERO = re.compile(r"#[^\S\r\n]*(?:ruff|flake8)[^\S\r\n]*[:=][^\S\r\n]*noqa", re.IGNORECASE)
+
+
+def _igual_estricto(valor, esperado):
+    """Igualdad que exige también el mismo tipo en cada nivel: en Python
+    120.0 == 120 y True == 1, pero line-length = 120.0 no es el ruff.toml de
+    hoy."""
+    if type(valor) is not type(esperado):
+        return False
+    if isinstance(esperado, dict):
+        return valor.keys() == esperado.keys() and all(_igual_estricto(valor[k], esperado[k]) for k in esperado)
+    if isinstance(esperado, list):
+        return len(valor) == len(esperado) and all(
+            _igual_estricto(v, e) for v, e in zip(valor, esperado, strict=True))
+    return valor == esperado
+
+
+def _reglas_ruff_toml(arbol, motivos):
+    if RUFF_TOML not in arbol:
+        motivos.append("ruff.toml ausente")
+        return
+    try:
+        leido = tomllib.loads(arbol[RUFF_TOML].decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+        motivos.append("ruff.toml no se puede leer con tomllib")
+        return
+    if not _igual_estricto(leido, RUFF_TOML_ESPERADO):
+        motivos.append("ruff.toml distinto de RUFF_TOML_ESPERADO")
+
+
+def _reglas_ruff_anidado(arbol, motivos):
+    for ruta in sorted(arbol):
+        if ruta.startswith(PREFIJOS_SHEBANG) and ruta.rsplit("/", 1)[-1] in NOMBRES_CONFIG_RUFF:
+            motivos.append(f"configuracion de ruff anidada: {ruta}")
+
+
+def _reglas_noqa_fichero(arbol, motivos):
+    for ruta, contenido in sorted(arbol.items()):
+        if ruta.endswith(".py") and ruta.startswith(PREFIJOS_SHEBANG):
+            texto = contenido.decode("utf-8", "replace")
+            for encontrado in PATRON_NOQA_FICHERO.finditer(texto):
+                linea = texto.count("\n", 0, encontrado.start()) + 1
+                motivos.append(f"noqa de fichero en la linea {linea}: {ruta}")
+
+
 def _reglas_codigo(arbol, motivos, sin_conclusion):
     # 65: el mecanismo para desactivar C1 no existe en ningún fichero.
     for ruta, contenido in sorted(arbol.items()):
@@ -1920,6 +1998,9 @@ def revisar(arbol):
     _reglas_timeout_auditoria(motivos)
     _reglas_auditoria(arbol, motivos)
     _reglas_shebang(arbol, motivos)
+    _reglas_ruff_toml(arbol, motivos)
+    _reglas_ruff_anidado(arbol, motivos)
+    _reglas_noqa_fichero(arbol, motivos)
     return motivos, sin_conclusion
 
 
@@ -2306,7 +2387,8 @@ GOOGLE_REAL = "tests/security/verificar_google_real.py"
 REGISTRO = "tests/security/verificar_registro.py"
 PERSONAL = "tests/security/verificar_personal.py"
 MODOS = "tests/security/modos_montaje.py"
-# El fichero del mutante 266 (regla (d)): tenía shebang hasta bc7651e.
+# El fichero de los mutantes 266 (regla (d)), que tenía shebang hasta
+# bc7651e, y 269 (regla (c)).
 B1_CAUSA_P6 = "tests/produccion/b1_causa_p6.py"
 DOCKERFILE = "Dockerfile"
 PROXY_DOCKERFILE = "proxy/Dockerfile"
@@ -2933,6 +3015,23 @@ MUTANTES = [
                      '#!/usr/bin/env python3\n'
                      '"""B1 del bloque 1: causa de las 2 aceptadas (404) ambiguas de A en P6.\n'),
      "shebang en la linea 1: tests/produccion/b1_causa_p6.py"),
+    # Plan C-ruff v2.1, commit 3, reglas (a), (b) y (c) del §5 de la v2.
+    # Estáticos y fuera de MUTANTES_K5: cada uno depende solo del control
+    # general, y en concreto del control positivo de su propia regla sobre
+    # los ficheros reales (que no dan ningún motivo de esa regla). 267, regla
+    # (a): una exclusión en ruff.toml, el hueco que la invocación ya no
+    # admite; 268, regla (b): un ruff.toml anidado en tests/estres, que ruff
+    # usaría para esa carpeta en vez del de la raíz; 269, regla (c): la
+    # exención de fichero de ruff en la línea 1 de b1_causa_p6.py ("\x23" es
+    # la almohadilla, escrita así para que la forma no aparezca literal en
+    # este fichero, que también revisan la regla (c) y ruff).
+    (267, en_fichero(RUFF_TOML, "line-length = 120\n", 'line-length = 120\nextend-exclude = ["tests/estres"]\n'),
+     "ruff.toml distinto de RUFF_TOML_ESPERADO"),
+    (268, nuevo_fichero("tests/estres/ruff.toml", b'[lint]\nignore = ["ALL"]\n'),
+     "configuracion de ruff anidada: tests/estres/ruff.toml"),
+    (269, en_fichero(B1_CAUSA_P6, '"""B1 del bloque 1: causa de las 2 aceptadas (404) ambiguas de A en P6.\n',
+                     '\x23 ruff: noqa\n"""B1 del bloque 1: causa de las 2 aceptadas (404) ambiguas de A en P6.\n'),
+     "noqa de fichero en la linea 1: tests/produccion/b1_causa_p6.py"),
 ]
 # Los mutantes cuyo motivo esperado sale como SIN CONCLUSION, no como motivo.
 MUTANTES_SIN_CONCLUSION = {93, 264, 265}
@@ -3157,8 +3256,8 @@ def bateria(arbol):
         for motivo in sin_conclusion:
             p(f"SIN CONCLUSION control: {motivo}")
     numeros = [n for n, _, _ in MUTANTES]
-    if numeros != list(range(1, 267)):
-        p(f"FALLA la lista de mutantes no es 1-266: {numeros}")
+    if numeros != list(range(1, 270)):
+        p(f"FALLA la lista de mutantes no es 1-269: {numeros}")
         mal = True
     control_k5 = control_k5_estatico(arbol) and control_k5_ejecucion(arbol)
     if not control_k5:
