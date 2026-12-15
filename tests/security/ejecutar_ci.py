@@ -720,6 +720,73 @@ def evaluar_vigilancia(muestras, mapa, mapa_final, cobertura, hueco_maximo_us):
     return "PASA", datos
 
 
+# spa (plan diez v3.4, §5.1; v3.5, §3 y §4 Q5; v3.6, commit 4, C2d): la red
+# /v1/ en reposo antes de una marca y la ventana de una navegación. Copias de
+# referencia, como las de n): las prueba la autoprueba de este fichero y
+# verificar_ci.py exige que las de verificar_spa.py sean iguales por AST. El
+# script del navegador lleva la de verificar_spa.py (inspect.getsource), así
+# que el reposo que espera es el de esta misma función.
+def peticiones_abiertas(eventos):
+    """Las peticiones a /v1/ de eventos que aún no tienen su cierre, como
+    [método, ruta], en orden. Lista vacía: la red /v1/ está en reposo. Cada
+    evento lleva en "id" la identidad del objeto Request de Playwright, que
+    es el mismo en "request", en response.request y en "requestfailed": así
+    se empareja cada petición con su cierre sin confundir dos GET iguales.
+    Cierran una petición su respuesta y también su fallo (requestfailed): sin
+    él, una petición abortada no se cerraría nunca y el reposo vencería sin
+    motivo. Un evento sin id no se puede emparejar y cuenta como abierto: un
+    fallo visible, nunca un reposo supuesto."""
+    cerradas = {e.get("id") for e in eventos if e.get("tipo") in ("respuesta", "fallo")}
+    return [[e.get("metodo"), e.get("ruta")] for e in eventos
+            if e.get("tipo") == "peticion" and str(e.get("ruta")).startswith("/v1/")
+            and (e.get("id") is None or e.get("id") not in cerradas)]
+
+
+def ventana_navegacion(eventos, esperados):
+    """El oráculo de la ventana de una navegación (plan diez v3.4, §5.1): los
+    eventos /v1/ entre la marca de antes de navegar y la marca del clic son
+    exactamente las parejas de esperados, una por cada (método, ruta,
+    estado), ni una más ni una menos, en cualquier orden. Una pareja es la
+    petición y su cierre con el mismo id; si el cierre es un fallo, su estado
+    es "fallo".
+    SIN CONCLUSION (la ventana no se puede juzgar): un evento mal formado, o
+    una petición de la ventana sin su cierre, porque entonces la marca del
+    clic se tomó sin la red en reposo y la respuesta puede caer en el oráculo
+    de esa marca. FALLA: cualquier otro desajuste, también un cierre cuya
+    petición salió antes de la marca de antes de navegar (un evento de más,
+    la carrera de l) del run 49232412255), o un cierre de más del mismo id.
+    Un "fallo_cuerpo" (requestfailed de una petición que ya tuvo respuesta,
+    QA M1) se ignora siempre, como en api_desde: no es una petición nueva y
+    su estado ya lo dio la respuesta. Se mira el tipo exacto y después de
+    emparejar respuesta y fallo, así que un "fallo" corriente nunca se
+    ignora. Devuelve (veredicto, parejas vistas en orden)."""
+    if any(not isinstance(e, dict) or any(e.get(c) is None for c in ("tipo", "metodo", "ruta", "id"))
+           for e in eventos):
+        return "SIN CONCLUSION", []
+    api = [e for e in eventos if str(e["ruta"]).startswith("/v1/")]
+    if peticiones_abiertas(api):
+        return "SIN CONCLUSION", []
+    pendientes, vistas, de_mas = {}, [], 0
+    for e in api:
+        if e["tipo"] == "peticion" and e["id"] not in pendientes:
+            pendientes[e["id"]] = e
+        elif e["tipo"] in ("respuesta", "fallo") and e["id"] in pendientes:
+            peticion = pendientes.pop(e["id"])
+            cierre = e.get("estado") if e["tipo"] == "respuesta" else "fallo"
+            vistas.append([peticion["metodo"], peticion["ruta"], cierre])
+        elif e["tipo"] == "fallo_cuerpo":
+            continue
+        else:
+            de_mas += 1
+    # Una petición que sigue pendiente aquí tuvo su cierre antes que ella (ya
+    # contado como evento de más): un desajuste, no una red sin reposo.
+    if de_mas or pendientes:
+        return "FALLA", vistas
+    if sorted(map(tuple, vistas), key=repr) != sorted(map(tuple, esperados), key=repr):
+        return "FALLA", vistas
+    return "PASA", vistas
+
+
 def medida_cerrada(linea):
     """La línea MEDIDA entera casa con PATRON_MEDIDA. fullmatch y no match:
     con match bastaría un comienzo válido y detrás podría ir cualquier
@@ -1647,6 +1714,69 @@ def autoprueba():
              control_vigilancia, "vigilancia n: un ctid distinto al final da SIN CONCLUSION")
     negativo(vigilancia_n(sana, cobertura=(True, False)) == "SIN CONCLUSION", control_vigilancia,
              "vigilancia n: una cobertura incompleta da SIN CONCLUSION")
+    # spa: la ventana de una navegación y la red en reposo (plan diez v3.4,
+    # §5.1; v3.5, §3; v3.6, commit 4), con eventos sintéticos de la forma de
+    # los de vigilar() en verificar_spa.py. Rutas, estados e ids escritos aquí
+    # a mano; cada caso rompe una sola cosa de la pareja del control.
+    lista, cuentas = "/v1/personal/solicitudes", "/v1/personal/usuarios"
+
+    def evento_spa(tipo, identidad, ruta_api=lista, estado=200):
+        evento = {"tipo": tipo, "metodo": "GET", "ruta": ruta_api, "t": 0.0, "pagina": "admin", "id": identidad}
+        if tipo == "respuesta":
+            evento["estado"] = estado
+        return evento
+
+    pareja = [evento_spa("peticion", 1), evento_spa("respuesta", 1)]
+    control_ventana = ventana_navegacion(pareja, [("GET", lista, 200)]) == ("PASA", [["GET", lista, 200]])
+    caso(control_ventana, "spa ventana: la pareja GET 200 de la lista da PASA")
+    negativo(ventana_navegacion(pareja + [evento_spa("peticion", 2, cuentas), evento_spa("respuesta", 2, cuentas)],
+                                [("GET", lista, 200)])[0] == "FALLA", control_ventana,
+             "spa ventana: un GET de mas en la navegacion da FALLA")
+    negativo(ventana_navegacion(pareja + [evento_spa("peticion", 2, cuentas)], [("GET", lista, 200)])[0]
+             == "SIN CONCLUSION", control_ventana,
+             "spa ventana: una peticion sin respuesta antes de la marca da SIN CONCLUSION")
+    # La carrera de l) (run 49232412255): la respuesta llega a la ventana y
+    # su petición salió antes.
+    negativo(ventana_navegacion(pareja[1:], [("GET", lista, 200)])[0] == "FALLA", control_ventana,
+             "spa ventana: una respuesta cuya peticion salio antes de la ventana da FALLA")
+    negativo(ventana_navegacion([], [("GET", lista, 200)])[0] == "FALLA", control_ventana,
+             "spa ventana: sin la pareja esperada da FALLA")
+    negativo(ventana_navegacion([evento_spa("peticion", 1), evento_spa("respuesta", 1, estado=500)],
+                                [("GET", lista, 200)])[0] == "FALLA", control_ventana,
+             "spa ventana: la lista con 500 en vez de 200 da FALLA")
+    negativo(ventana_navegacion([{k: v for k, v in e.items() if k != "id"} for e in pareja],
+                                [("GET", lista, 200)])[0] == "SIN CONCLUSION", control_ventana,
+             "spa ventana: un evento sin id da SIN CONCLUSION")
+    # Dos GET iguales con las respuestas cruzadas: la identidad las empareja.
+    cruzadas = [evento_spa("peticion", 1), evento_spa("peticion", 2), evento_spa("respuesta", 2),
+                evento_spa("respuesta", 1)]
+    negativo(ventana_navegacion(cruzadas, [("GET", lista, 200)] * 2)[0] == "PASA", control_ventana,
+             "spa ventana: dos GET iguales con las respuestas cruzadas se emparejan por id")
+    control_reposo = peticiones_abiertas([evento_spa("peticion", 1)]) == [["GET", lista]]
+    caso(control_reposo, "spa reposo: una peticion sin cierre sigue abierta")
+    con_fallo = [evento_spa("peticion", 1), evento_spa("fallo", 1)]
+    negativo(peticiones_abiertas(con_fallo) == [] and ventana_navegacion(con_fallo, [("GET", lista, "fallo")])
+             == ("PASA", [["GET", lista, "fallo"]]), control_reposo and control_ventana,
+             "spa ventana: una peticion con requestfailed cierra su pareja")
+    negativo(peticiones_abiertas([evento_spa("peticion", 1, "/assets/x.js")]) == [], control_reposo,
+             "spa reposo: una peticion fuera de /v1/ no cuenta")
+    # Segunda y tercera vuelta de C2d (QA M1 y caso 8): un "fallo_cuerpo" (el
+    # cuerpo abortado de una petición ya respondida) se ignora siempre; un
+    # "fallo" corriente nunca: cierra su pareja con el estado "fallo", y tras
+    # una respuesta del mismo id es un evento de más. Y con esperados vacíos,
+    # un evento da FALLA.
+    negativo(ventana_navegacion(pareja + [evento_spa("fallo_cuerpo", 1)], [("GET", lista, 200)])
+             == ("PASA", [["GET", lista, 200]]), control_ventana,
+             "spa ventana: el cuerpo abortado de una peticion ya respondida no es un evento de mas")
+    negativo(ventana_navegacion([evento_spa("fallo_cuerpo", 1)], []) == ("PASA", []), control_ventana,
+             "spa ventana: un fallo_cuerpo sin su respuesta en la ventana se ignora")
+    negativo(ventana_navegacion([evento_spa("peticion", 1), evento_spa("fallo", 1)], [("GET", lista, 200)])[0]
+             == "FALLA", control_ventana,
+             "spa ventana: un fallo de una peticion sin respuesta cierra su pareja como fallo y da FALLA")
+    negativo(ventana_navegacion(pareja + [evento_spa("fallo", 1)], [("GET", lista, 200)])[0] == "FALLA",
+             control_ventana, "spa ventana: una respuesta y un fallo del mismo id dan FALLA")
+    negativo(ventana_navegacion(pareja, [])[0] == "FALLA", control_ventana,
+             "spa ventana: con esperados vacios, un evento en la ventana da FALLA")
 
     # -- Detector exacto, con secretos sintéticos de la autoprueba ---------
     with tempfile.TemporaryDirectory() as temporal:

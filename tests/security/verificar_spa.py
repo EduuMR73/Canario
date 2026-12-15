@@ -1163,6 +1163,226 @@ with sync_playwright() as pw:
 print(json.dumps(res, ensure_ascii=False))
 '''
 
+# C2d (plan diez v3.4, §5.1; v3.5, §3 y §4 Q5; v3.6, commit 4): la red /v1/
+# en reposo antes de una marca y la ventana de una navegación. Copias
+# literales de las de tests/security/ejecutar_ci.py, que las prueba su
+# autoprueba; verificar_ci.py exige que sean iguales por AST. Van aquí, en
+# el host, para que el script del navegador lleve esta misma
+# peticiones_abiertas (inspect.getsource) y el host juzgue la ventana con
+# ventana_navegacion.
+def peticiones_abiertas(eventos):
+    """Las peticiones a /v1/ de eventos que aún no tienen su cierre, como
+    [método, ruta], en orden. Lista vacía: la red /v1/ está en reposo. Cada
+    evento lleva en "id" la identidad del objeto Request de Playwright, que
+    es el mismo en "request", en response.request y en "requestfailed": así
+    se empareja cada petición con su cierre sin confundir dos GET iguales.
+    Cierran una petición su respuesta y también su fallo (requestfailed): sin
+    él, una petición abortada no se cerraría nunca y el reposo vencería sin
+    motivo. Un evento sin id no se puede emparejar y cuenta como abierto: un
+    fallo visible, nunca un reposo supuesto."""
+    cerradas = {e.get("id") for e in eventos if e.get("tipo") in ("respuesta", "fallo")}
+    return [[e.get("metodo"), e.get("ruta")] for e in eventos
+            if e.get("tipo") == "peticion" and str(e.get("ruta")).startswith("/v1/")
+            and (e.get("id") is None or e.get("id") not in cerradas)]
+
+
+def ventana_navegacion(eventos, esperados):
+    """El oráculo de la ventana de una navegación (plan diez v3.4, §5.1): los
+    eventos /v1/ entre la marca de antes de navegar y la marca del clic son
+    exactamente las parejas de esperados, una por cada (método, ruta,
+    estado), ni una más ni una menos, en cualquier orden. Una pareja es la
+    petición y su cierre con el mismo id; si el cierre es un fallo, su estado
+    es "fallo".
+    SIN CONCLUSION (la ventana no se puede juzgar): un evento mal formado, o
+    una petición de la ventana sin su cierre, porque entonces la marca del
+    clic se tomó sin la red en reposo y la respuesta puede caer en el oráculo
+    de esa marca. FALLA: cualquier otro desajuste, también un cierre cuya
+    petición salió antes de la marca de antes de navegar (un evento de más,
+    la carrera de l) del run 49232412255), o un cierre de más del mismo id.
+    Un "fallo_cuerpo" (requestfailed de una petición que ya tuvo respuesta,
+    QA M1) se ignora siempre, como en api_desde: no es una petición nueva y
+    su estado ya lo dio la respuesta. Se mira el tipo exacto y después de
+    emparejar respuesta y fallo, así que un "fallo" corriente nunca se
+    ignora. Devuelve (veredicto, parejas vistas en orden)."""
+    if any(not isinstance(e, dict) or any(e.get(c) is None for c in ("tipo", "metodo", "ruta", "id"))
+           for e in eventos):
+        return "SIN CONCLUSION", []
+    api = [e for e in eventos if str(e["ruta"]).startswith("/v1/")]
+    if peticiones_abiertas(api):
+        return "SIN CONCLUSION", []
+    pendientes, vistas, de_mas = {}, [], 0
+    for e in api:
+        if e["tipo"] == "peticion" and e["id"] not in pendientes:
+            pendientes[e["id"]] = e
+        elif e["tipo"] in ("respuesta", "fallo") and e["id"] in pendientes:
+            peticion = pendientes.pop(e["id"])
+            cierre = e.get("estado") if e["tipo"] == "respuesta" else "fallo"
+            vistas.append([peticion["metodo"], peticion["ruta"], cierre])
+        elif e["tipo"] == "fallo_cuerpo":
+            continue
+        else:
+            de_mas += 1
+    # Una petición que sigue pendiente aquí tuvo su cierre antes que ella (ya
+    # contado como evento de más): un desajuste, no una red sin reposo.
+    if de_mas or pendientes:
+        return "FALLA", vistas
+    if sorted(map(tuple, vistas), key=repr) != sorted(map(tuple, esperados), key=repr):
+        return "FALLA", vistas
+    return "PASA", vistas
+
+
+# C2d (plan diez v3.3, §5.1, Q7; v3.4, §5.1): el inventario de las 33 marcas
+# de los scripts del navegador, una fila por cada "marca = await
+# marca_antes(...)", en el orden del fichero. Todas esperan a la red /v1/ en
+# reposo. "navegacion" es la llamada (como la escribe ast.unparse) que la
+# precede desde la marca anterior, o None si no la precede ninguna (o la que
+# hay es la ventana medida por el oráculo de la marca anterior). Para las que
+# la tienen, "esperados" es el conjunto exacto de (método, ruta, estado) de la
+# API entre la marca de antes de navegar (marca_antes("<marca>_nav")) y la
+# del clic, sacado de spa/src (las referencias van en cada fila), y "linea"
+# el texto de su oráculo. "{d2}" lo sustituye el host por el id de la
+# denuncia D2. [S] marca lo que no se pudo confirmar leyendo el código: lo
+# confirma el ensayo local con spa. verificar_ci.py comprueba que el
+# inventario casa con las marcas y que cada navegación va después de su
+# marca_antes.
+INVENTARIO_MARCAS = (
+    # i) El recorrido del personal (NAVEGADOR_SESION, pasos).
+    # Tras el clic de "Activar la cuenta" (POST, sin cambiar de ruta).
+    {"marca": "login_fallido", "script": "NAVEGADOR_SESION", "funcion": "pasos", "navegacion": None},
+    # Tras el login fallido (POST); su /entrar es la ventana de login_fallido.
+    {"marca": "codigo_corto", "script": "NAVEGADOR_SESION", "funcion": "pasos", "navegacion": None},
+    # Su /entrar es la ventana medida por codigo_corto (CARGA_ENTRAR). Marca
+    # sin oráculo (Seguridad 3 de la segunda vuelta): solo la lee
+    # marca_del_fallo si el recorrido se corta antes de la renovación;
+    # verificar_ci.py la exime, con su motivo, de la regla de en_reposo.
+    {"marca": "login_correcto", "script": "NAVEGADOR_SESION", "funcion": "pasos", "navegacion": None,
+     "oraculo": None},
+    # /entrar carga la lista (acceso/entrar/entrar.ts:181), el login da 201
+    # (el mismo 201 que j) por la API) y /inicio pide /yo por el guard
+    # (nucleo/permisos.ts:60, nucleo/sesion.ts:31-33). [S] que no salga nada más.
+    {"marca": "renovacion", "script": "NAVEGADOR_SESION", "funcion": "pasos",
+     "navegacion": "entrar(pagina, contrasena, await codigo_libre(secreto))",
+     "esperados": (("GET", "/v1/personal/externo/proveedores", 200), ("POST", "/v1/personal/sesiones", 201),
+                   ("GET", "/v1/personal/yo", 200)),
+     "linea": "i) entrar con el codigo bueno pide solo la lista de proveedores, el login (201) y /yo (200)"},
+    # La segunda pestaña carga la SPA entera: el guard pide /yo una vez. [S]
+    # que sea 200 y no un 401 con renovación (el acceso aún vale).
+    {"marca": "pestanas", "script": "NAVEGADOR_SESION", "funcion": "pasos",
+     "navegacion": "pagina_b.goto(ORIGEN + '/inicio')", "esperados": (("GET", "/v1/personal/yo", 200),),
+     "linea": "i) abrir /inicio en la segunda pestana pide solo /yo (GET 200)"},
+    # Tras dos fetch de /yo ya resueltos; las recargas son la ventana de pestanas.
+    {"marca": "cierre", "script": "NAVEGADOR_SESION", "funcion": "pasos", "navegacion": None},
+    # j) La verificación del registro (NAVEGADOR_VERIFICACION, pasos).
+    # /registro/verificacion no pasa por el guard (app.routes.ts:43) y solo
+    # envía al pulsar (acceso/verificacion/verificacion.ts:66-72).
+    {"marca": "antes_del_boton", "script": "NAVEGADOR_VERIFICACION", "funcion": "pasos",
+     "navegacion": "pagina.goto(enlace)", "esperados": (),
+     "linea": "j) cargar el enlace de verificacion no pide nada a la API"},
+    # l) Las pantallas por rol (NAVEGADOR_ROLES, pasos_roles).
+    # La lista se pide en el constructor (solicitudes/solicitudes.ts:161-167,
+    # nucleo/api-cuentas.ts:73); /yo ya está cargado (nucleo/sesion.ts:31-33).
+    {"marca": "sin_rol", "script": "NAVEGADOR_ROLES", "funcion": "pasos_roles",
+     "navegacion": "ir_por_menu(admin, 'Solicitudes')", "esperados": (("GET", "/v1/personal/solicitudes", 200),),
+     "linea": "l) abrir Solicitudes pide solo la lista (GET 200)"},
+    # Tras clics que no envían nada (lo mide codigo_malo_ok: una sola petición).
+    {"marca": "aprobar_malo", "script": "NAVEGADOR_ROLES", "funcion": "pasos_roles", "navegacion": None},
+    # Tras el 401 de la aprobación (POST; sin recarga: solicitudes.ts:267-273).
+    {"marca": "aprobada", "script": "NAVEGADOR_ROLES", "funcion": "pasos_roles", "navegacion": None},
+    # La lista se pide en el constructor (cuentas/cuentas.ts:228-234,
+    # nucleo/api-cuentas.ts:52).
+    {"marca": "invitar_malo", "script": "NAVEGADOR_ROLES", "funcion": "pasos_roles",
+     "navegacion": "ir_por_menu(admin, 'Cuentas')", "esperados": (("GET", "/v1/personal/usuarios", 200),),
+     "linea": "l) abrir Cuentas pide solo la lista (GET 200)"},
+    # Tras anular (DELETE y la recarga de la lista en la misma devolución,
+    # cuentas.ts:329-335, que ya ha salido cuando se pinta el aviso) y abrir
+    # la confirmación de la baja, que no envía nada.
+    {"marca": "baja_malo", "script": "NAVEGADOR_ROLES", "funcion": "pasos_roles", "navegacion": None},
+    # Mi cuenta y su sección de contraseña no piden nada (cuenta/cuenta.ts,
+    # cuenta/contrasena.ts: solo el POST al enviar) y /yo ya está cargado.
+    {"marca": "contrasena_mal", "script": "NAVEGADOR_ROLES", "funcion": "pasos_roles",
+     "navegacion": "ir_por_menu(instructora, 'Mi cuenta')", "esperados": (),
+     "linea": "l) abrir Mi cuenta no pide nada a la API"},
+    # m) Las denuncias (NAVEGADOR_DENUNCIAS, pasos_denuncias).
+    # El admin pide la lista y las cuentas (denuncias/denuncias.ts:206-216 y
+    # 316-318); la consulta no cuenta en la ruta (ruta() la quita).
+    {"marca": "asignar", "script": "NAVEGADOR_DENUNCIAS", "funcion": "pasos_denuncias",
+     "navegacion": "ir_por_menu(admin, 'Denuncias')",
+     "esperados": (("GET", "/v1/personal/denuncias", 200), ("GET", "/v1/personal/usuarios", 200)),
+     "linea": "m) abrir Denuncias como admin pide solo la lista y las cuentas (GET 200)"},
+    # El instructor no es admin: solo la lista (denuncias.ts:206-209).
+    {"marca": "cspt", "script": "NAVEGADOR_DENUNCIAS", "funcion": "pasos_denuncias",
+     "navegacion": "ir_por_menu(instructor, 'Denuncias')", "esperados": (("GET", "/v1/personal/denuncias", 200),),
+     "linea": "m) abrir Denuncias como instructor pide solo la lista (GET 200)"},
+    # Su navegación (la ruta cspt) es la ventana medida por cspt.
+    {"marca": "directa", "script": "NAVEGADOR_DENUNCIAS", "funcion": "pasos_denuncias", "navegacion": None},
+    # Tras el fetch de la auditoría ya resuelto; la lectura del expediente la
+    # mide marca_abrir (fuera de las 33: abrir_lecturas).
+    {"marca": "mensaje", "script": "NAVEGADOR_DENUNCIAS", "funcion": "pasos_denuncias", "navegacion": None},
+    # Tras el POST del mensaje, que no vuelve a leer.
+    {"marca": "estado_1", "script": "NAVEGADOR_DENUNCIAS", "funcion": "pasos_denuncias", "navegacion": None},
+    # Tras el POST del estado, que no vuelve a leer.
+    {"marca": "cierre_sin_mensaje", "script": "NAVEGADOR_DENUNCIAS", "funcion": "pasos_denuncias",
+     "navegacion": None},
+    # Tras un clic que no envía (falta el mensaje final).
+    {"marca": "cierre_final", "script": "NAVEGADOR_DENUNCIAS", "funcion": "pasos_denuncias", "navegacion": None},
+    # El admin ya está en /denuncias (desde asignar, que mide la carga del
+    # listado): un ir_por_menu a la misma URL no recarga (provideRouter sin
+    # onSameUrlNavigation, app.config.ts:10). La navegación es el enlace a D2,
+    # que no pide nada (denuncias/expediente.ts:157-171), y "Abrir el
+    # expediente", que lo lee (expediente.ts:178). "Declarar no veraz" solo
+    # abre la confirmación (expediente.ts:232).
+    {"marca": "no_veraz", "script": "NAVEGADOR_DENUNCIAS", "funcion": "pasos_denuncias",
+     "navegacion": "admin.get_by_role('link', name='Ir a la denuncia ' + D2, exact=True).click()",
+     "esperados": (("GET", "/v1/personal/denuncias/{d2}", 200),),
+     "linea": "m) abrir la denuncia propia del admin y su expediente pide solo el expediente (GET 200)"},
+    # o) Los botones (NAVEGADOR_BOTONES, posts_al_pulsar): una fila y tres
+    # llamadas. /entrar carga la lista (entrar.ts:181; CARGA_ENTRAR de i). [S]
+    # que la página del mutante de la guarda la pida igual.
+    {"marca": "posts_al_pulsar", "script": "NAVEGADOR_BOTONES", "funcion": "posts_al_pulsar",
+     "navegacion": "login_fallido(pagina)", "esperados": (("GET", "/v1/personal/externo/proveedores", 200),),
+     "linea": "o) cargar /entrar pide solo la lista de proveedores (GET 200)",
+     "vueltas": ("un_clic", "doble_clic", "doble_clic_mutante")},
+    # s) La inactividad (NAVEGADOR_INACTIVIDAD, pasos_inactividad).
+    # La pestaña b carga la SPA entera: el guard pide /yo. [S] que sea 200.
+    {"marca": "renovaciones_solas", "script": "NAVEGADOR_INACTIVIDAD", "funcion": "pasos_inactividad",
+     "navegacion": "abrir(b, '/inicio')", "esperados": (("GET", "/v1/personal/yo", 200),),
+     "linea": "s) abrir /inicio en la segunda pestana pide solo /yo (GET 200)"},
+    # Tras adelantar el reloj, sin navegación.
+    {"marca": "seguir", "script": "NAVEGADOR_INACTIVIDAD", "funcion": "pasos_inactividad", "navegacion": None},
+    # Tras "Seguir conectado" (POST de la renovación).
+    {"marca": "vencida", "script": "NAVEGADOR_INACTIVIDAD", "funcion": "pasos_inactividad", "navegacion": None},
+    # r) El acceso con Google (NAVEGADOR_EXTERNO, pasos_externo).
+    # Página nueva: su /entrar es la ventana de su propio oráculo.
+    {"marca": "proveedores_real", "script": "NAVEGADOR_EXTERNO", "funcion": "pasos_externo", "navegacion": None},
+    # /entrar/codigo no pasa por el guard (app.routes.ts:41) y solo envía al
+    # pulsar (acceso/codigo/codigo.ts:63).
+    {"marca": "codigo", "script": "NAVEGADOR_EXTERNO", "funcion": "pasos_externo",
+     "navegacion": "real.goto(ORIGEN + '/entrar/codigo')", "esperados": (),
+     "linea": "r) cargar /entrar/codigo no pide nada a la API"},
+    # Carga entera: el guard pide /yo y la sección la lista (cuenta/vinculos.ts:140).
+    {"marca": "pendiente", "script": "NAVEGADOR_EXTERNO", "funcion": "pasos_externo",
+     "navegacion": "abrir(admin, '/cuenta/externas')",
+     "esperados": (("GET", "/v1/personal/yo", 200), ("GET", "/v1/personal/externo/proveedores", 200)),
+     "linea": "r) abrir /cuenta/externas pide solo /yo y la lista de proveedores (GET 200)"},
+    # Su navegación (?vinculo=pendiente) es la ventana medida por pendiente.
+    {"marca": "recarga", "script": "NAVEGADOR_EXTERNO", "funcion": "pasos_externo", "navegacion": None},
+    # Igual que pendiente, con la lista simulada en 503 (simular: route.fulfill
+    # da su respuesta, como ve el control de caida_entrar).
+    {"marca": "caida_entrar", "script": "NAVEGADOR_EXTERNO", "funcion": "pasos_externo",
+     "navegacion": "abrir(admin, '/cuenta/externas')",
+     "esperados": (("GET", "/v1/personal/yo", 200), ("GET", "/v1/personal/externo/proveedores", 503)),
+     "linea": "r) con la lista simulada en 503, abrir /cuenta/externas pide solo /yo (200) y la lista (503)"},
+    # /entrar con la lista simulada con Google.
+    {"marca": "sin_empresa", "script": "NAVEGADOR_EXTERNO", "funcion": "pasos_externo",
+     "navegacion": "sim.goto(ORIGEN + '/entrar')", "esperados": (("GET", "/v1/personal/externo/proveedores", 200),),
+     "linea": "r) cargar /entrar con Google simulado pide solo la lista de proveedores (GET 200)"},
+    # Tras un clic que no envía (falta la empresa).
+    {"marca": "con_empresa", "script": "NAVEGADOR_EXTERNO", "funcion": "pasos_externo", "navegacion": None},
+    # Tras el 409 simulado del inicio (POST).
+    {"marca": "ajena", "script": "NAVEGADOR_EXTERNO", "funcion": "pasos_externo", "navegacion": None},
+)
+
+
 # Parte común de los scripts de i) y j): TOTP propio de la batería (RFC 6238
 # sobre RFC 4226, independiente de app/cripto.py), el registro de peticiones y
 # de mensajes de cada página, y las cookies sin su valor. Asíncrono: i) tiene
@@ -1215,18 +1435,53 @@ def ruta(url):
     return url.removeprefix(ORIGEN).split("?")[0]
 
 
+# C2d (plan diez v3.4, §5.1): cada evento lleva en "id" el id() del objeto
+# Request de Playwright, que es el mismo en "request", en response.request y
+# en "requestfailed" (playwright/_impl/_connection.py, from_channel: un objeto
+# por guid). Los objetos se guardan aquí mientras dura el script: uno liberado
+# podría dejar su id() a otro, y una petición se emparejaría con un cierre
+# ajeno.
+peticiones_vivas = []
+# QA M1 (segunda vuelta de C2d): los id de las peticiones que ya tienen su
+# respuesta. Un requestfailed de una de ellas (cabeceras recibidas, cuerpo
+# abortado) no es una petición nueva ni un cierre: se anota como
+# "fallo_cuerpo" (ver api_desde y ventana_navegacion).
+respondidas = set()
+
+
+def anotar_evento(tipo, peticion, nombre, **extra):
+    peticiones_vivas.append(peticion)
+    eventos.append({"tipo": tipo, "metodo": peticion.method, "ruta": ruta(peticion.url), **extra,
+                    "t": time.monotonic(), "pagina": nombre, "id": id(peticion)})
+
+
 def vigilar(pagina, nombre):
     pagina.on("console", lambda m: consola.append(f"{nombre} {m.type}: {m.text}"))
     pagina.on("pageerror", lambda e: errores.append(f"{nombre}: {e}"))
-    pagina.on("request", lambda r: eventos.append(
-        {"tipo": "peticion", "metodo": r.method, "ruta": ruta(r.url), "t": time.monotonic(), "pagina": nombre}))
-    pagina.on("response", lambda r: eventos.append(
-        {"tipo": "respuesta", "metodo": r.request.method, "ruta": ruta(r.url), "estado": r.status,
-         "t": time.monotonic(), "pagina": nombre}))
+    pagina.on("request", lambda r: anotar_evento("peticion", r, nombre))
+
+    def al_responder(respuesta):
+        respondidas.add(id(respuesta.request))
+        anotar_evento("respuesta", respuesta.request, nombre, estado=respuesta.status)
+
+    pagina.on("response", al_responder)
+    # C2d (plan diez v3.5, §3): una petición que falla (abortada, sin red, una
+    # ruta con abort) no tiene respuesta. Su requestfailed la cierra: sin él
+    # quedaría abierta para siempre y el reposo vencería sin motivo. Si ya
+    # tenía respuesta, es "fallo_cuerpo" (QA M1).
+    pagina.on("requestfailed",
+              lambda r: anotar_evento("fallo_cuerpo" if id(r) in respondidas else "fallo", r, nombre))
 
 
 def api_desde(marca):
-    return [e for e in eventos[marca:] if e["ruta"].startswith("/v1/")]
+    # QA M1: sin "fallo_cuerpo". vigilar solo lo anota para una petición cuya
+    # respuesta ya se anotó: no es nada que la página envíe. Toda petición
+    # enviada después de la marca tiene su evento "peticion", que sigue aquí,
+    # así que ningún oráculo "nada después de la marca" se afloja; y el estado
+    # ya lo dio su "respuesta". Sin esto, el cuerpo abortado de algo anterior
+    # daría una FALLA falsa en sin_rol_api, cspt_api y los demás "== []".
+    # El evento se queda en eventos (lo ve diagnostico_corte).
+    return [e for e in eventos[marca:] if e["ruta"].startswith("/v1/") and e["tipo"] != "fallo_cuerpo"]
 
 
 async def cookies(contexto):
@@ -1257,6 +1512,56 @@ async def ejecutar(spki, pasos):
         res["consola"], res["errores"] = consola, errores
         await navegador.close()
     print(json.dumps(res, ensure_ascii=False))
+
+
+''' + inspect.getsource(peticiones_abiertas) + r'''
+
+# C2d (plan diez v3.3, §5.1; v3.4, §5.1; v3.5, §3): cuánto se espera, como
+# mucho, a que la red /v1/ quede en reposo antes de una marca o a que llegue
+# la respuesta de una navegación. Literal: si vence, el host da SIN
+# CONCLUSION de los oráculos de esa marca, nunca un PASA.
+PLAZO_REPOSO_S = 10
+
+
+async def marca_antes(nombre, vuelta=None):
+    # La marca de un oráculo, tomada con la red /v1/ en reposo: toda petición
+    # anotada tiene ya su respuesta o su fallo (peticiones_abiertas). Sin
+    # reposo, la respuesta de algo anterior puede caer después de la marca y
+    # el oráculo la cuenta como suya (la carrera de l) del run 49232412255).
+    # Solo mira /v1/, como api_desde. Las peticiones que siguen abiertas al
+    # vencer el plazo quedan en res["reposo"] con la clave de la marca, y el
+    # host da SIN CONCLUSION de sus oráculos (lista vacía: en reposo). Entre
+    # la última comprobación y len(eventos) no hay ningún await: ningún
+    # evento puede colarse entre las dos.
+    clave = nombre if vuelta is None else f"{nombre}/{vuelta}"
+    limite = time.monotonic() + PLAZO_REPOSO_S
+    abiertas = peticiones_abiertas(eventos)
+    while abiertas and time.monotonic() < limite:
+        await asyncio.sleep(0.05)
+        abiertas = peticiones_abiertas(eventos)
+    res.setdefault("reposo", {})[clave] = abiertas
+    return len(eventos)
+
+
+async def esperar_respuestas(marca_nav, rutas):
+    # La pareja de una navegación: espera, como mucho PLAZO_REPOSO_S, a que
+    # cada ruta tenga su respuesta (o su fallo) desde marca_nav. Un GET que la
+    # página lanza después de pintar su h1 no se ve en el reposo, porque aún
+    # no ha salido; esto lo espera. Si no llega, no se para aquí: la ventana
+    # de esa marca da FALLA (le falta la pareja) en el host.
+    limite = time.monotonic() + PLAZO_REPOSO_S
+    while time.monotonic() < limite:
+        cerradas = {e["ruta"] for e in eventos[marca_nav:] if e["tipo"] in ("respuesta", "fallo")}
+        if all(r in cerradas for r in rutas):
+            return
+        await asyncio.sleep(0.05)
+
+
+def guardar_ventana(nombre, marca_nav, marca, vuelta=None):
+    # Los eventos /v1/ entre la marca de antes de navegar y la del clic, para
+    # que el host los juzgue con ventana_navegacion y el inventario.
+    clave = nombre if vuelta is None else f"{nombre}/{vuelta}"
+    res.setdefault("ventanas", {})[clave] = [e for e in eventos[marca_nav:marca] if e["ruta"].startswith("/v1/")]
 '''
 
 # i) El recorrido del personal. Recibe el SPKI, el identificador de la
@@ -1361,7 +1666,7 @@ async def pasos(contexto):
     # Login fallido: una sola petición y ninguna renovación, también con la
     # contraseña a la vista (el botón no envía nada). Al enviar, el campo
     # vuelve a ser de contraseña.
-    marca = len(eventos)
+    marca = await marca_antes("login_fallido")
     await entrar(pagina, contrasena + "-mal", "000000", mostrar=True)
     alerta = pagina.get_by_role("alert")
     await alerta.wait_for()
@@ -1373,15 +1678,18 @@ async def pasos(contexto):
     res["error_tarjeta"] = await pagina.evaluate(ERROR_TARJETA, None)
     res["error_tarjeta_mutante"] = await pagina.evaluate(ERROR_TARJETA, MUTANTE_ERROR_TARJETA)
     # Un código de 5 cifras: el pattern lo para antes de enviarlo.
-    marca = len(eventos)
+    marca = await marca_antes("codigo_corto")
     await entrar(pagina, contrasena + "-mal", "12345")
     await asyncio.sleep(1)
     res["codigo_corto"] = {"api": api_desde(marca), "patron": await pagina.evaluate(
         "() => document.querySelector('#entrar-codigo').validity.patternMismatch")}
 
-    # Login correcto.
-    marca = len(eventos)
+    # Login correcto. La navegación a /inicio precede a la marca de la
+    # renovación: su ventana es la del inventario (C2d).
+    marca = await marca_antes("login_correcto")
+    marca_nav = await marca_antes("renovacion_nav")
     await entrar(pagina, contrasena, await codigo_libre(secreto))
+    await esperar_respuestas(marca_nav, ["/v1/personal/yo"])
     res["inicio"] = await en_inicio(pagina)
     res["foco_inicio"] = await foco(pagina)
     res["document_cookie"] = await pagina.evaluate("document.cookie")
@@ -1390,7 +1698,8 @@ async def pasos(contexto):
 
     # Acceso caducado (sin su cookie): /yo da 401, se renueva y se repite.
     await contexto.clear_cookies(name=ACCESO)
-    marca = len(eventos)
+    marca = await marca_antes("renovacion")
+    guardar_ventana("renovacion", marca_nav, marca)
     await pagina.reload()
     res["inicio_renovado"] = await en_inicio(pagina)
     res["renovacion"] = api_desde(marca)
@@ -1400,7 +1709,9 @@ async def pasos(contexto):
     # renueva.
     pagina_b = await contexto.new_page()
     vigilar(pagina_b, "B")
+    marca_nav = await marca_antes("pestanas_nav")
     await pagina_b.goto(ORIGEN + "/inicio")
+    await esperar_respuestas(marca_nav, ["/v1/personal/yo"])
     await en_inicio(pagina_b)
     await contexto.clear_cookies(name=ACCESO)
 
@@ -1409,7 +1720,8 @@ async def pasos(contexto):
         await peticion_retenida.continue_()
 
     await contexto.route("**" + RENOVACION, lenta)
-    marca = len(eventos)
+    marca = await marca_antes("pestanas")
+    guardar_ventana("pestanas", marca_nav, marca)
     await asyncio.gather(pagina.reload(), pagina_b.reload())
     await asyncio.gather(en_inicio(pagina), en_inicio(pagina_b))
     await contexto.unroute("**" + RENOVACION, lenta)
@@ -1418,7 +1730,7 @@ async def pasos(contexto):
     await pagina_b.close()
 
     # Cerrar la sesión.
-    marca = len(eventos)
+    marca = await marca_antes("cierre")
     await pagina.get_by_role("button", name="Cerrar la sesión", exact=True).click()
     await pagina.wait_for_url(ORIGEN + "/entrar")
     res["cookies_cierre"] = await cookies(contexto)
@@ -1462,14 +1774,17 @@ spki, enlace = sys.argv[1:3]
 async def pasos(contexto):
     pagina = await contexto.new_page()
     vigilar(pagina, "A")
+    marca_nav = await marca_antes("antes_del_boton_nav")
     await pagina.goto(enlace)
+    await esperar_respuestas(marca_nav, [])
     await pagina.wait_for_selector("main h1")
     res["url"] = pagina.url
     res["fragmento"] = await pagina.evaluate("location.hash")
     res["token_en_pagina"] = await pagina.evaluate(
         "document.documentElement.outerHTML.includes(" + json.dumps(enlace.split("#", 1)[1]) + ")")
     res["almacen"] = await almacenamiento(pagina)
-    marca = len(eventos)
+    marca = await marca_antes("antes_del_boton")
+    guardar_ventana("antes_del_boton", marca_nav, marca)
     await asyncio.sleep(1)
     res["api_antes_del_boton"] = api_desde(marca)
     # Pulido 2a: [el botón, uno type="button" sin la clase puesto en la
@@ -1787,8 +2102,14 @@ async def pasos_roles(navegador):
     res["menu_admin"] = await menu(admin)
 
     # Solicitudes: sin rol no se envía nada; con rol, se aprueba.
+    # C2d (plan diez v3.3, §5.1): la lista llega después del h1. La marca de
+    # antes de navegar, la pareja del GET y la ventana del inventario; y la
+    # marca del clic, con la red en reposo.
+    marca_nav = await marca_antes("sin_rol_nav")
     res["h1_solicitudes"] = await ir_por_menu(admin, "Solicitudes")
-    marca = len(eventos)
+    await esperar_respuestas(marca_nav, ["/v1/personal/solicitudes"])
+    marca = await marca_antes("sin_rol")
+    guardar_ventana("sin_rol", marca_nav, marca)
     await admin.get_by_role("button", name="Aprobar a " + email_registro, exact=True).click()
     res["sin_rol"] = await admin.get_by_role("alert").inner_text()
     await asyncio.sleep(1)
@@ -1802,7 +2123,7 @@ async def pasos_roles(navegador):
     # aprueba (TEXTO_APROBADA dice Auditor).
     await admin.get_by_label("Rol para " + email_registro).select_option("instructor")
     # Con un código que no vale: la confirmación sigue abierta.
-    marca = len(eventos)
+    marca = await marca_antes("aprobar_malo")
     await admin.locator("#solicitudes-codigo").fill(codigo_malo(secreto_admin))
     await admin.get_by_role("button", name="Confirmar la aprobación", exact=True).click()
     res["aprobar_malo"] = await esperar_texto(admin, "#solicitudes-codigo-error")
@@ -1813,7 +2134,7 @@ async def pasos_roles(navegador):
     res["aprobar_malo_ruta"] = ruta(admin.url)
     res["aprobar_malo_abierta"] = await admin.get_by_role("button", name="Confirmar la aprobación",
                                                           exact=True).count()
-    marca = len(eventos)
+    marca = await marca_antes("aprobada")
     await admin.locator("#solicitudes-codigo").fill(await codigo_de(secreto_admin))
     await admin.get_by_role("button", name="Confirmar la aprobación", exact=True).click()
     res["aprobada"] = await esperar_texto(admin, "#solicitudes-hecho")
@@ -1822,12 +2143,15 @@ async def pasos_roles(navegador):
     res["aprobada_token"] = "/activacion#" in await html(admin)
 
     # Cuentas: dos invitaciones con su enlace a la vista.
+    marca_nav = await marca_antes("invitar_malo_nav")
     res["h1_cuentas"] = await ir_por_menu(admin, "Cuentas")
+    await esperar_respuestas(marca_nav, [USUARIOS])
     # Con un código que no vale: el email y el rol se quedan.
     await admin.get_by_label("Email").fill(email_instructora)
     await admin.get_by_label("Rol", exact=True).select_option("instructor")
     await admin.locator("#cuentas-invitar-codigo").fill(codigo_malo(secreto_admin))
-    marca = len(eventos)
+    marca = await marca_antes("invitar_malo")
+    guardar_ventana("invitar_malo", marca_nav, marca)
     await admin.get_by_role("button", name="Invitar", exact=True).click()
     res["invitar_malo"] = await esperar_texto(admin, "#cuentas-invitar-codigo-error")
     await asyncio.sleep(1)
@@ -1936,7 +2260,7 @@ async def pasos_roles(navegador):
     res["foco_confirmar"] = await foco_id(admin)
     # Con un código que no vale: la confirmación sigue abierta y el auditor,
     # dentro (auditor_inicio_despues lo dice tras la baja buena).
-    marca = len(eventos)
+    marca = await marca_antes("baja_malo")
     await admin.locator("#cuentas-codigo").fill(codigo_malo(secreto_admin))
     await admin.get_by_role("button", name="Confirmar la baja", exact=True).click()
     res["baja_malo"] = await esperar_texto(admin, "#cuentas-codigo-error")
@@ -1958,12 +2282,15 @@ async def pasos_roles(navegador):
     res["auditor_inicio_despues"] = await abrir(auditor, "/inicio")
 
     # Instructora: cambiar la contraseña, primero con la actual mal.
+    marca_nav = await marca_antes("contrasena_mal_nav")
     await ir_por_menu(instructora, "Mi cuenta")
+    await esperar_respuestas(marca_nav, [])
     await instructora.get_by_label("Contraseña actual").fill(contrasena + "-mal")
     await instructora.get_by_label("Contraseña nueva", exact=True).fill(contrasena + "-2")
     await instructora.get_by_label("Repita la contraseña nueva").fill(contrasena + "-2")
     await instructora.get_by_label(CODIGO).fill("000000")
-    marca = len(eventos)
+    marca = await marca_antes("contrasena_mal")
+    guardar_ventana("contrasena_mal", marca_nav, marca)
     await instructora.get_by_role("button", name="Cambiar la contraseña", exact=True).click()
     res["contrasena_mal"] = await instructora.get_by_role("alert").inner_text()
     await asyncio.sleep(1)
@@ -2062,12 +2389,15 @@ async def pasos_denuncias(navegador):
     res["menu_instructor"] = await menu(instructor)
 
     # Admin: el listado entero; sin enlace a las que no tiene asignadas.
+    marca_nav = await marca_antes("asignar_nav")
     res["h1_listado"] = await ir_por_menu(admin, "Denuncias")
+    await esperar_respuestas(marca_nav, ["/v1/personal/denuncias", "/v1/personal/usuarios"])
     await admin.get_by_role("row").filter(has_text=D2).wait_for()
     res["filas_admin"] = sorted(await admin.locator("tbody th[scope=row]").all_inner_texts())
     res["enlaces_admin_antes"] = [await enlaces_a(admin, D1), await enlaces_a(admin, D2)]
     await admin.get_by_label("Asignar la denuncia " + D1 + " a", exact=True).select_option(label=email_instructor)
-    marca = len(eventos)
+    marca = await marca_antes("asignar")
+    guardar_ventana("asignar", marca_nav, marca)
     await admin.get_by_role("button", name="Asignar la denuncia " + D1, exact=True).click()
     res["asignada_d1"] = await esperar_texto(admin, "#denuncias-hecho")
     await admin.get_by_role("row").filter(has_text=D1).filter(has_text=email_instructor).wait_for()
@@ -2080,20 +2410,23 @@ async def pasos_denuncias(navegador):
     res["enlaces_admin_despues"] = [await enlaces_a(admin, D1), await enlaces_a(admin, D2)]
 
     # Instructor: solo la suya.
+    marca_nav = await marca_antes("cspt_nav")
     res["h1_listado_instructor"] = await ir_por_menu(instructor, "Denuncias")
+    await esperar_respuestas(marca_nav, ["/v1/personal/denuncias"])
     await instructor.get_by_role("link", name="Ir a la denuncia " + D1, exact=True).wait_for()
     res["filas_instructor"] = await instructor.locator("tbody th[scope=row]").all_inner_texts()
 
     # Un id que no es un uuid: "no encontrada" sin pedir nada a la API
     # (control: con el uuid, la página de la denuncia).
-    marca = len(eventos)
+    marca = await marca_antes("cspt")
+    guardar_ventana("cspt", marca_nav, marca)
     res["cspt"] = await abrir(instructor, "/denuncias/..%2Fusuarios")
     res["cspt_api"] = [e for e in api_desde(marca)
                        if e["ruta"].startswith(("/v1/personal/usuarios", "/v1/personal/denuncias"))]
 
     # Carga directa: la página no lee nada (control: el botón, una lectura y
     # una fila de auditoría).
-    marca = len(eventos)
+    marca = await marca_antes("directa")
     res["directa"] = await abrir(instructor, "/denuncias/" + D1)
     res["directa_boton"] = await instructor.get_by_role("button", name="Abrir el expediente", exact=True).count()
     res["directa_lecturas"] = lecturas_d1(marca)
@@ -2111,7 +2444,7 @@ async def pasos_denuncias(navegador):
 
     # Un mensaje: se añade sin volver a leer.
     await instructor.get_by_label("Mensaje para el denunciante", exact=True).fill(datos["texto_personal"])
-    marca = len(eventos)
+    marca = await marca_antes("mensaje")
     await instructor.get_by_role("button", name="Enviar el mensaje", exact=True).click()
     res["mensaje_hecho"] = await esperar_texto(instructor, "#expediente-hecho")
     await asyncio.sleep(1)
@@ -2121,7 +2454,7 @@ async def pasos_denuncias(navegador):
     # Estados: en instrucción, y cerrar sin mensaje final (no envía nada) y
     # con él.
     await instructor.get_by_label("Estado nuevo", exact=True).select_option("en_instruccion")
-    marca = len(eventos)
+    marca = await marca_antes("estado_1")
     await instructor.get_by_role("button", name="Cambiar el estado", exact=True).click()
     res["estado_1"] = await esperar_otro(instructor, "#expediente-hecho", res["mensaje_hecho"])
     await asyncio.sleep(1)
@@ -2129,13 +2462,13 @@ async def pasos_denuncias(navegador):
     res["estado_visto_1"] = await instructor.inner_text("#expediente-estado")
     await instructor.get_by_label("Estado nuevo", exact=True).select_option("resuelta")
     await instructor.get_by_label("Mensaje final para el denunciante", exact=True).wait_for()
-    marca = len(eventos)
+    marca = await marca_antes("cierre_sin_mensaje")
     await instructor.get_by_role("button", name="Cambiar el estado", exact=True).click()
     await asyncio.sleep(1)
     res["cierre_sin_mensaje_api"] = api_desde(marca)
     res["cierre_sin_mensaje_falta"] = await instructor.locator("#expediente-final").evaluate("e => e.validity.valueMissing")
     await instructor.get_by_label("Mensaje final para el denunciante", exact=True).fill(datos["texto_final"])
-    marca = len(eventos)
+    marca = await marca_antes("cierre_final")
     await instructor.get_by_role("button", name="Cambiar el estado", exact=True).click()
     res["cierre"] = await esperar_otro(instructor, "#expediente-hecho", res["estado_1"])
     await asyncio.sleep(1)
@@ -2145,16 +2478,23 @@ async def pasos_denuncias(navegador):
     res["formularios_tras_cierre"] = await instructor.locator("main textarea, #expediente-destino").count()
     res["lecturas_tras_acciones"] = lecturas_d1(marca_abrir)
 
-    # Admin: la suya se abre, tiene "no veraz" y pide confirmación.
-    await ir_por_menu(admin, "Denuncias")
+    # Admin: la suya se abre, tiene "no veraz" y pide confirmación. El admin
+    # sigue en /denuncias desde la asignación: un ir_por_menu a la misma URL
+    # no recarga nada (provideRouter sin onSameUrlNavigation,
+    # spa/src/app/app.config.ts:10). La navegación de esta marca es el enlace
+    # a D2, que no pide nada (denuncias/expediente.ts:157-171), y "Abrir el
+    # expediente", que lo lee (expediente.ts:178).
+    marca_nav = await marca_antes("no_veraz_nav")
     await admin.get_by_role("link", name="Ir a la denuncia " + D2, exact=True).click()
     await admin.get_by_role("button", name="Abrir el expediente", exact=True).wait_for()
     await abrir_expediente(admin)
+    await esperar_respuestas(marca_nav, ["/v1/personal/denuncias/" + D2])
     res["no_veraz_admin"] = await admin.get_by_role("button", name="Declarar no veraz", exact=True).count()
     await admin.get_by_role("button", name="Declarar no veraz", exact=True).click()
     await admin.get_by_role("button", name="Declarar no veraz", exact=True).wait_for(state="detached")
     res["foco_no_veraz"] = await foco(admin)
-    marca = len(eventos)
+    marca = await marca_antes("no_veraz")
+    guardar_ventana("no_veraz", marca_nav, marca)
     await admin.get_by_role("button", name="Confirmar: declarar no veraz", exact=True).click()
     res["no_veraz_hecho"] = await esperar_texto(admin, "#expediente-hecho")
     res["no_veraz_api"] = api_desde(marca)
@@ -2403,11 +2743,14 @@ async def foco_tras_enter(pagina):
     return {"antes": antes, "despues": await pagina.evaluate(ACTIVO), "alerta": await alerta.inner_text()}
 
 
-async def posts_al_pulsar(pagina, veces):
+async def posts_al_pulsar(pagina, veces, vuelta):
     # Los POST /sesiones que salen al pulsar "Entrar" una vez o con un doble
-    # clic.
+    # clic. vuelta distingue las tres llamadas en el reposo y la ventana.
+    marca_nav = await marca_antes("posts_al_pulsar_nav", vuelta)
     boton = await login_fallido(pagina)
-    marca = len(eventos)
+    await esperar_respuestas(marca_nav, [PROVEEDORES])
+    marca = await marca_antes("posts_al_pulsar", vuelta)
+    guardar_ventana("posts_al_pulsar", marca_nav, marca, vuelta)
     if veces == 2:
         await boton.dblclick()
     else:
@@ -2422,8 +2765,8 @@ async def pasos_botones(navegador):
     # El login con la SPA real.
     visita = await pagina_nueva(navegador, "visita")
     res["foco_real"] = await foco_tras_enter(visita)
-    res["un_clic"] = await posts_al_pulsar(visita, 1)
-    res["doble_clic"] = await posts_al_pulsar(visita, 2)
+    res["un_clic"] = await posts_al_pulsar(visita, 1, "un_clic")
+    res["doble_clic"] = await posts_al_pulsar(visita, 2, "doble_clic")
 
     # "Cargar más" con el teclado hasta el final, como admin, que ve todas.
     admin = await pagina_nueva(navegador, "admin")
@@ -2462,7 +2805,7 @@ async def pasos_botones(navegador):
     res["foco_mutante"] = await foco_tras_enter(pagina_foco)
     pagina_guarda = await pagina_nueva(navegador, "mutante_guarda")
     await con_mutante(pagina_guarda, MUTANTE_GUARDA)
-    res["doble_clic_mutante"] = await posts_al_pulsar(pagina_guarda, 2)
+    res["doble_clic_mutante"] = await posts_al_pulsar(pagina_guarda, 2, "doble_clic_mutante")
 
     # Control de la consola: una conexión a otro origen sí deja su violación.
     await admin.evaluate("fetch('https://ejemplo.invalid/').catch(() => null)")
@@ -2976,10 +3319,13 @@ async def pasos_inactividad(navegador):
     vigilar(b, "b")
     paginas["b"] = b
     await entrar(a, email_admin, contrasena_admin, secreto_admin)
+    marca_nav = await marca_antes("renovaciones_solas_nav")
     res["inicio_b"] = await abrir(b, "/inicio")
+    await esperar_respuestas(marca_nav, ["/v1/personal/yo"])
 
     # 12:50 sin peticiones: aún no hay aviso. 13:05: en las dos pestañas.
-    marca = len(eventos)
+    marca = await marca_antes("renovaciones_solas")
+    guardar_ventana("renovaciones_solas", marca_nav, marca)
     await contexto.clock.fast_forward(770000)
     await asyncio.sleep(1)
     res["antes"] = [await abierto(a), await abierto(b)]
@@ -2992,14 +3338,14 @@ async def pasos_inactividad(navegador):
     res["renovaciones_solas"] = contar(marca, "POST", RENOVACION)
 
     # "Seguir conectado" en a: una renovación, y el aviso se va de las dos.
-    marca = len(eventos)
+    marca = await marca_antes("seguir")
     await a.get_by_role("button", name="Seguir conectado", exact=True).click()
     res["tras_seguir"] = [await esperar_abierto(a, False), await esperar_abierto(b, False)]
     res["renovaciones_seguir"] = contar(marca, "POST", RENOVACION)
     res["rutas_tras_seguir"] = [ruta(a.url), ruta(b.url)]
 
     # Pasados los 15 minutos desde esa renovación: las dos a /entrar.
-    marca = len(eventos)
+    marca = await marca_antes("vencida")
     await contexto.clock.fast_forward(901000)
     res["vencida_a"] = await aviso_entrar(a)
     res["vencida_b"] = await aviso_entrar(b)
@@ -3088,7 +3434,7 @@ async def pasos_externo(navegador):
     # 1. La pila real: los secretos de Google llevan su marcador
     # (scripts/generar_secretos.py) y la API no anuncia ningún proveedor.
     real = await pagina_nueva(navegador, "real")
-    marca = len(eventos)
+    marca = await marca_antes("proveedores_real")
     await real.goto(ORIGEN + "/entrar")
     await h1(real)
     await real.wait_for_load_state("networkidle")
@@ -3106,9 +3452,12 @@ async def pasos_externo(navegador):
         res["url_" + clave] = await real.evaluate(URL)
 
     # /entrar/codigo sin ticket: el 401 uniforme.
+    marca_nav = await marca_antes("codigo_nav")
     await real.goto(ORIGEN + "/entrar/codigo")
+    await esperar_respuestas(marca_nav, [])
     await h1(real)
-    marca = len(eventos)
+    marca = await marca_antes("codigo")
+    guardar_ventana("codigo", marca_nav, marca)
     async with real.expect_response(lambda r: ruta(r.url) == SESION_EXTERNA) as info:
         await real.get_by_label(CODIGO).fill("000000")
         await real.get_by_role("button", name="Entrar", exact=True).click()
@@ -3123,10 +3472,13 @@ async def pasos_externo(navegador):
     # Mi cuenta sin proveedores, y la vuelta de un vínculo sin ticket.
     admin = await pagina_nueva(navegador, "admin")
     await entrar(admin, email_admin, contrasena_admin, secreto_admin)
+    marca_nav = await marca_antes("pendiente_nav")
     await abrir(admin, "/cuenta/externas")
+    await esperar_respuestas(marca_nav, ["/v1/personal/yo", PROVEEDORES])
     res["cuenta_avisos_real"] = await admin.locator("app-vinculos .aviso").all_inner_texts()
     res["cuenta_formularios_real"] = await admin.locator("app-vinculos form").count()
-    marca = len(eventos)
+    marca = await marca_antes("pendiente")
+    guardar_ventana("pendiente", marca_nav, marca)
     await admin.goto(ORIGEN + "/cuenta/externas?vinculo=pendiente")
     await h1(admin)
     res["pendiente_real"] = await resultado_vinculo(admin)
@@ -3134,7 +3486,7 @@ async def pasos_externo(navegador):
     await admin.wait_for_load_state("networkidle")
     res["pendiente_api"] = respuestas_api(marca)
     # Recargar con la URL ya limpia no repite el POST.
-    marca = len(eventos)
+    marca = await marca_antes("recarga")
     await admin.reload()
     await h1(admin)
     await admin.wait_for_load_state("networkidle")
@@ -3144,7 +3496,9 @@ async def pasos_externo(navegador):
     # (el cuerpo es el que da con el broker parado). /entrar no pinta botón
     # ni error; Mi cuenta enseña el error sin role=alert.
     await simular(admin, PROVEEDORES, 503, {"detalle": NO_DISPONIBLE})
+    marca_nav = await marca_antes("caida_entrar_nav")
     await abrir(admin, "/cuenta/externas")
+    await esperar_respuestas(marca_nav, ["/v1/personal/yo", PROVEEDORES])
     lista = admin.locator("#vinculos-lista")
     await lista.wait_for()
     res["caida_cuenta"] = [(await lista.inner_text()).strip(), await lista.get_attribute("role"),
@@ -3152,7 +3506,8 @@ async def pasos_externo(navegador):
                            await admin.locator("app-vinculos form").count()]
     caida = await pagina_nueva(navegador, "caida")
     await simular(caida, PROVEEDORES, 503, {"detalle": NO_DISPONIBLE})
-    marca = len(eventos)
+    marca = await marca_antes("caida_entrar")
+    guardar_ventana("caida_entrar", marca_nav, marca)
     await caida.goto(ORIGEN + "/entrar")
     await h1(caida)
     await caida.wait_for_load_state("networkidle")
@@ -3172,7 +3527,9 @@ async def pasos_externo(navegador):
     # /entrar con Google anunciado.
     sim = await pagina_nueva(navegador, "simulada")
     await simular(sim, PROVEEDORES, 200, {"proveedores": ["google"]})
+    marca_nav = await marca_antes("sin_empresa_nav")
     await sim.goto(ORIGEN + "/entrar")
+    await esperar_respuestas(marca_nav, [PROVEEDORES])
     await h1(sim)
     boton = sim.get_by_role("button", name="Iniciar sesión con Google")
     await boton.wait_for()
@@ -3180,7 +3537,8 @@ async def pasos_externo(navegador):
     res["g_oculta"] = await sim.evaluate(
         "document.querySelector('main button.externo svg')?.getAttribute('aria-hidden') ?? null")
     # Sin empresa: el aviso nativo del campo y ninguna petición.
-    marca = len(eventos)
+    marca = await marca_antes("sin_empresa")
+    guardar_ventana("sin_empresa", marca_nav, marca)
     await boton.click()
     await asyncio.sleep(0.5)
     res["sin_empresa_api"] = peticiones_api(marca)
@@ -3188,14 +3546,14 @@ async def pasos_externo(navegador):
     # Con empresa y sin dispositivo de confianza: el 409.
     await simular(sim, INICIO, 409, {"detalle": SIN_DISPOSITIVO})
     await sim.get_by_label("Empresa").fill(identificador)
-    marca = len(eventos)
+    marca = await marca_antes("con_empresa")
     await boton.click()
     await sim.get_by_role("alert").wait_for()
     res["con_empresa_api"] = peticiones_api(marca)
     res["inicio_409"] = (await sim.get_by_role("alert").inner_text()).strip()
     # Una URL de otro origen: no se navega.
     await simular(sim, INICIO, 200, {"url": AJENA})
-    marca = len(eventos)
+    marca = await marca_antes("ajena")
     await boton.click()
     res["ajena_alerta"] = (await esperar_otro(sim, "main [role=alert]", res["inicio_409"])).strip()
     await asyncio.sleep(0.5)
@@ -3529,6 +3887,52 @@ def codigo_tras(secreto, paso_usado):
 def respuestas(eventos):
     """(método, ruta, estado) de las respuestas de la API, en orden."""
     return [(e["metodo"], e["ruta"], e["estado"]) for e in eventos if e["tipo"] == "respuesta"]
+
+
+def en_reposo(res, *claves):
+    """C2d (plan diez v3.4, §5.1): las marcas de claves se tomaron con la red
+    /v1/ en reposo (marca_antes dejó su lista vacía en res["reposo"]). Una
+    marca que falta (el recorrido se cortó antes) o con peticiones abiertas
+    al vencer PLAZO_REPOSO_S no lo está: sus oráculos dan SIN CONCLUSION,
+    nunca PASA ni FALLA."""
+    reposo = res.get("reposo") or {}
+    return all(reposo.get(clave) == [] for clave in claves)
+
+
+def oraculos_ventana(script, res, rutas=None):
+    """C2d (plan diez v3.3, §5.1; v3.4, §5.1; v3.5, §4 Q5): una línea por
+    navegación del inventario de script (y por vuelta, si la fila las tiene):
+    los eventos /v1/ entre la marca de antes de navegar y la del clic son
+    exactamente los esperados, según ventana_navegacion. rutas sustituye las
+    rutas con un hueco del inventario ("{d2}"). Control: la ventana existe,
+    ventana_navegacion puede juzgarla y las dos marcas se tomaron con la red
+    en reposo; si no, SIN CONCLUSION."""
+    sustituir = rutas or {}
+    ventanas, reposo = res.get("ventanas") or {}, res.get("reposo") or {}
+    # QA M2: cada marca que no llegó al reposo se publica con la primera
+    # petición abierta (método y ruta, sin cuerpos), para diagnosticar al
+    # vuelo una petición huérfana. Sus oráculos ya son SIN CONCLUSION.
+    seccion = next((f["linea"].split(")")[0] for f in INVENTARIO_MARCAS if f["script"] == script and "linea" in f), "?")
+    for clave, abiertas in sorted(reposo.items()):
+        if abiertas:
+            sinc(f"{seccion}) la marca {clave} no llego al reposo en su plazo: {abiertas[0][0]} {abiertas[0][1]} "
+                 f"sin cierre (y {len(abiertas) - 1} mas)")
+    for fila in INVENTARIO_MARCAS:
+        if fila["script"] != script or fila["navegacion"] is None:
+            continue
+        esperados = [(metodo, sustituir.get(ruta_api, ruta_api), estado)
+                     for metodo, ruta_api, estado in fila["esperados"]]
+        for vuelta in fila.get("vueltas", (None,)):
+            clave = fila["marca"] if vuelta is None else f"{fila['marca']}/{vuelta}"
+            clave_nav = fila["marca"] + "_nav" if vuelta is None else f"{fila['marca']}_nav/{vuelta}"
+            texto = fila["linea"] if vuelta is None else f"{fila['linea']}, {vuelta}"
+            eventos_ventana = ventanas.get(clave)
+            veredicto_ventana, vistos = ventana_navegacion(eventos_ventana or [], esperados)
+            negativo(f"{texto} ({vistos})", veredicto_ventana == "PASA",
+                     eventos_ventana is not None and veredicto_ventana != "SIN CONCLUSION"
+                     and en_reposo(res, clave_nav, clave),
+                     f"control: ventana {eventos_ventana is not None}, veredicto {veredicto_ventana}, "
+                     f"abiertas {reposo.get(clave_nav)} y {reposo.get(clave)}")
 
 
 def senales_csp(mensajes):
@@ -3896,14 +4300,18 @@ def seccion_i():
     # Login fallido frente a la renovación (su control).
     fallido = res.get("login_fallido") or {}
     renovacion = respuestas(res.get("renovacion") or [])
+    # C2d: cada oráculo de una marca exige que se tomara con la red /v1/ en
+    # reposo (en_reposo); si no, SIN CONCLUSION.
     control_renovacion = renovacion == [("GET", RUTA_YO, 401), ("POST", RUTA_RENOVACION, 200), ("GET", RUTA_YO, 200)]
-    pasa(control_renovacion and res.get("inicio_renovado") == res.get("inicio"),
-         f"i) control: sin la cookie de acceso, /yo da 401, se renueva una vez y se repite ({renovacion})")
+    negativo(f"i) control: sin la cookie de acceso, /yo da 401, se renueva una vez y se repite ({renovacion})",
+             control_renovacion and res.get("inicio_renovado") == res.get("inicio"), en_reposo(res, "renovacion"))
+    control_renovacion = control_renovacion and en_reposo(res, "renovacion")
     api_fallido = fallido.get("api") or []
     negativo(f"i) un login fallido hace una sola peticion y ninguna renovacion, tras la carga de /entrar "
              f"({respuestas(api_fallido)})",
              respuestas(api_fallido) == CARGA_ENTRAR + [("POST", RUTA_SESIONES, 401)]
-             and not any(e["ruta"] == RUTA_RENOVACION for e in api_fallido), control_renovacion)
+             and not any(e["ruta"] == RUTA_RENOVACION for e in api_fallido),
+             control_renovacion and en_reposo(res, "login_fallido"))
     pasa(fallido.get("alerta") == ALERTA_LOGIN, f"i) el login fallido se anuncia con role=alert ({fallido.get('alerta')!r})")
 
     # Pulido 2c: "Mostrar la contraseña". El login fallido de arriba se envió
@@ -3929,8 +4337,9 @@ def seccion_i():
     negativo(f"i) un codigo de 5 cifras no sale de la pagina ({respuestas(corto.get('api') or [])}, "
              f"patternMismatch {corto.get('patron')})",
              respuestas(corto.get("api") or []) == CARGA_ENTRAR and corto.get("patron") is True,
-             respuestas(api_fallido) == CARGA_ENTRAR + [("POST", RUTA_SESIONES, 401)],
-             "control: el de 6 cifras de arriba si hace la peticion")
+             respuestas(api_fallido) == CARGA_ENTRAR + [("POST", RUTA_SESIONES, 401)]
+             and en_reposo(res, "login_fallido", "codigo_corto"),
+             "control: el de 6 cifras de arriba si hace la peticion, y las dos marcas con la red en reposo")
 
     # Login correcto.
     pasa(res.get("inicio") == [EMAIL_ADMIN, NOMBRE_ROL_ADMIN], f"i) /inicio muestra en la barra el email y el rol ({res.get('inicio')})")
@@ -3963,16 +4372,19 @@ def seccion_i():
         de_una_en_una = (len(renov_pet) == 2 and len(renov_resp) == 2
                          and all(r["estado"] == 200 for r in renov_resp) and renov_pet[1]["t"] >= renov_resp[0]["t"])
         negativo(f"i) dos pestanas con el acceso caducado renuevan de una en una ({respuestas(eventos)})",
-                 de_una_en_una, control_pestanas)
+                 de_una_en_una, control_pestanas and en_reposo(res, "pestanas"))
         negativo(f"i) y la sesion sigue viva en las dos ({res.get('pestanas_yo')})",
                  res.get("pestanas_yo") == [200, 200], control_pestanas)
 
     # Cierre de la sesión.
     cierre = respuestas(res.get("cierre") or [])
-    pasa(("DELETE", RUTA_CIERRE, 204) in cierre and sorted(res.get("cookies_cierre") or {}) == [COOKIE_DISPOSITIVO],
-         f"i) cerrar la sesion borra el acceso y la renovacion y deja el dispositivo ({sorted(res.get('cookies_cierre') or {})})")
-    pasa(cierre[-2:] == [("GET", RUTA_YO, 401), ("POST", RUTA_RENOVACION, 401)],
-         f"i) tras cerrarla, /inicio lleva a /entrar sin sesion que renovar ({cierre[-2:]})")
+    negativo(f"i) cerrar la sesion borra el acceso y la renovacion y deja el dispositivo "
+             f"({sorted(res.get('cookies_cierre') or {})})",
+             ("DELETE", RUTA_CIERRE, 204) in cierre and sorted(res.get("cookies_cierre") or {}) == [COOKIE_DISPOSITIVO],
+             en_reposo(res, "cierre"))
+    negativo(f"i) tras cerrarla, /inicio lleva a /entrar sin sesion que renovar ({cierre[-2:]})",
+             cierre[-2:] == [("GET", RUTA_YO, 401), ("POST", RUTA_RENOVACION, 401)], en_reposo(res, "cierre"))
+    oraculos_ventana("NAVEGADOR_SESION", res)
 
     # Registro.
     pasa(res.get("registro") == TEXTO_REGISTRO,
@@ -4013,10 +4425,12 @@ def seccion_j():
     pasa(res.get("url") == ORIGEN_SPA + "/registro/verificacion" and res.get("fragmento") == ""
          and res.get("token_en_pagina") is False and res.get("almacen") == [0, 0],
          f"j) tras abrir el enlace, el token no queda en la URL, la pagina ni el almacenamiento ({res.get('url')!r})")
-    pasa(res.get("api_antes_del_boton") == [], f"j) abrir el enlace no envia nada ({res.get('api_antes_del_boton')})")
-    pasa(respuestas(res.get("api") or []) == [("POST", "/v1/personal/registro/verificacion", 204)]
-         and res.get("texto") == TEXTO_VERIFICADO,
-         f"j) el boton confirma el email ({respuestas(res.get('api') or [])}, {res.get('texto')!r})")
+    negativo(f"j) abrir el enlace no envia nada ({res.get('api_antes_del_boton')})",
+             res.get("api_antes_del_boton") == [], en_reposo(res, "antes_del_boton"))
+    negativo(f"j) el boton confirma el email ({respuestas(res.get('api') or [])}, {res.get('texto')!r})",
+             respuestas(res.get("api") or []) == [("POST", "/v1/personal/registro/verificacion", 204)]
+             and res.get("texto") == TEXTO_VERIFICADO, en_reposo(res, "antes_del_boton"))
+    oraculos_ventana("NAVEGADOR_VERIFICACION", res)
     # Pulido 2a. El botón es type="button" a propósito: el ancho lo da su
     # clase, no el tipo.
     anchos = res.get("anchos_boton")
@@ -4533,10 +4947,14 @@ def seccion_l():
     aprobada_api = res.get("aprobada_api") or []
     aprobacion = [e for e in aprobada_api if e["tipo"] == "respuesta" and e["ruta"].endswith("/aprobacion")]
     control_aprobar = [e["estado"] for e in aprobacion] == [201] and res.get("aprobada") == TEXTO_APROBADA
-    pasa(control_aprobar, f"l) control: con el rol elegido, la solicitud se aprueba ({respuestas(aprobada_api)}, "
-                          f"{res.get('aprobada')!r})")
+    # C2d: cada oráculo de una marca exige que se tomara con la red /v1/ en
+    # reposo (en_reposo); si no, SIN CONCLUSION.
+    negativo(f"l) control: con el rol elegido, la solicitud se aprueba ({respuestas(aprobada_api)}, "
+             f"{res.get('aprobada')!r})", control_aprobar, en_reposo(res, "aprobada"))
+    control_aprobar = control_aprobar and en_reposo(res, "aprobada")
     negativo(f"l) sin rol, aprobar no envia nada y lo dice ({res.get('sin_rol')!r}, {res.get('sin_rol_api')})",
-             res.get("sin_rol") == TEXTO_SIN_ROL and res.get("sin_rol_api") == [], control_aprobar)
+             res.get("sin_rol") == TEXTO_SIN_ROL and res.get("sin_rol_api") == [],
+             control_aprobar and en_reposo(res, "sin_rol"))
     negativo("l) el token de la invitacion aprobada no pasa por la pagina", res.get("aprobada_token") is False,
              control_aprobar)
     pasa(res.get("foco_aprobar") == "solicitudes-codigo" and res.get("pregunta_aprobar") == PREGUNTA_APROBAR,
@@ -4601,7 +5019,8 @@ def seccion_l():
     mal = respuestas(res.get("contrasena_mal_api") or [])
     negativo(f"l) con la actual mal, lo dice y no renueva la sesion ({res.get('contrasena_mal')!r}, {mal})",
              res.get("contrasena_mal") == TEXTO_CONTRASENA_MAL and mal == [("POST", "/v1/personal/contrasena", 401)],
-             control_cambio)
+             control_cambio and en_reposo(res, "contrasena_mal"))
+    oraculos_ventana("NAVEGADOR_ROLES", res)
 
     # Consola.
     consola, errores = res.get("consola") or [], res.get("errores") or []
@@ -4619,7 +5038,8 @@ def codigo_malo_ok(nombre, res, clave, campo, foco_esperado, ruta_esperada, fin_
     campo, el campo vacío, con aria-invalid y el error en su descripción, el
     foco en él, la confirmación abierta (si la hay), la página en su sitio y
     una sola petición, el 401, sin renovar la sesión. El control: la misma
-    acción con el código bueno se hace."""
+    acción con el código bueno se hace. clave es también el nombre de su
+    marca: sin la red /v1/ en reposo en ella, SIN CONCLUSION (C2d)."""
     api = respuestas(res.get(clave + "_api") or [])
     una = len(api) == 1 and api[0][0] == "POST" and api[0][1].endswith(fin_ruta) and api[0][2] == 401
     abierta = res.get(clave + "_abierta", 1) == 1
@@ -4629,7 +5049,8 @@ def codigo_malo_ok(nombre, res, clave, campo, foco_esperado, ruta_esperada, fin_
              res.get(clave) == TEXTO_CODIGO_NO_VALE and res.get(clave + "_campo") == campo
              and res.get(clave + "_foco") == foco_esperado and abierta
              and res.get(clave + "_ruta", ruta_esperada) == ruta_esperada and una,
-             control, "control: con el codigo bueno no se hizo")
+             control and en_reposo(res, clave),
+             "control: con el codigo bueno no se hizo, o la marca no se tomo con la red en reposo")
 
 
 def ids_denuncias(acceso):
@@ -4731,9 +5152,12 @@ def seccion_m():
     negativo(f"m) sin asignar, el admin no tiene enlace a la denuncia ({res.get('enlaces_admin_antes')})",
              res.get("enlaces_admin_antes") == [0, 0], control_enlace)
     asignar = respuestas(res.get("asignar_api") or [])
-    pasa(res.get("asignada_d1") == f"La denuncia {d1} está asignada a {EMAIL_INSTRUCTOR_M}."
-         and ("PUT", f"{ruta_d1}/asignacion", 204) in asignar and EMAIL_INSTRUCTOR_M in (res.get("fila_d1_admin") or ""),
-         f"m) el admin asigna desde el listado y la fila dice a quien ({res.get('asignada_d1')!r}, {asignar})")
+    # C2d: cada oráculo de una marca exige que se tomara con la red /v1/ en
+    # reposo (en_reposo); si no, SIN CONCLUSION.
+    negativo(f"m) el admin asigna desde el listado y la fila dice a quien ({res.get('asignada_d1')!r}, {asignar})",
+             res.get("asignada_d1") == f"La denuncia {d1} está asignada a {EMAIL_INSTRUCTOR_M}."
+             and ("PUT", f"{ruta_d1}/asignacion", 204) in asignar
+             and EMAIL_INSTRUCTOR_M in (res.get("fila_d1_admin") or ""), en_reposo(res, "asignar"))
 
     # Un id que no es un uuid y la carga directa.
     control_directa = (res.get("directa") == {"ruta": f"/denuncias/{d1}", "h1": H1_DENUNCIA}
@@ -4741,12 +5165,14 @@ def seccion_m():
     pasa(control_directa, f"m) control: /denuncias/<uuid> abre la pagina de la denuncia ({res.get('directa')})")
     negativo(f"m) {RUTA_CSPT} es 'no encontrada' y no pide nada a la API ({res.get('cspt')}, "
              f"{respuestas(res.get('cspt_api') or [])})",
-             res.get("cspt") == {"ruta": RUTA_CSPT, "h1": H1_NO_ENCONTRADA} and res.get("cspt_api") == [], control_directa)
+             res.get("cspt") == {"ruta": RUTA_CSPT, "h1": H1_NO_ENCONTRADA} and res.get("cspt_api") == [],
+             control_directa and en_reposo(res, "cspt"))
     control_lectura = res.get("abrir_lecturas") == 1 and res.get("auditadas_despues") == 1
     pasa(control_lectura, f"m) control: el boton lee una vez y deja una fila de auditoria "
                           f"({res.get('abrir_lecturas')}, {res.get('auditadas_despues')})")
     negativo(f"m) la carga directa no lee nada ni deja fila ({res.get('directa_lecturas')}, {res.get('auditadas_antes')})",
-             res.get("directa_lecturas") == 0 and res.get("auditadas_antes") == 0, control_lectura)
+             res.get("directa_lecturas") == 0 and res.get("auditadas_antes") == 0,
+             control_lectura and en_reposo(res, "directa"))
     pasa(res.get("foco_abrir") == FOCO_EXPEDIENTE, f"m) al abrir, el foco va al expediente ({res.get('foco_abrir')!r})")
 
     # XSS almacenado, con el mutante como control.
@@ -4782,19 +5208,22 @@ def seccion_m():
     # Mensajes y estados, sin volver a leer.
     mensaje = respuestas(res.get("mensaje_api") or [])
     vistos = res.get("mensajes_vistos") or [""]
-    pasa(res.get("mensaje_hecho") == TEXTO_MENSAJE_ENVIADO and mensaje == [("POST", f"{ruta_d1}/mensajes", 201)]
-         and "Mensaje 2 · Usted" in vistos[-1] and TEXTO_PERSONAL in vistos[-1],
-         f"m) el mensaje se envia y se anade con su numero, sin volver a leer ({mensaje}, {vistos[-1]!r})")
+    negativo(f"m) el mensaje se envia y se anade con su numero, sin volver a leer ({mensaje}, {vistos[-1]!r})",
+             res.get("mensaje_hecho") == TEXTO_MENSAJE_ENVIADO and mensaje == [("POST", f"{ruta_d1}/mensajes", 201)]
+             and "Mensaje 2 · Usted" in vistos[-1] and TEXTO_PERSONAL in vistos[-1], en_reposo(res, "mensaje"))
     estado_1 = respuestas(res.get("estado_1_api") or [])
-    pasa(res.get("estado_1") == TEXTO_EN_INSTRUCCION and estado_1 == [("POST", f"{ruta_d1}/estado", 204)]
-         and res.get("estado_visto_1") == "En instrucción",
-         f"m) pasa a En instruccion ({res.get('estado_1')!r}, {estado_1})")
+    negativo(f"m) pasa a En instruccion ({res.get('estado_1')!r}, {estado_1})",
+             res.get("estado_1") == TEXTO_EN_INSTRUCCION and estado_1 == [("POST", f"{ruta_d1}/estado", 204)]
+             and res.get("estado_visto_1") == "En instrucción", en_reposo(res, "estado_1"))
     cierre = respuestas(res.get("cierre_api") or [])
     control_cierre = cierre == [("POST", f"{ruta_d1}/estado", 204)]
-    pasa(control_cierre, f"m) control: con el mensaje final, cerrar se envia ({cierre})")
+    negativo(f"m) control: con el mensaje final, cerrar se envia ({cierre})", control_cierre,
+             en_reposo(res, "cierre_final"))
+    control_cierre = control_cierre and en_reposo(res, "cierre_final")
     negativo(f"m) cerrar sin mensaje final no envia nada ({respuestas(res.get('cierre_sin_mensaje_api') or [])}, "
              f"falta {res.get('cierre_sin_mensaje_falta')})",
-             res.get("cierre_sin_mensaje_api") == [] and res.get("cierre_sin_mensaje_falta") is True, control_cierre)
+             res.get("cierre_sin_mensaje_api") == [] and res.get("cierre_sin_mensaje_falta") is True,
+             control_cierre and en_reposo(res, "cierre_sin_mensaje"))
     tras_cierre = res.get("mensajes_tras_cierre") or [""]
     pasa(res.get("cierre") == TEXTO_CIERRE and res.get("estado_visto_2") == "Resuelta"
          and CABECERA_PENDIENTE in tras_cierre[-1] and TEXTO_FINAL in tras_cierre[-1]
@@ -4809,12 +5238,15 @@ def seccion_m():
     negativo(f"m) el instructor no tiene 'Declarar no veraz' ({res.get('no_veraz_instructor')})",
              res.get("no_veraz_instructor") == 0, control_no_veraz)
     no_veraz = respuestas(res.get("no_veraz_api") or [])
-    pasa(res.get("foco_no_veraz") == FOCO_NO_VERAZ and no_veraz == [("POST", f"/v1/personal/denuncias/{d2}/estado", 204)]
-         and res.get("no_veraz_hecho") == (f"La denuncia {d2} está declarada no veraz: ya no existe para el canal y se "
-                                           "suprimirá en la siguiente ejecución de la supresión.")
-         and res.get("filas_admin_final") == [d1],
-         f"m) no veraz pide confirmacion, se declara y sale del listado ({res.get('foco_no_veraz')!r}, {no_veraz}, "
-         f"{res.get('filas_admin_final')})")
+    negativo(f"m) no veraz pide confirmacion, se declara y sale del listado ({res.get('foco_no_veraz')!r}, "
+             f"{no_veraz}, {res.get('filas_admin_final')})",
+             res.get("foco_no_veraz") == FOCO_NO_VERAZ
+             and no_veraz == [("POST", f"/v1/personal/denuncias/{d2}/estado", 204)]
+             and res.get("no_veraz_hecho") == (f"La denuncia {d2} está declarada no veraz: ya no existe para el canal "
+                                               "y se suprimirá en la siguiente ejecución de la supresión.")
+             and res.get("filas_admin_final") == [d1], en_reposo(res, "no_veraz"))
+    oraculos_ventana("NAVEGADOR_DENUNCIAS", res,
+                     {"/v1/personal/denuncias/{d2}": f"/v1/personal/denuncias/{d2}"})
 
     # "Atrás" tras cerrar la sesión.
     control_atras = res.get("atras_antes") is True and "/denuncias" in (res.get("atras_visitadas") or [])
@@ -5058,12 +5490,18 @@ def seccion_o():
     pasa(real.get("alerta") == ALERTA_LOGIN, f"o) el fallo se anuncia con role=alert ({real.get('alerta')!r})")
 
     # El doble clic, con el mutante sin la guarda como control.
+    # C2d: cada oráculo de una marca exige que se tomara con la red /v1/ en
+    # reposo (en_reposo); si no, SIN CONCLUSION.
     control_guarda = res.get("doble_clic_mutante") == 2
-    pasa(control_guarda, f"o) control: sin la guarda, un doble clic en 'Entrar' hace dos peticiones "
-                         f"({res.get('doble_clic_mutante')})")
+    negativo(f"o) control: sin la guarda, un doble clic en 'Entrar' hace dos peticiones "
+             f"({res.get('doble_clic_mutante')})", control_guarda,
+             en_reposo(res, "posts_al_pulsar/doble_clic_mutante"))
+    control_guarda = control_guarda and en_reposo(res, "posts_al_pulsar/doble_clic_mutante")
     negativo(f"o) un doble clic en 'Entrar' hace una sola peticion ({res.get('doble_clic')}; con un clic, "
              f"{res.get('un_clic')})",
-             res.get("doble_clic") == 1 and res.get("un_clic") == 1, control_guarda)
+             res.get("doble_clic") == 1 and res.get("un_clic") == 1,
+             control_guarda and en_reposo(res, "posts_al_pulsar/un_clic", "posts_al_pulsar/doble_clic"))
+    oraculos_ventana("NAVEGADOR_BOTONES", res)
 
     # "Cargar más" hasta el final, contra la lista de la API.
     if len(visibles) <= TAMANO_PAGINA_DENUNCIAS:
@@ -5414,9 +5852,12 @@ def seccion_r():
 
     # El botón: sin Google configurado no sale; con Google anunciado (control),
     # sale después de "Entrar", type="button" y con la G decorativa.
-    pasa(res.get("proveedores_real") == [200] and res.get("proveedores_cuerpo") == PROVEEDORES_SIN_CONFIGURAR,
-         f"r) con los secretos de Google sin configurar, la API no anuncia ningun proveedor "
-         f"({res.get('proveedores_real')}, {res.get('proveedores_cuerpo')})")
+    # C2d: cada oráculo de una marca exige que se tomara con la red /v1/ en
+    # reposo (en_reposo); si no, SIN CONCLUSION.
+    negativo(f"r) con los secretos de Google sin configurar, la API no anuncia ningun proveedor "
+             f"({res.get('proveedores_real')}, {res.get('proveedores_cuerpo')})",
+             res.get("proveedores_real") == [200] and res.get("proveedores_cuerpo") == PROVEEDORES_SIN_CONFIGURAR,
+             en_reposo(res, "proveedores_real"))
     control_boton = res.get("botones_simulada") == BOTONES_CON_GOOGLE
     pasa(control_boton, f"r) control: con Google anunciado, su boton va despues de Entrar y es type=button "
                         f"({res.get('botones_simulada')})")
@@ -5444,7 +5885,8 @@ def seccion_r():
          f"r) /entrar/codigo sin ticket da el 401 con su texto ({res.get('codigo_estado')}, {res.get('codigo_alerta')!r})")
     negativo(f"r) ese 401 no lleva WWW-Authenticate ni renueva la sesion ({res.get('codigo_www')!r}, "
              f"{res.get('codigo_api')})",
-             res.get("codigo_www") is None and res.get("codigo_api") == [["POST", RUTA_SESION_EXTERNA]], control_codigo)
+             res.get("codigo_www") is None and res.get("codigo_api") == [["POST", RUTA_SESION_EXTERNA]],
+             control_codigo and en_reposo(res, "codigo"))
 
     # Mi cuenta: sin proveedores avisa y no hay formulario; con Google
     # anunciado (control), el formulario y sin aviso.
@@ -5461,7 +5903,9 @@ def seccion_r():
     # cuenta sí lo dice, visible y sin role=alert.
     caida_entrar = res.get("caida_entrar") or []
     control_caida = caida_entrar[:1] == [[503]]
-    pasa(control_caida, f"r) control: con el broker caido simulado, la lista da 503 ({caida_entrar[:1]})")
+    negativo(f"r) control: con el broker caido simulado, la lista da 503 ({caida_entrar[:1]})", control_caida,
+             en_reposo(res, "caida_entrar"))
+    control_caida = control_caida and en_reposo(res, "caida_entrar")
     negativo(f"r) con el broker caido, /entrar no tiene boton de Google ni aviso ({caida_entrar[1:]})",
              caida_entrar[1:] == [BOTONES_SIN_GOOGLE, 0], control_caida)
     pasa(res.get("caida_cuenta") == [TEXTO_NO_DISPONIBLE_SPA, None, 0, 0],
@@ -5472,24 +5916,29 @@ def seccion_r():
     pendiente = res.get("pendiente_api") or []
     posts = [i for i, (metodo, ruta_api, _) in enumerate(pendiente) if metodo == "POST" and ruta_api == RUTA_VINCULO]
     control_pendiente = len(posts) == 1 and pendiente[posts[0]][2] == 401
-    pasa(control_pendiente, f"r) control: ?vinculo=pendiente completa el vinculo una vez y la API da 401 sin ticket "
-                            f"({pendiente})")
+    negativo(f"r) control: ?vinculo=pendiente completa el vinculo una vez y la API da 401 sin ticket "
+             f"({pendiente})", control_pendiente, en_reposo(res, "pendiente"))
+    control_pendiente = control_pendiente and en_reposo(res, "pendiente")
     releido = control_pendiente and ["GET", RUTA_YO, 200] in pendiente[posts[0] + 1:]
-    pasa(releido and not any(r[1] == RUTA_RENOVACION for r in pendiente),
-         "r) tras ese 401 relee /yo, sin renovar la sesion")
+    negativo("r) tras ese 401 relee /yo, sin renovar la sesion",
+             releido and not any(r[1] == RUTA_RENOVACION for r in pendiente), en_reposo(res, "pendiente"))
     pasa(res.get("pendiente_real") == ["alert", TEXTO_VINCULO_CADUCADO] and res.get("pendiente_url") == "/cuenta/externas",
          f"r) y da el error con la URL limpia ({res.get('pendiente_real')}, {res.get('pendiente_url')!r})")
     negativo(f"r) recargar /cuenta no repite el POST del vinculo ({res.get('recarga_api')})",
-             ["POST", RUTA_VINCULO] not in (res.get("recarga_api") or []), control_pendiente)
+             ["POST", RUTA_VINCULO] not in (res.get("recarga_api") or []),
+             control_pendiente and en_reposo(res, "recarga"))
     pasa(res.get("vinculo_409") == ["alert", DETALLE_DUPLICADO],
          f"r) el 409 al completar el vinculo ensena el detalle de la API ({res.get('vinculo_409')})")
 
     # El inicio: sin empresa no sale nada; con ella (control), sale el POST.
     control_empresa = res.get("con_empresa_api") == [["POST", "/v1/personal/externo/google/inicio"]]
-    pasa(control_empresa, f"r) control: con la empresa, el boton pide el inicio ({res.get('con_empresa_api')})")
+    negativo(f"r) control: con la empresa, el boton pide el inicio ({res.get('con_empresa_api')})", control_empresa,
+             en_reposo(res, "con_empresa"))
+    control_empresa = control_empresa and en_reposo(res, "con_empresa")
     negativo(f"r) sin la empresa, el boton no pide nada y el campo se marca ({res.get('sin_empresa_api')}, "
              f"{res.get('sin_empresa_falta')})",
-             res.get("sin_empresa_api") == [] and res.get("sin_empresa_falta") is True, control_empresa)
+             res.get("sin_empresa_api") == [] and res.get("sin_empresa_falta") is True,
+             control_empresa and en_reposo(res, "sin_empresa"))
     pasa(res.get("inicio_409") == TEXTO_SIN_DISPOSITIVO,
          f"r) sin dispositivo de confianza, el 409 explica la primera vez ({res.get('inicio_409')!r})")
     control_google = (res.get("google_url") or "").startswith(ORIGEN_GOOGLE)
@@ -5497,7 +5946,8 @@ def seccion_r():
     negativo(f"r) una URL de otro origen no se abre y lo dice ({res.get('ajena_url')!r}, {res.get('ajena_salidas')}, "
              f"{res.get('ajena_alerta')!r})",
              res.get("ajena_url") == "/entrar" and res.get("ajena_salidas") == []
-             and res.get("ajena_alerta") == TEXTO_INESPERADO_SPA, control_google)
+             and res.get("ajena_alerta") == TEXTO_INESPERADO_SPA, control_google and en_reposo(res, "ajena"))
+    oraculos_ventana("NAVEGADOR_EXTERNO", res)
 
     # bfcache: pageshow con persisted libera el botón; sin persisted (control)
     # sigue ocupado.
@@ -5546,10 +5996,14 @@ def seccion_s():
     negativo(f"s) a los 12:50 no avisa ninguna ({res.get('antes')})", antes, aviso)
 
     # El temporizador no renueva; la persona sí.
+    # C2d: cada oráculo de una marca exige que se tomara con la red /v1/ en
+    # reposo (en_reposo); si no, SIN CONCLUSION.
     control_renovar = res.get("renovaciones_seguir") == 1
-    pasa(control_renovar, f"s) control: 'Seguir conectado' hace una renovacion ({res.get('renovaciones_seguir')})")
+    negativo(f"s) control: 'Seguir conectado' hace una renovacion ({res.get('renovaciones_seguir')})",
+             control_renovar, en_reposo(res, "seguir"))
+    control_renovar = control_renovar and en_reposo(res, "seguir")
     negativo(f"s) hasta el aviso, el temporizador no renueva ({res.get('renovaciones_solas')} renovaciones)",
-             res.get("renovaciones_solas") == 0, control_renovar)
+             res.get("renovaciones_solas") == 0, control_renovar and en_reposo(res, "renovaciones_solas"))
     pasa(res.get("tras_seguir") == [False, False] and res.get("rutas_tras_seguir") == ["/inicio", "/inicio"],
          f"s) tras renovar en una pestana, el aviso se cierra en las dos y siguen dentro "
          f"({res.get('tras_seguir')}, {res.get('rutas_tras_seguir')})")
@@ -5561,7 +6015,8 @@ def seccion_s():
     pasa(vencida, f"s) a los 15 minutos, las dos pestanas van a /entrar con el aviso y el foco en el "
                   f"({res.get('vencida_a')}, {res.get('vencida_b')})")
     negativo(f"s) al vencer no se llama a la API: ni renovacion ni DELETE ({res.get('vencida_peticiones')})",
-             res.get("vencida_peticiones") == [0, 0], control_renovar)
+             res.get("vencida_peticiones") == [0, 0], control_renovar and en_reposo(res, "vencida"))
+    oraculos_ventana("NAVEGADOR_INACTIVIDAD", res)
     negativo(f"s) recargar /entrar no repite el aviso ({res.get('tras_recargar')})",
              res.get("tras_recargar") == 0, vencida)
 

@@ -16,7 +16,7 @@ los jobs pip_audit y npm_audit con lo que llega a ejecutarse en ellos, y
 que ningún .py de app, tests o scripts lleva shebang, y ruff.toml con
 exactamente sus claves y valores, sin otra configuración de ruff en app,
 tests o scripts ni exenciones de fichero en sus .py).
-Después aplica 344 mutantes, cada
+Después aplica 358 mutantes, cada
 uno sobre una copia en memoria, y exige que salga
 su motivo literal entre los motivos (o entre los SIN CONCLUSION, en los
 mutantes de la firma y de los prefijos) (plan del CI, v3 §5.1 a v9, y oleada 1). Los de ejecución (MUTANTES_EJECUCION) se miden con
@@ -64,7 +64,21 @@ asignaciones que deciden en seccion_n enteras (el orden, la llamada a
 evaluar_vigilancia y su cobertura, el ctid final, el suelo, el techo y "3 y
 4 con turno" del FIFO y la retención de las 4 filas), ESPERA_TURNO_MS como
 copia de ESPERA_HASH de app/personal.py y, de ejecución, 341, la rama de dos
-tuplas en una sesión; 330 se rehízo (el máximo detrás del hueco).
+tuplas en una sesión; 330 se rehízo (el máximo detrás del hueco). 345 a 350,
+los de C2d, spa (plan diez v3.6, commit 4, con la numeración corrida desde
+el 345): estáticos, una navegación del inventario sin su marca_antes antes
+(345), el inventario que no casa con las 33 marcas (347) y la ventana que no
+sale de ventana_navegacion (350, la regla de uso Q5 de la v3.5); de
+ejecución, con la autoprueba de la copia mutada de ejecutar_ci.py, un GET de
+más que ventana_navegacion acepta (346), la ventana sin la comprobación de la
+red en reposo (348) y un requestfailed que no cierra su petición (349). 351
+a 358, los de la segunda vuelta de C2d (seguridad y QA): la puerta del
+reposo con sus formas literales en marca_antes, en_reposo y api_desde (351,
+355, 357 y 358), un oráculo de marca sin en_reposo (352), la marca tomada
+con len(eventos), como en el fallo original (353), las navegaciones del
+inventario selladas aquí (354) y, de ejecución, un fallo corriente que
+ventana_navegacion ignora como si fuera un fallo_cuerpo (356, rehecho en la
+tercera vuelta).
 Además, 6 casos de YAML fuera del subconjunto que se admite tienen que dar SIN
 CONCLUSION.
 
@@ -1735,8 +1749,10 @@ FUNCIONES_MEDIDA = ("publicar_medida", "resumen_muestras", "intervalo_mediana", 
 RESUMENES_MEDIDA = ("resumen_muestras", "resumen_pareado", "resumen_pareado_99")
 # Plan diez v3.4, §3.5 (C2b): los veredictos de registro d) y p), con la
 # misma regla de copia igual por AST que las funciones MEDIDA.
+# C2d (plan diez v3.6, commit 4): la red en reposo y la ventana de spa.
 FUNCIONES_COPIA = ("veredicto_entre_caminos", "veredicto_camino_422", "veredicto_control", "decidir_parada",
-                   "clasificar_colgada", "condicion_fin", "clasificar_orden_n", "evaluar_vigilancia")
+                   "clasificar_colgada", "condicion_fin", "clasificar_orden_n", "evaluar_vigilancia",
+                   "peticiones_abiertas", "ventana_navegacion")
 
 
 def _claves_resumen(funcion):
@@ -2292,6 +2308,214 @@ def _reglas_personal_n(arbol, motivos):
         motivos.append("personal n): la retencion de las 4 filas no es un control literal")
 
 
+# C2d (plan diez v3.3, §5.1, Q7; v3.4, §5.1; v3.5, §3 y §4 Q5; v3.6, commit
+# 4): las marcas de los scripts del navegador de verificar_spa.py. Los
+# scripts son texto (r'''...''') y se leen con _analizar, como un fichero más.
+# El número de marcas, el plazo y las formas que deciden están escritos a mano
+# aquí, nunca leídos de la batería.
+SPA = "tests/security/verificar_spa.py"
+MARCAS_SPA = 33
+MOTIVO_MARCA_SPA = "spa l): marca sin esperar la carga de la pagina"
+MOTIVO_INVENTARIO_SPA = "spa l): inventario de marcas distinto"
+MOTIVO_VENTANA_SPA = "spa l): la ventana no sale de ventana_navegacion"
+PLAZO_REPOSO_SPA = "PLAZO_REPOSO_S = 10"
+VENTANA_SPA = "veredicto_ventana, vistos = ventana_navegacion(eventos_ventana or [], esperados)"
+CONDICION_VENTANA_SPA = "veredicto_ventana == 'PASA'"
+CONTROL_VENTANA_SPA = "veredicto_ventana != 'SIN CONCLUSION'"
+# Segunda vuelta de C2d (seguridad 1 y 3, QA B1). La puerta del reposo, con
+# sus formas literales: marca_antes espera mientras haya abiertas y no venza
+# el plazo, solo calcula abiertas con peticiones_abiertas, guarda lo que vio y
+# devuelve len(eventos); en_reposo exige la lista vacía de cada clave; y
+# api_desde solo deja fuera el cuerpo abortado de una petición ya respondida
+# (QA M1).
+MOTIVO_PUERTA_SPA = "spa l): la puerta del reposo no es la sellada"
+ESPERA_REPOSO_SPA = "abiertas and time.monotonic() < limite"
+GUARDA_REPOSO_SPA = "res.setdefault('reposo', {})[clave] = abiertas"
+ABIERTAS_SPA = "abiertas = peticiones_abiertas(eventos)"
+CUERPO_EN_REPOSO_SPA = "reposo = res.get('reposo') or {}\nreturn all((reposo.get(clave) == [] for clave in claves))"
+API_DESDE_SPA = "return [e for e in eventos[marca:] if e['ruta'].startswith('/v1/') and e['tipo'] != 'fallo_cuerpo']"
+# Cada marca tiene que estar en algún en_reposo(res, "<marca>") del host (o
+# "<marca>/<vuelta>"), o ser la clave de un codigo_malo_ok. Exentas, con su
+# motivo:
+EXENTAS_REPOSO_SPA = {
+    "login_correcto": "marca sin oraculo: solo la lee marca_del_fallo si el recorrido se corta antes de renovacion",
+}
+MOTIVO_ORACULO_SPA = "spa l): oraculo sin en_reposo: "
+# QA B1: las marcas con navegación, escritas a mano. Poner navegacion None en
+# una fila navegada (o una navegación nueva) no puede pasar sin cambiar esto.
+NAVEGACIONES_SPA = ("renovacion", "pestanas", "antes_del_boton", "sin_rol", "invitar_malo", "contrasena_mal",
+                    "asignar", "cspt", "no_veraz", "posts_al_pulsar", "renovaciones_solas", "codigo", "pendiente",
+                    "caida_entrar", "sin_empresa")
+MOTIVO_NAVEGACIONES_SPA = "spa l): las navegaciones del inventario no son las selladas"
+
+
+def _marca_antes(nodo):
+    """El primer argumento, literal, de un "await marca_antes(...)"; None si
+    el nodo no es eso."""
+    if (isinstance(nodo, ast.Await) and _llamada_a(nodo.value, "marca_antes") and nodo.value.args
+            and isinstance(nodo.value.args[0], ast.Constant) and isinstance(nodo.value.args[0].value, str)):
+        return nodo.value.args[0].value
+    return None
+
+
+def _scripts_spa(modulo):
+    """[(nombre, asignación, [árboles de sus trozos])] de los NAVEGADOR* de
+    nivel de módulo de verificar_spa.py, en el orden del fichero. Los trozos
+    son los literales de texto propios de cada script (lo que suma de otro
+    script es un Name y se lee en el suyo), en orden; uno que no se puede
+    leer es None."""
+    scripts = []
+    for nodo in modulo.body:
+        if not (isinstance(nodo, ast.Assign) and len(nodo.targets) == 1 and isinstance(nodo.targets[0], ast.Name)
+                and nodo.targets[0].id.startswith("NAVEGADOR")):
+            continue
+        literales = sorted((n for n in ast.walk(nodo.value)
+                            if isinstance(n, ast.Constant) and isinstance(n.value, str)),
+                           key=lambda n: (n.lineno, n.col_offset))
+        trozos = []
+        for literal in literales:
+            try:
+                trozos.append(_analizar(literal.value.encode("utf-8")))
+            except (SyntaxError, UnicodeError):
+                trozos.append(None)
+        scripts.append((nodo.targets[0].id, nodo, trozos))
+    return scripts
+
+
+def _reglas_spa_marcas(arbol, motivos):
+    """Mutantes 345, 347 y 350 (los estáticos de C2d). Cada marca de los
+    scripts espera la red /v1/ en reposo (marca_antes, con PLAZO_REPOSO_S
+    literal y la peticiones_abiertas del host); el inventario de la batería
+    casa fila a fila con las marcas; cada navegación del inventario va
+    después de su marca_nav, con la espera de su pareja antes de la marca y
+    su ventana guardada; y la línea de cada ventana sale de
+    ventana_navegacion (la regla de uso de la v3.5, Q5: sin ella, los
+    mutantes de ejecución de ventana_navegacion no protegerían la batería).
+    Los árboles vienen de la caché de _analizar y aquí solo se leen."""
+    try:
+        modulo = _analizar(arbol[SPA])
+    except (KeyError, SyntaxError, UnicodeDecodeError):
+        motivos.append(f"spa l): no se puede leer {SPA}")
+        return
+    scripts = _scripts_spa(modulo)
+    if any(trozo is None for _, _, trozos in scripts for trozo in trozos):
+        motivos.append("spa l): un script del navegador no se puede leer")
+        return
+    try:
+        inventario = next(ast.literal_eval(n.value) for n in modulo.body
+                          if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "INVENTARIO_MARCAS")
+    except (StopIteration, ValueError):
+        inventario = None
+    # Una marca es cualquier asignación a marca, salvo la de diagnostico_corte,
+    # que no toma una marca: lee la última del recorrido (marca_del_fallo).
+    funciones, marcas = {}, []
+    for nombre, _, trozos in scripts:
+        for trozo in trozos:
+            for f in trozo.body:
+                if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    funciones[(nombre, f.name)] = f
+                    marcas += [(nombre, f.name, n) for n in sorted(_asignaciones(f, "marca"), key=lambda n: n.lineno)
+                               if not _llamada_a(n.value, "marca_del_fallo")]
+    # 345: toda marca espera el reposo, con su nombre literal; marca_antes
+    # mira peticiones_abiertas con el plazo literal; la copia la pone el host
+    # (inspect.getsource) y ningún script lleva otra.
+    nombres = [_marca_antes(n.value) for _, _, n in marcas]
+    comun = next(((nodo, trozos) for nombre, nodo, trozos in scripts if nombre == "NAVEGADOR_COMUN"), None)
+    espera = next((f for nombre, f in funciones.items() if nombre == ("NAVEGADOR_COMUN", "marca_antes")), None)
+    plazos = [ast.unparse(n) for _, _, trozos in scripts for t in trozos for n in t.body
+              if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "PLAZO_REPOSO_S"]
+    if (None in nombres or comun is None or espera is None or plazos != [PLAZO_REPOSO_SPA]
+            or not any(_llamada_a(n, "peticiones_abiertas") for n in ast.walk(espera))
+            or not any(isinstance(n, ast.Name) and n.id == "PLAZO_REPOSO_S" for n in ast.walk(espera))
+            or "inspect.getsource(peticiones_abiertas)" not in [ast.unparse(n) for n in ast.walk(comun[0].value)]
+            or any(nombre in ("peticiones_abiertas", "ventana_navegacion") for _, nombre in funciones)):
+        motivos.append(MOTIVO_MARCA_SPA)
+    # 347: el inventario casa, fila a fila y en el orden del fichero, con las
+    # MARCAS_SPA marcas (nombre, script y función), sin nombres repetidos.
+    filas_ok = (isinstance(inventario, tuple) and all(isinstance(f, dict) for f in inventario)
+                and len(inventario) == len(marcas) == MARCAS_SPA
+                and len({f.get("marca") for f in inventario}) == MARCAS_SPA
+                and [(f.get("marca"), f.get("script"), f.get("funcion")) for f in inventario]
+                == [(nombre, script, funcion) for (script, funcion, _), nombre in zip(marcas, nombres)])
+    if not filas_ok:
+        motivos.append(MOTIVO_INVENTARIO_SPA)
+    # QA B1: las filas con navegación son exactamente las selladas.
+    if not (filas_ok and tuple(f["marca"] for f in inventario if f.get("navegacion") is not None)
+            == NAVEGACIONES_SPA):
+        motivos.append(MOTIVO_NAVEGACIONES_SPA)
+    # Seguridad 1: la puerta del reposo, con sus formas literales.
+    api_desde = next((f for nombre, f in funciones.items() if nombre == ("NAVEGADOR_COMUN", "api_desde")), None)
+    en_reposo = next((f for f in modulo.body if isinstance(f, ast.FunctionDef) and f.name == "en_reposo"), None)
+    if (espera is None or api_desde is None or en_reposo is None
+            or [ast.unparse(n.test) for n in ast.walk(espera) if isinstance(n, ast.While)] != [ESPERA_REPOSO_SPA]
+            or [ast.unparse(n) for n in sorted(ast.walk(espera), key=lambda n: getattr(n, "lineno", 0))
+                if isinstance(n, ast.Assign) and "abiertas" in ast.unparse(n)]
+            != [ABIERTAS_SPA, ABIERTAS_SPA, GUARDA_REPOSO_SPA]
+            or ast.unparse(espera.body[-1]) != "return len(eventos)"
+            or [ast.unparse(n) for n in api_desde.body if not isinstance(n, ast.Expr)] != [API_DESDE_SPA]
+            or ast.unparse([n for n in en_reposo.body if not isinstance(n, ast.Expr)]) != CUERPO_EN_REPOSO_SPA):
+        motivos.append(MOTIVO_PUERTA_SPA)
+    # Seguridad 1: cada marca (salvo las exentas) la exige algún oráculo.
+    exigidas = {a.value for n in ast.walk(modulo) if _llamada_a(n, "en_reposo")
+                for a in n.args[1:] if isinstance(a, ast.Constant) and isinstance(a.value, str)}
+    codigo_malo = next((f for f in modulo.body if isinstance(f, ast.FunctionDef) and f.name == "codigo_malo_ok"), None)
+    if codigo_malo is not None and "en_reposo(res, clave)" in [ast.unparse(n) for n in ast.walk(codigo_malo)]:
+        exigidas |= {n.args[2].value for n in ast.walk(modulo) if _llamada_a(n, "codigo_malo_ok")
+                     and len(n.args) > 2 and isinstance(n.args[2], ast.Constant)}
+    for nombre in nombres:
+        if (nombre is not None and nombre not in EXENTAS_REPOSO_SPA and nombre not in exigidas
+                and not any(e.startswith(nombre + "/") for e in exigidas)):
+            motivos.append(MOTIVO_ORACULO_SPA + nombre)
+    # 345: cada navegación del inventario va después de su marca_nav (y esta,
+    # después de la marca anterior de la función); entre la navegación y la
+    # marca se espera la pareja, y después de la marca se guarda la ventana.
+    navegaciones = [(f, m) for f, m in zip(inventario, marcas) if f.get("navegacion") is not None] if filas_ok else []
+    for fila, (script, funcion, nodo_marca) in navegaciones:
+        cuerpo = funciones[(script, funcion)]
+        linea_marca = nodo_marca.lineno
+        lineas_marcas = [n.lineno for s, fn, n in marcas if (s, fn) == (script, funcion)]
+        anterior = max((n for n in lineas_marcas if n < linea_marca), default=0)
+        siguiente = min((n for n in lineas_marcas if n > linea_marca), default=float("inf"))
+        antes = [n.lineno for n in _asignaciones(cuerpo, "marca_nav")
+                 if _marca_antes(n.value) == fila["marca"] + "_nav"]
+        inicio = antes[0] if len(antes) == 1 and anterior < antes[0] < linea_marca else None
+        navega = min((n.lineno for n in ast.walk(cuerpo) if isinstance(n, ast.Call)
+                      and ast.unparse(n) == fila["navegacion"] and inicio is not None and n.lineno > inicio),
+                     default=None)
+        esperas = [n.lineno for n in ast.walk(cuerpo) if _llamada_a(n, "esperar_respuestas") and n.args
+                   and ast.unparse(n.args[0]) == "marca_nav"]
+        guardadas = [n.lineno for n in ast.walk(cuerpo) if _llamada_a(n, "guardar_ventana") and len(n.args) >= 3
+                     and isinstance(n.args[0], ast.Constant) and n.args[0].value == fila["marca"]
+                     and [ast.unparse(a) for a in n.args[1:3]] == ["marca_nav", "marca"]]
+        if (navega is None or not navega < linea_marca or not any(navega <= n < linea_marca for n in esperas)
+                or not any(linea_marca <= n < siguiente for n in guardadas)):
+            motivos.append(MOTIVO_MARCA_SPA)
+    # 350: la línea de cada ventana sale de ventana_navegacion, en
+    # oraculos_ventana y en ningún otro sitio, con su veredicto como condición
+    # y como control; cada script con navegaciones llama a oraculos_ventana; y
+    # el host tiene las dos copias (las compara _reglas_medida).
+    host = {f.name: f for f in modulo.body if isinstance(f, ast.FunctionDef)}
+    oraculos = host.get("oraculos_ventana")
+    uso = oraculos is not None and "peticiones_abiertas" in host and "ventana_navegacion" in host
+    if uso:
+        veredictos = [ast.unparse(n) for n in ast.walk(oraculos) if isinstance(n, ast.Assign)
+                      and "veredicto_ventana" in ast.unparse(n.targets[0])]
+        llamadas = [n for n in ast.walk(modulo) if _llamada_a(n, "ventana_navegacion")]
+        dentro = {id(n) for n in ast.walk(oraculos)}
+        lineas = [n for n in ast.walk(oraculos) if _llamada_a(n, "negativo")]
+        uso = (veredictos == [VENTANA_SPA] and len(llamadas) == 1 and id(llamadas[0]) in dentro
+               and len(lineas) == 1 and len(lineas[0].args) >= 3
+               and ast.unparse(lineas[0].args[1]) == CONDICION_VENTANA_SPA
+               and CONTROL_VENTANA_SPA in [ast.unparse(n) for n in ast.walk(lineas[0].args[2])])
+    if uso and isinstance(inventario, tuple):
+        llamados = {n.args[0].value for n in ast.walk(modulo) if _llamada_a(n, "oraculos_ventana") and n.args
+                    and isinstance(n.args[0], ast.Constant)}
+        uso = all(f.get("script") in llamados for f in inventario
+                  if isinstance(f, dict) and f.get("navegacion") is not None)
+    if not uso:
+        motivos.append(MOTIVO_VENTANA_SPA)
+
+
 # C3 (plan v3.1, §3.3): .gitleaksignore y la parte de b) de
 # verificar_escaneos.py que lo usa, sin Docker. La batería comprueba lo mismo
 # al ejecutarse (y además que cada huella casa con un hallazgo real); esto lo
@@ -2491,6 +2715,7 @@ def revisar(arbol):
     _reglas_copias_filtro(arbol, motivos, sin_conclusion)
     _reglas_registro_p2(arbol, motivos)
     _reglas_personal_n(arbol, motivos)
+    _reglas_spa_marcas(arbol, motivos)
     _reglas_gitleaks(arbol, motivos)
     _reglas_literales(arbol, motivos)
     _reglas_plazo(arbol, motivos)
@@ -3787,6 +4012,57 @@ MUTANTES = [
     (344, en_fichero(PERSONAL, '    hecho_34_concluyente = hecho_34["ok"] or (',
                      '    hecho_34_concluyente = True or ('),
      "personal n): la condicion FIFO no es la sellada"),
+    # Plan diez v3.6, commit 4 (C2d, spa: ventanas de navegación), con la
+    # numeración corrida desde el 345 (la tabla de la v3.6 §8 los numeraba 323
+    # a 328). Estáticos: 345, 347 y 350, que dependen del control general. De
+    # ejecución (autoprueba de ejecutar_ci.py): 346, 348 y 349.
+    (345, en_fichero(SPA, '    marca_nav = await marca_antes("sin_rol_nav")\n'
+                          '    res["h1_solicitudes"] = await ir_por_menu(admin, "Solicitudes")\n',
+                     '    res["h1_solicitudes"] = await ir_por_menu(admin, "Solicitudes")\n'
+                     '    marca_nav = await marca_antes("sin_rol_nav")\n'),
+     MOTIVO_MARCA_SPA),
+    (346, en_fichero(EJECUTAR_CI, "    if sorted(map(tuple, vistas), key=repr) != "
+                                  "sorted(map(tuple, esperados), key=repr):\n",
+                     "    if not set(map(tuple, esperados)) <= set(map(tuple, vistas)):\n"),
+     "FALLA spa ventana: un GET de mas en la navegacion da FALLA"),
+    (347, en_fichero(SPA, '    {"marca": "aprobada", "script": "NAVEGADOR_ROLES", "funcion": "pasos_roles", '
+                          '"navegacion": None},\n', ""),
+     MOTIVO_INVENTARIO_SPA),
+    (348, en_fichero(EJECUTAR_CI, '    if peticiones_abiertas(api):\n        return "SIN CONCLUSION", []\n', ""),
+     "FALLA spa ventana: una peticion sin respuesta antes de la marca da SIN CONCLUSION"),
+    (349, en_fichero(EJECUTAR_CI, 'if e.get("tipo") in ("respuesta", "fallo")}', 'if e.get("tipo") == "respuesta"}'),
+     "FALLA spa ventana: una peticion con requestfailed cierra su pareja"),
+    (350, en_fichero(SPA, VENTANA_SPA, "veredicto_ventana, vistos = ('PASA' if len(eventos_ventana or []) == "
+                                       "2 * len(esperados) else 'FALLA'), eventos_ventana"),
+     MOTIVO_VENTANA_SPA),
+    # Segunda vuelta de C2d (seguridad y QA), numeración corrida desde el 351.
+    # Estáticos: la puerta del reposo (351, 355, 357 y 358), un oráculo sin
+    # en_reposo (352), la marca del bug original (353, QA M3) y las
+    # navegaciones selladas (354, QA B1). De ejecución: 356 (QA M1, rehecho
+    # en la tercera vuelta).
+    (351, en_fichero(SPA, '    res.setdefault("reposo", {})[clave] = abiertas\n',
+                     '    res.setdefault("reposo", {})[clave] = []\n'),
+     MOTIVO_PUERTA_SPA),
+    (352, en_fichero(SPA, '             control_aprobar and en_reposo(res, "sin_rol"))\n',
+                     '             control_aprobar)\n'),
+     MOTIVO_ORACULO_SPA + "sin_rol"),
+    (353, en_fichero(SPA, '    marca = await marca_antes("cierre")\n', "    marca = len(eventos)\n"), MOTIVO_MARCA_SPA),
+    (354, en_fichero(SPA, '     "navegacion": "ir_por_menu(admin, \'Solicitudes\')", '
+                          '"esperados": (("GET", "/v1/personal/solicitudes", 200),),\n',
+                     '     "navegacion": None,\n'),
+     MOTIVO_NAVEGACIONES_SPA),
+    (355, en_fichero(SPA, "    return all(reposo.get(clave) == [] for clave in claves)\n", "    return True\n"),
+     MOTIVO_PUERTA_SPA),
+    # 356, rehecho en la tercera vuelta: ventana_navegacion ignora siempre el
+    # fallo_cuerpo; el mutante ignora también el fallo corriente.
+    (356, en_fichero(EJECUTAR_CI, '        elif e["tipo"] == "fallo_cuerpo":\n',
+                     '        elif e["tipo"] in ("fallo_cuerpo", "fallo"):\n'),
+     "FALLA spa ventana: una respuesta y un fallo del mismo id dan FALLA"),
+    (357, en_fichero(SPA, 'and e["tipo"] != "fallo_cuerpo"]', 'and e["tipo"] not in ("fallo_cuerpo", "fallo")]'),
+     MOTIVO_PUERTA_SPA),
+    (358, en_fichero(SPA, "    while abiertas and time.monotonic() < limite:\n",
+                     "    while abiertas and time.monotonic() < limite - PLAZO_REPOSO_S:\n"),
+     MOTIVO_PUERTA_SPA),
 ]
 # Los mutantes cuyo motivo esperado sale como SIN CONCLUSION, no como motivo.
 MUTANTES_SIN_CONCLUSION = {93, 264, 265}
@@ -3795,7 +4071,7 @@ MUTANTES_K5 = {*range(71, 76), *range(82, 238), *range(262, 266)}
 # Los que se miden también con la autoprueba de la copia mutada de
 # ejecutar_ci.py; dependen del control de ejecución.
 MUTANTES_EJECUCION = {190, 191, 207, 208, 209, 214, 215, 216, 263, 281, 282, *range(290, 297), *range(320, 326),
-                      329, 330, 332, 333, 341}
+                      329, 330, 332, 333, 341, 346, 348, 349, 356}
 # Los que se miden con la autoprueba de la copia mutada de verificar_registro.py
 # (plan diez v3.6, §5); dependen del control del registro.
 MUTANTES_REGISTRO = {297, 298, 306}
@@ -3863,6 +4139,16 @@ LINEAS_CONTROL_EJECUCION = (
     "PASA  vigilancia n: dos tuplas en una sesion dan SIN CONCLUSION",
     "PASA  vigilancia n: una cobertura incompleta da SIN CONCLUSION",
     "PASA  orden n: una marca que falta da SIN CONCLUSION",
+    "PASA  spa ventana: la pareja GET 200 de la lista da PASA",
+    "PASA  spa ventana: un GET de mas en la navegacion da FALLA",
+    "PASA  spa ventana: una peticion sin respuesta antes de la marca da SIN CONCLUSION",
+    "PASA  spa reposo: una peticion sin cierre sigue abierta",
+    "PASA  spa ventana: una peticion con requestfailed cierra su pareja",
+    "PASA  spa ventana: el cuerpo abortado de una peticion ya respondida no es un evento de mas",
+    "PASA  spa ventana: un fallo_cuerpo sin su respuesta en la ventana se ignora",
+    "PASA  spa ventana: un fallo de una peticion sin respuesta cierra su pareja como fallo y da FALLA",
+    "PASA  spa ventana: una respuesta y un fallo del mismo id dan FALLA",
+    "PASA  spa ventana: con esperados vacios, un evento en la ventana da FALLA",
 )
 # S2: lo que publica el filtro con el token sintético, con el original (el
 # control) y con el mutante 190 (la guarda). Literales escritos a mano.
@@ -4076,8 +4362,8 @@ def bateria(arbol):
         for motivo in sin_conclusion:
             p(f"SIN CONCLUSION control: {motivo}")
     numeros = [n for n, _, _ in MUTANTES]
-    if numeros != list(range(1, 345)):
-        p(f"FALLA la lista de mutantes no es 1-344: {numeros}")
+    if numeros != list(range(1, 359)):
+        p(f"FALLA la lista de mutantes no es 1-358: {numeros}")
         mal = True
     control_k5 = control_k5_estatico(arbol) and control_k5_ejecucion(arbol)
     if not control_k5:
