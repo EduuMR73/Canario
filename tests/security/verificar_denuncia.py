@@ -2559,7 +2559,9 @@ def seccion_r():
     volumenes = ejecutar(["docker", "image", "inspect", "--format", "{{json .Config.Volumes}}", imagen]).out.strip()
     pasa(volumenes == "null", f"r2) la imagen de redis no declara VOLUME ({volumenes})")
     escritura = dc("exec", "-T", "redis", "sh", "-c", "touch /data/prueba")
-    control = ejecutar(["docker", "run", "--rm", "--user", "redis", "--entrypoint", "sh", imagen, "-c",
+    # El mismo usuario numérico que docker-compose.yml y redis_imagen/Dockerfile
+    # (999:1000, redis en la imagen oficial): una sola fuente (plan C4).
+    control = ejecutar(["docker", "run", "--rm", "--user", "999:1000", "--entrypoint", "sh", imagen, "-c",
                         "touch /data/prueba && echo escrito"])
     # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
     p(f"   {control.todo.strip()[-200:]!r}")

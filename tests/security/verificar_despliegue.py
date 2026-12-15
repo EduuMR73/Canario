@@ -113,7 +113,9 @@ estado = {"falla": False, "sin_conclusion": False}
 # ---------------------------------------------------------------------------
 # Oráculos literales
 # ---------------------------------------------------------------------------
-SERVICIOS_CONSTRUIDOS = ("postgres", "api", "broker", "caddy")
+# redis se construye desde el plan C4 (redis_imagen/Dockerfile): en producción es
+# canario-redis, sin build y con pull_policy never, como las demás.
+SERVICIOS_CONSTRUIDOS = ("redis", "postgres", "api", "broker", "caddy")
 SUBREDES = ("10.88.0.0/28", "10.88.1.0/28", "10.88.2.0/28", "10.88.3.0/28", "10.88.4.0/28")
 # El cartero en producción (compose.produccion.yaml). Literales, no derivados de
 # los compose. No hay imagen canario-cartero: usa la de la API.
@@ -213,6 +215,8 @@ print(json.dumps(res))
 # El compose de la prueba, encima del de producción: las imágenes de este
 # proyecto, los límites de la prueba, el Traefik y la red de los clientes.
 COMPOSE_PRUEBA = f"""services:
+  redis:
+    image: {PROYECTO}-redis
   postgres:
     image: {PROYECTO}-postgres
   api:

@@ -18,6 +18,14 @@ services:
   # el proyecto canario (name: canario, docker-compose.yml) y pull_policy
   # never impide que lo busque en un registro: si falta una imagen, "up" falla
   # y se ve, en vez de construirla o de bajar otra.
+  # redis se construye desde el plan C4 (redis_imagen/Dockerfile, con los arreglos de
+  # Alpine): igual que las demás, nunca en el VPS. mailpit no está aquí: es
+  # solo de desarrollo.
+  redis:
+    build: !reset null
+    image: canario-redis
+    pull_policy: never
+
   postgres:
     build: !reset null
     image: canario-postgres

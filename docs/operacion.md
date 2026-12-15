@@ -67,13 +67,13 @@ En el **PC** (PowerShell, desde la raíz del repositorio), con las baterías en 
 1. Construir las imágenes y guardarlas en un fichero. El VPS no construye nada: arranca exactamente lo que se probó.
 
    ```powershell
-   docker compose build postgres api broker gestion caddy
+   docker compose build redis postgres api broker gestion caddy
    docker image inspect canario-api --format "{{.Architecture}}"
-   docker save canario-postgres canario-api canario-broker canario-gestion canario-caddy -o "$env:TEMP\canario-imagenes.tar"
+   docker save canario-redis canario-postgres canario-api canario-broker canario-gestion canario-caddy -o "$env:TEMP\canario-imagenes.tar"
    scp "$env:TEMP\canario-imagenes.tar" ovh:canario-imagenes.tar
    ```
 
-   La arquitectura tiene que ser la del VPS (`amd64`; en el VPS, `uname -m` da `x86_64`). El cartero no lleva imagen propia: en producción usa `canario-api`, que es la misma con otro punto de entrada.
+   La arquitectura tiene que ser la del VPS (`amd64`; en el VPS, `uname -m` da `x86_64`). El cartero no lleva imagen propia: en producción usa `canario-api`, que es la misma con otro punto de entrada. Desde el plan C4 (15 de diciembre de 2026) redis también se construye (`redis_imagen/Dockerfile`, con los arreglos de seguridad de Alpine que la imagen oficial aún no trae) y se despliega como `canario-redis`, igual que las demás: el VPS no la descarga ni la construye.
 
 En el **VPS** (`ssh ovh`, bash). Todo lo de Docker va con `sudo`: el usuario del VPS no está en el grupo `docker`, a propósito. Estar en ese grupo equivale a ser root sin contraseña (cualquiera de sus procesos puede arrancar un contenedor que monte `/`), y así cada orden con privilegios la pide y queda en el registro de `sudo`.
 
@@ -84,7 +84,7 @@ En el **VPS** (`ssh ovh`, bash). Todo lo de Docker va con `sudo`: el usuario del
    sudo docker image ls --format '{{.Repository}} {{.CreatedSince}}' | grep '^canario-'
    ```
 
-   Tienen que salir las cinco (`canario-postgres`, `canario-api`, `canario-broker`, `canario-gestion` y `canario-caddy`) con la fecha de la construcción del paso 1. El fichero **no se borra**: es la versión desplegada, y es lo que se vuelve a cargar si hay que revertir (más abajo, "Revertir"). Si la carga falló a medias, sin él habría que repetir la copia desde el PC.
+   Tienen que salir las seis (`canario-redis`, `canario-postgres`, `canario-api`, `canario-broker`, `canario-gestion` y `canario-caddy`) con la fecha de la construcción del paso 1. El fichero **no se borra**: es la versión desplegada, y es lo que se vuelve a cargar si hay que revertir (más abajo, "Revertir"). Si la carga falló a medias, sin él habría que repetir la copia desde el PC.
 
    ```bash
    git clone https://github.com/EduuMR73/Canario.git ~/apps/canario
@@ -156,15 +156,17 @@ En el **VPS** (`ssh ovh`, bash). Todo lo de Docker va con `sudo`: el usuario del
 Cada cambio se prueba en el PC y se despliega igual: el paso 1, el 2 (en vez de `git clone`, `cd ~/apps/canario` y los pasos de "Traerla al VPS" con su oráculo, nunca un `git pull` de `main`: más abajo, "Etiqueta `produccion`"), el 3 y el 4, todos desde `~/apps/canario`. Tres cambios respecto a la primera vez, los dos primeros para poder revertir (más abajo, "Revertir"):
 
 1. **En el paso 1, el `scp` va a `ovh:canario-imagenes-nueva.tar`** y el paso 2 carga ese fichero (`sudo docker load -i ~/canario-imagenes-nueva.tar`): `~/canario-imagenes.tar` es la versión que corre, y no se pisa.
-2. **Antes de ese `docker load`** (en el VPS, bash), se etiquetan las cinco imágenes actuales como `:anterior`:
+2. **Antes de ese `docker load`** (en el VPS, bash), se etiquetan las seis imágenes actuales como `:anterior`:
 
    ```bash
-   for i in postgres api broker gestion caddy; do sudo docker tag "canario-$i:latest" "canario-$i:anterior"; done
+   for i in redis postgres api broker gestion caddy; do sudo docker tag "canario-$i:latest" "canario-$i:anterior"; done
    ```
+
+   **Primera actualización tras el plan C4 (15 de diciembre de 2026):** en el VPS todavía no existe `canario-redis` (el redis que corre es la imagen oficial, `redis:8.10.2-alpine` fijada por digest en el `docker-compose.yml` anterior), así que esa vez `redis` se quita del bucle y se apunta que no tiene `:anterior`. No es una falta como la de abajo, pero tiene la misma consecuencia: si hay que revertir esa versión, `canario-redis` se queda en la nueva (el compose del VPS ya es el nuevo; más abajo, "Revertir" y su límite). Desde la siguiente actualización, el bucle va con las seis.
 
    Si el bucle falla porque falta alguna imagen, o no está `~/canario-imagenes.tar`, **se para antes del `docker load`**: sin eso no hay a qué volver. Se guarda lo que corre a partir de las `:anterior` que sí se crearon (`sudo docker save canario-postgres:anterior canario-api:anterior ... -o ~/canario-imagenes-anterior.tar` y `chown` al usuario), y lo que falta se apunta: esa imagen no se podrá revertir. Pasó el 20 de noviembre de 2026. Cada `docker load` se había seguido de un `rm` del fichero, en contra del paso 2, y además faltaba `canario-gestion`. `gestion` no corre como servicio y esa versión no cambiaba `db/init/`, así que se siguió sin su `:anterior`.
 
-   El `docker load` mueve `:latest` a las imágenes nuevas y deja las viejas sin nombre, y una limpieza de imágenes sin usar las borraría. Con `:anterior` siguen ahí. Los ficheros **nunca se borran** tras cargarlos. Solo cuando la carga ha ido bien (las cinco imágenes con la fecha nueva, como en el paso 2) se rotan los ficheros:
+   El `docker load` mueve `:latest` a las imágenes nuevas y deja las viejas sin nombre, y una limpieza de imágenes sin usar las borraría. Con `:anterior` siguen ahí. Los ficheros **nunca se borran** tras cargarlos. Solo cuando la carga ha ido bien (las seis imágenes con la fecha nueva, como en el paso 2) se rotan los ficheros:
 
    ```bash
    mv -f ~/canario-imagenes.tar ~/canario-imagenes-anterior.tar
@@ -220,10 +222,10 @@ Lo mismo con las copias de seguridad: sus comprobaciones con `cmp` están en "Co
 
 ### Revertir
 
-Si la versión nueva falla, se vuelve a la anterior con las imágenes que se guardaron al actualizar. **Las cinco juntas, API y SPA incluidas**: nunca una sola (arriba). En el VPS (bash), desde `~/apps/canario`:
+Si la versión nueva falla, se vuelve a la anterior con las imágenes que se guardaron al actualizar. **Las seis juntas, API y SPA incluidas**: nunca una sola (arriba). En el VPS (bash), desde `~/apps/canario`:
 
 ```bash
-for i in postgres api broker gestion caddy; do sudo docker tag "canario-$i:anterior" "canario-$i:latest"; done
+for i in redis postgres api broker gestion caddy; do sudo docker tag "canario-$i:anterior" "canario-$i:latest"; done
 sudo docker compose -f docker-compose.yml -f compose.produccion.yaml up -d --wait --force-recreate
 ```
 
@@ -236,7 +238,7 @@ sudo docker load -i ~/canario-imagenes-anterior.tar
 Se comprueba, igual que tras cada actualización, que cada contenedor corre la imagen que lleva ahora `:latest`: el `.Image` del contenedor tiene que ser el `.Id` de la imagen. Un `up -d` que no recrea un contenedor lo deja con la versión de antes sin avisar. El cartero no tiene imagen propia: se compara con `canario-api`. En una sola línea, porque al pegar varias en la sesión SSH se cuelan caracteres de control (`^[[200~`):
 
 ```bash
-for s in postgres api broker caddy cartero; do i=$s; [ "$s" = cartero ] && i=api; c=$(sudo docker compose -f docker-compose.yml -f compose.produccion.yaml ps -q "$s"); echo "$s $(sudo docker inspect --format '{{.Image}}' "$c") $(sudo docker image inspect --format '{{.Id}}' "canario-$i")"; done
+for s in redis postgres api broker caddy cartero; do i=$s; [ "$s" = cartero ] && i=api; c=$(sudo docker compose -f docker-compose.yml -f compose.produccion.yaml ps -q "$s"); echo "$s $(sudo docker inspect --format '{{.Image}}' "$c") $(sudo docker image inspect --format '{{.Id}}' "canario-$i")"; done
 ```
 
 Las dos columnas de cada fila tienen que ser iguales. Revertir no deshace datos ni esquema: sin migraciones, solo vale si la versión nueva no cambió `db/init/` (arriba, "Actualizar una instalación existente"). La etiqueta `:anterior` se pisa en la siguiente actualización: guarda una sola versión atrás.

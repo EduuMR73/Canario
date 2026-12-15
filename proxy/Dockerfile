@@ -67,6 +67,15 @@ RUN setcap -r /usr/bin/caddy \
  && chown root:root /config/caddy \
  && chmod 0755 /config/caddy
 
+# Arreglos de seguridad de Alpine que la imagen oficial todavía no trae
+# (busybox y OpenSSL, HIGH con arreglo; plan C4). Cada paquete con su versión
+# mínima arreglada (>=, no =: Alpine retira las revisiones antiguas de sus
+# espejos y un = dejaría de construir). Sin apk upgrade (subiría todo sin
+# fijar), sin --repository ni -X (solo los repositorios de la imagen) y sin
+# --allow-untrusted (solo paquetes firmados). La versión exacta instalada la
+# comprueba la batería de escaneos (e) contra VERSIONES_EXACTAS.
+RUN apk add --no-cache 'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32' 'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0'
+
 # La configuración va dentro de la imagen, de root y de solo lectura para Caddy:
 # no hay montaje que alguien pueda cambiar en caliente. Los dos Caddyfile (el
 # local, que es el que Caddy carga por defecto, y el de producción, que elige

@@ -2,13 +2,22 @@ name: canario
 
 services:
   redis:
-    # Imagen fijada por versión y por digest: la versión es legible para humanos
-    # y el digest garantiza que el contenido es exactamente el que revisamos,
-    # aunque alguien republique la etiqueta (defensa ante cadena de suministro).
-    image: redis:8.10.2-alpine@sha256:9f8d2d789b9a1d1e3f283f979aa9cbf393373806472e1ccd460e2f9c869b833b
+    # Imagen propia (redis_imagen/Dockerfile) sobre la oficial fijada por versión y por
+    # digest: la versión es legible para humanos y el digest garantiza que el
+    # contenido es exactamente el que revisamos, aunque alguien republique la
+    # etiqueta (defensa ante cadena de suministro). Solo sube los paquetes de
+    # Alpine con arreglos de seguridad que la oficial aún no trae (plan C4).
+    # El directorio es redis_imagen/ y no redis/: un redis/ en la raíz del
+    # repositorio choca con el paquete redis de Python (redis-py). ruff lo
+    # clasificaba como módulo propio y desordenaba los import, y un
+    # "import redis" ejecutado desde la raíz podría resolverse a ese
+    # directorio (paquete de espacio de nombres) en vez de a redis-py.
+    build:
+      context: ./redis_imagen
     # Usuario sin privilegios: si el proceso se compromete, no es root dentro
-    # del contenedor.
-    user: redis
+    # del contenedor. Numérico y el mismo que declara redis_imagen/Dockerfile (999 es
+    # redis y 1000 su grupo en la imagen oficial): una sola fuente.
+    user: "999:1000"
     restart: unless-stopped
     command:
       - redis-server
@@ -521,14 +530,16 @@ services:
     # Sin él, cada correo deja EVENTO correo_aplazado y después
     # correo_fallido en el log del cartero. En producción el cartero entrega
     # al proveedor (compose.produccion.yaml).
-    # Imagen fijada por versión y por digest, como el resto. v1.34.0 trae
-    # golang.org/x/net v0.62.0 (go.mod de la etiqueta). Su manifiesto amd64
-    # (sha256:5040a9c533087d25dcb8f2ac748f45c9be5f7bc1d9fe5b860afb9597a2471d57)
-    # se subió el 2026-11-17T07:07:16Z, comprobado en Docker Hub el 8 de
-    # diciembre de 2026: cumple los 14 días. mailpit no está en
-    # MANIFIESTOS_AMD64 de verificar_escaneos.py, así que esa espera se
-    # comprueba a mano, como hasta ahora.
-    image: axllent/mailpit:v1.34.0@sha256:23a2ef85bc50853ab3093645d1d64679afd8887e89da5e48a88940c172591a4e
+    # Imagen propia (mailpit/Dockerfile) sobre la oficial v1.34.0, fijada por
+    # versión y por digest como el resto, que solo sube los paquetes de Alpine
+    # con arreglos de seguridad que la oficial aún no trae (plan C4). v1.34.0
+    # trae golang.org/x/net v0.62.0 (go.mod de la etiqueta). Su manifiesto
+    # amd64 (sha256:5040a9c533087d25dcb8f2ac748f45c9be5f7bc1d9fe5b860afb9597a2471d57)
+    # se subió el 2026-11-17T07:07:16Z (Docker Hub): cumple los 14 días. Desde
+    # el plan C4 está en MANIFIESTOS_AMD64 de verificar_escaneos.py, que lo
+    # comprueba en cada ejecución.
+    build:
+      context: ./mailpit
     profiles:
       - desarrollo
     restart: unless-stopped

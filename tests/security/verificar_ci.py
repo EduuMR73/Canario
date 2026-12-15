@@ -15,8 +15,11 @@ constantes literales, y el plazo global de la auditoría con sus literales, y
 los jobs pip_audit y npm_audit con lo que llega a ejecutarse en ellos, y
 que ningún .py de app, tests o scripts lleva shebang, y ruff.toml con
 exactamente sus claves y valores, sin otra configuración de ruff en app,
-tests o scripts ni exenciones de fichero en sus .py).
-Después aplica 358 mutantes, cada
+tests o scripts ni exenciones de fichero en sus .py, y C4: los paquetes de apk
+y apt de los Dockerfiles contra VERSIONES_EXACTAS de verificar_escaneos.py, la
+orden de apt como doble literal, redis en producción, las formas cerradas de e)
+y los pares de su comparador).
+Después aplica 374 mutantes, cada
 uno sobre una copia en memoria, y exige que salga
 su motivo literal entre los motivos (o entre los SIN CONCLUSION, en los
 mutantes de la firma y de los prefijos) (plan del CI, v3 §5.1 a v9, y oleada 1). Los de ejecución (MUTANTES_EJECUCION) se miden con
@@ -78,7 +81,17 @@ reposo con sus formas literales en marca_antes, en_reposo y api_desde (351,
 con len(eventos), como en el fallo original (353), las navegaciones del
 inventario selladas aquí (354) y, de ejecución, un fallo corriente que
 ventana_navegacion ignora como si fuera un fallo_cuerpo (356, rehecho en la
-tercera vuelta).
+tercera vuelta). 359 a 373, los de C4 (plan C4 v2 y enmienda v2.1, Trivy e),
+todos estáticos y de _reglas_c4: apk add sin >= o con = (359 y 360), apk
+upgrade (361), otro repositorio (362), apt fuera de ORDEN_APT_API o con -t
+(363 y 364), un paquete del Dockerfile sin fila en VERSIONES_EXACTAS y una
+fila sin su paquete (365 y 366), redis_imagen/Dockerfile fuera de FROM_ESPERADOS
+(367), redis sin !reset en producción (368), una forma cerrada de e) distinta
+de su copia (369), los pares del comparador cambiados (370; el comparador
+invertido en la imagen lo mata en ejecución el control (a) de e)), una fila
+sin fecha literal (371), ORDEN_APT_API de la batería relajado (372) y una
+marca de excepción de los 14 días con el motivo vacío (373), y 374, la lista
+blanca de escritores de log de f) neutralizada (tercera vuelta de C4).
 Además, 6 casos de YAML fuera del subconjunto que se admite tienen que dar SIN
 CONCLUSION.
 
@@ -439,7 +452,12 @@ CADENA_SIN_C1 = ("CANARIO_" + "SIN_C1").encode()
 # no está en ninguna de las dos da motivo: si no, entraría con el modo del
 # anfitrión sin que nadie lo decida. Sin --chmod: con a=r,u+w,a+X un fichero
 # en 755 salió 755 en el run 2 (BuildKit da x con X si ya tenía alguna).
-DOCKERFILES_C5 = ("Dockerfile", "proxy/Dockerfile")
+# Desde el plan C4 son los cinco Dockerfiles del repositorio (los de redis y
+# mailpit son nuevos; db/Dockerfile entra también, para que la lista sea la de
+# todos los Dockerfiles: lo exige _reglas_c4). Los tres sin COPY tienen sus
+# entradas vacías en las tablas: un COPY nuevo en ellos da motivo, y la regla
+# de "# syntax=" también los cubre.
+DOCKERFILES_C5 = ("Dockerfile", "proxy/Dockerfile", "db/Dockerfile", "redis_imagen/Dockerfile", "mailpit/Dockerfile")
 # Literal propio, escrito a mano; DESTINO es el destino de cada COPY.
 ORDEN_C5 = "find DESTINO -type d -exec chmod 0755 {} + && find DESTINO -type f -exec chmod 0644 {} +"
 # Origen y destino de cada COPY de la tabla, y el destino de su RUN.
@@ -448,6 +466,9 @@ TABLA_C5 = {
     "proxy/Dockerfile": {"Caddyfile Caddyfile.produccion global.caddy servidor.caddy comun.caddy /etc/caddy/":
                          "/etc/caddy",
                          "estatico/ /srv/estatico/": "/srv/estatico"},
+    "db/Dockerfile": {},
+    "redis_imagen/Dockerfile": {},
+    "mailpit/Dockerfile": {},
 }
 # El control de C5 de ejecutar_ci.py (BASES_CONTROL_C5) se construye sobre la
 # base final de cada imagen: la última etapa de su Dockerfile.
@@ -463,10 +484,14 @@ EXENTOS_C5 = {
                          ("COPY --from=spa --chown=node:node angular.json tsconfig.json tsconfig.app.json "
                           "tsconfig.spec.json ./"),
                          "COPY --from=spa --chown=node:node src/ src/"),
+    "db/Dockerfile": (),
+    "redis_imagen/Dockerfile": (),
+    "mailpit/Dockerfile": (),
 }
 # COPY --from=<etapa>: copian de otra etapa de la misma imagen, no del
 # contexto, así que no son de C5.
-ETAPAS_C5 = {"Dockerfile": ("construccion",), "proxy/Dockerfile": ("compilacion",)}
+ETAPAS_C5 = {"Dockerfile": ("construccion",), "proxy/Dockerfile": ("compilacion",), "db/Dockerfile": (),
+             "redis_imagen/Dockerfile": (), "mailpit/Dockerfile": ()}
 
 
 def p(texto=""):
@@ -2686,11 +2711,199 @@ def _reglas_gitleaks(arbol, motivos):
         motivos.append(f"gitleaks sin --gitleaks-ignore-path en la orden: {ESCANEOS}")
 
 
+# C4 (plan C4 v2 y enmienda v2.1, Trivy e): los paquetes que suben los
+# Dockerfiles con apk o apt, estáticos. verificar_ci.py no tiene Docker ni red,
+# así que no compara versiones: lo que se ejecuta lo mide e) de
+# verificar_escaneos.py (igualdad exacta, el comparador con sus pares y la base
+# sin actualizar). Aquí, literales escritos a mano y comparados con lo que hay:
+# - cada Dockerfile del repositorio con su imagen de VERSIONES_EXACTAS;
+DOCKERFILES_C4 = {"Dockerfile": "api", "proxy/Dockerfile": "caddy", "db/Dockerfile": "postgres",
+                  "redis_imagen/Dockerfile": "redis", "mailpit/Dockerfile": "mailpit"}
+# - la orden de apt de la API, doble literal: tiene que ser igual a
+#   ORDEN_APT_API de la batería y a la única línea RUN con apt del Dockerfile;
+ORDEN_APT_API_C4 = ("apt-get update && apt-get install -y --no-install-recommends --only-upgrade libc6 libc-bin "
+                    "libssl3t64 openssl openssl-provider-legacy libzstd1 && rm -rf /var/lib/apt/lists/*")
+# - apk add solo con --no-cache y cada paquete como 'nombre>=versión' (>=: ni
+#   sin versión, ni > ni =); sin apk upgrade, sin otros repositorios y sin
+#   paquetes sin firma;
+OPCIONES_APK_C4 = ["--no-cache"]
+PATRON_APK_C4 = re.compile(r"'([a-z0-9][a-z0-9_.+-]*)>=([0-9][A-Za-z0-9._+~-]*)'")
+OPCIONES_APK_PROHIBIDAS = ("-X", "--repository", "--repositories-file", "--allow-untrusted", "--keys-dir")
+# - redis en producción, construido en el PC y nunca en el VPS;
+COMPOSE_PRODUCCION = "compose.produccion.yaml"
+REDIS_PRODUCCION_C4 = "  redis:\n    build: !reset null\n    image: canario-redis\n    pull_policy: never\n"
+# - copias literales de las formas cerradas de las líneas publicables de e),
+#   comparadas por AST (como las del filtro, mutante 270);
+NOMBRES_FORMAS_C4 = ("PATRON_ID_AVISO", "PATRON_PAQUETE", "PATRON_VERSION", "FORMA_DESCONOCIDA_E")
+FORMAS_C4 = ('PATRON_ID_AVISO = re.compile(r"CVE-[0-9]{4}-[0-9]{4,7}|GHSA(-[23456789cfghjmpqrvwx]{4}){3}")\n'
+             'PATRON_PAQUETE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+/-]{0,127}")\n'
+             'PATRON_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+~:_-]{0,63}")\n'
+             'FORMA_DESCONOCIDA_E = "forma desconocida"\n')
+# - los pares de control del comparador de e), copia literal, y que e) los usa;
+CONTROL_COMPARADOR_C4 = {
+    "alpine": (("1.37.0-r31", "1.37.0-r32", "<"), ("1.37.0-r32", "1.37.0-r31", ">"),
+               ("3.5.9-r2", "3.5.10-r0", "<"), ("3.5.10-r0", "3.5.9-r2", ">"),
+               ("3.5.10-r0", "3.5.10-r0", "=")),
+    "debian": (("1.5.7+dfsg-1", "1.5.7+dfsg-1+deb13u1", "<"), ("1.5.7+dfsg-1+deb13u1", "1.5.7+dfsg-1", ">"),
+               ("3.5.9-1~deb13u1", "3.5.10-1~deb13u1", "<"), ("3.5.10-1~deb13u1", "3.5.9-1~deb13u1", ">"),
+               ("3.5.10-1~deb13u1", "3.5.10-1~deb13u1", "=")),
+}
+# - cada fila de VERSIONES_EXACTAS con su fecha literal de publicación (UTC) y,
+#   si lleva la marca de excepción de los 14 días, con un motivo literal no
+#   vacío.
+# - la lista blanca de escritores de log de f) (tercera vuelta): ESCRITOR_LOG
+#   es el literal stderr y seccion_f compara con él, en local y en producción,
+#   con su control. Las condiciones, como las da ast.unparse.
+ESCRITOR_LOG_C4 = "stderr"
+CONDICIONES_LOG_C4 = ("all((x == ESCRITOR_LOG for x in real['escritores_log']))",
+                      "all((x == ESCRITOR_LOG for x in produccion['escritores_log']))")
+PATRON_FECHA_C4 = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+PATRON_APT_C4 = re.compile(r"\b(apt|apt-get|aptitude|dpkg)\b")
+PATRON_APT_DESTINO_C4 = re.compile(r"(^|\s)(-t|--target-release|--default-release)(\s|=|$)")
+
+
+def _logicas_dockerfile(texto):
+    """Las instrucciones de un Dockerfile, una por elemento, sin comentarios y
+    con las líneas partidas con barra invertida unidas (como lineas_logicas de
+    verificar_escaneos.py)."""
+    logicas, actual = [], ""
+    for linea in texto.splitlines():
+        if linea.lstrip().startswith("#"):
+            continue
+        actual += linea.rstrip()
+        if actual.endswith("\\"):
+            actual = actual[:-1] + " "
+            continue
+        if actual.strip():
+            logicas.append(actual.strip())
+        actual = ""
+    if actual.strip():
+        logicas.append(actual.strip())
+    return logicas
+
+
+def _apk_de(ruta, logicas, motivos):
+    """Los paquetes de los apk add de un Dockerfile, con los motivos de C4 de
+    cada orden apk (separadas por && o ;)."""
+    paquetes = []
+    for linea in logicas:
+        if not linea.upper().startswith("RUN "):
+            continue
+        for orden in re.split(r"&&|;", linea[4:]):
+            palabras = orden.split()
+            if not palabras or palabras[0] != "apk":
+                continue
+            if any(x in OPCIONES_APK_PROHIBIDAS or x.startswith(("--repository=", "--repositories-file=",
+                                                                  "--keys-dir="))
+                   for x in palabras):
+                motivos.append(f"C4 apk con otro repositorio o sin firma: {ruta}")
+            accion = next((x for x in palabras[1:] if not x.startswith("-")), None)
+            # -u es --upgrade de apk add (sube también lo que ya está); -U es
+            # otra cosa (--update-cache) y no cuenta.
+            if accion == "upgrade" or "--upgrade" in palabras or "-u" in palabras:
+                motivos.append(f"C4 apk upgrade: {ruta}")
+            if accion != "add":
+                continue
+            resto = palabras[palabras.index("add") + 1:]
+            if [x for x in resto if x.startswith("-")] != OPCIONES_APK_C4:
+                motivos.append(f"C4 apk add con opciones distintas de --no-cache: {ruta}")
+            for x in resto:
+                if x.startswith("-"):
+                    continue
+                m = PATRON_APK_C4.fullmatch(x)
+                if m is None:
+                    motivos.append(f"C4 apk add sin >= en un paquete: {ruta}")
+                else:
+                    paquetes.append(m.group(1))
+    return paquetes
+
+
+def _reglas_c4(arbol, motivos):
+    """C4: los paquetes de apk y apt de los Dockerfiles contra las tablas de
+    e), el doble literal de apt, redis en producción, las formas cerradas y
+    los pares del comparador. Cada motivo lleva la ruta o el nombre."""
+    escaneos = _modulo(arbol, ESCANEOS)
+    if _literal(_valor_unico(escaneos, "ORDEN_APT_API")) != ORDEN_APT_API_C4:
+        motivos.append(f"C4 ORDEN_APT_API de la bateria distinta del literal: {ESCANEOS}")
+    del_repo = sorted(r for r in arbol if pathlib.PurePosixPath(r).name == "Dockerfile"
+                      or pathlib.PurePosixPath(r).name.startswith("Dockerfile.")
+                      or pathlib.PurePosixPath(r).name.endswith(".Dockerfile"))
+    if del_repo != sorted(DOCKERFILES_C4) or sorted(DOCKERFILES_C5) != sorted(DOCKERFILES_C4):
+        motivos.append(f"C4 los Dockerfiles del repositorio no son los de DOCKERFILES_C4 y DOCKERFILES_C5: {del_repo}")
+    froms = _valor_unico(escaneos, "FROM_ESPERADOS")
+    claves = sorted(_literal(k) for k in froms.keys) if isinstance(froms, ast.Dict) and None not in froms.keys else None
+    trivy = _literal(_valor_unico(escaneos, "DOCKERFILES_TRIVY"))
+    if claves != sorted(DOCKERFILES_C4) or not isinstance(trivy, dict) or sorted(trivy) != sorted(DOCKERFILES_C4):
+        motivos.append(f"C4 FROM_ESPERADOS o DOCKERFILES_TRIVY no cubren exactamente los Dockerfiles: {ESCANEOS}")
+    exactas = _literal(_valor_unico(escaneos, "VERSIONES_EXACTAS"))
+    if not isinstance(exactas, dict) or not all(isinstance(f, dict) for f in exactas.values()):
+        motivos.append(f"C4 VERSIONES_EXACTAS no es un literal de imagen a paquetes: {ESCANEOS}")
+        exactas = {}
+    for imagen, filas in sorted(exactas.items()):
+        for paquete, fila in sorted(filas.items()):
+            if not (isinstance(fila, tuple) and len(fila) == 3 and isinstance(fila[0], str)):
+                motivos.append(f"C4 fila de VERSIONES_EXACTAS sin la forma (version, fecha, excepcion): {imagen} {paquete}")
+                continue
+            _, fecha, excepcion = fila
+            if not (isinstance(fecha, str) and PATRON_FECHA_C4.fullmatch(fecha)):
+                motivos.append(f"C4 fila de VERSIONES_EXACTAS sin fecha literal: {imagen} {paquete}")
+            if excepcion is not None and not (isinstance(excepcion, str) and excepcion.strip()):
+                motivos.append(f"C4 fila de VERSIONES_EXACTAS con excepcion sin motivo literal: {imagen} {paquete}")
+    for ruta, imagen in sorted(DOCKERFILES_C4.items()):
+        if ruta not in arbol:
+            motivos.append(f"C4 falta {ruta}")
+            continue
+        logicas = _logicas_dockerfile(_texto(arbol, ruta))
+        apt = [x for x in logicas if x.upper().startswith("RUN ") and PATRON_APT_C4.search(x)]
+        if imagen == "api":
+            if apt != ["RUN " + ORDEN_APT_API_C4]:
+                motivos.append(f"C4 apt fuera de ORDEN_APT_API: {ruta}")
+            if any("sources.list" in x or "/etc/apt" in x or (PATRON_APT_C4.search(x) and PATRON_APT_DESTINO_C4.search(x))
+                   for x in logicas):
+                motivos.append(f"C4 apt con -t o con las fuentes de apt: {ruta}")
+            paquetes = ORDEN_APT_API_C4.split("--only-upgrade ", 1)[1].split(" && ", 1)[0].split()
+        else:
+            if apt:
+                motivos.append(f"C4 apt en un Dockerfile de Alpine: {ruta}")
+            paquetes = _apk_de(ruta, logicas, motivos)
+        tabla = set(exactas.get(imagen) or {})
+        if len(paquetes) != len(set(paquetes)) or set(paquetes) - tabla:
+            motivos.append(f"C4 paquete del Dockerfile sin fila en VERSIONES_EXACTAS: {ruta}")
+        if tabla - set(paquetes):
+            motivos.append(f"C4 fila de VERSIONES_EXACTAS sin su paquete en el Dockerfile: {ruta}")
+    produccion = _texto(arbol, COMPOSE_PRODUCCION) if COMPOSE_PRODUCCION in arbol else ""
+    if produccion.count(REDIS_PRODUCCION_C4) != 1:
+        motivos.append(f"C4 redis sin build !reset null, image canario-redis y pull_policy never: {COMPOSE_PRODUCCION}")
+    copia = _definiciones(ast.parse(FORMAS_C4), set(NOMBRES_FORMAS_C4))
+    reales = _definiciones(escaneos, set(NOMBRES_FORMAS_C4))
+    for nombre in NOMBRES_FORMAS_C4:
+        if reales.get(nombre) is None or reales[nombre] != copia[nombre]:
+            motivos.append(f"C4 forma cerrada de e) distinta de la copia: {nombre}")
+    if _literal(_valor_unico(escaneos, "CONTROL_COMPARADOR")) != CONTROL_COMPARADOR_C4:
+        motivos.append(f"C4 pares del comparador de e) distintos de la copia: {ESCANEOS}")
+    funciones = [n for n in escaneos.body if isinstance(n, ast.FunctionDef) and n.name == "comprobar_versiones_exactas"]
+    if (len(funciones) != 1 or not _lecturas(funciones[0], "CONTROL_COMPARADOR")
+            or not any(_nombre_llamada(c) == "comparar_en_imagen" for c in ast.walk(funciones[0])
+                       if isinstance(c, ast.Call))
+            or not any(isinstance(c, ast.Call) and _nombre_llamada(c) == "comprobar_versiones_exactas"
+                       for f in escaneos.body if isinstance(f, ast.FunctionDef) and f.name == "seccion_e"
+                       for c in ast.walk(f))):
+        motivos.append(f"C4 e) no compara con los pares de CONTROL_COMPARADOR: {ESCANEOS}")
+    seccion_f = [n for n in escaneos.body if isinstance(n, ast.FunctionDef) and n.name == "seccion_f"]
+    condiciones = sorted(ast.unparse(c.args[1]) for f in seccion_f for c in ast.walk(f)
+                         if isinstance(c, ast.Call) and _nombre_llamada(c) == "negativo" and len(c.args) >= 3
+                         and ast.unparse(c.args[2]) == "control_escritores")
+    if (_literal(_valor_unico(escaneos, "ESCRITOR_LOG")) != ESCRITOR_LOG_C4
+            or condiciones != sorted(CONDICIONES_LOG_C4)):
+        motivos.append(f"C4 f) sin la lista blanca literal de escritores de log: {ESCANEOS}")
+
+
 def revisar(arbol):
     """Devuelve (motivos, sin_conclusion)."""
     motivos, sin_conclusion = [], []
     _reglas_github(arbol, motivos)
     _reglas_c5(arbol, motivos, sin_conclusion)
+    _reglas_c4(arbol, motivos)
     for ruta in (CI, CONTROL):
         if ruta not in arbol:
             continue
@@ -3127,6 +3340,9 @@ MODOS = "tests/security/modos_montaje.py"
 B1_CAUSA_P6 = "tests/produccion/b1_causa_p6.py"
 DOCKERFILE = "Dockerfile"
 PROXY_DOCKERFILE = "proxy/Dockerfile"
+DB_DOCKERFILE = "db/Dockerfile"
+REDIS_DOCKERFILE = "redis_imagen/Dockerfile"
+MAILPIT_DOCKERFILE = "mailpit/Dockerfile"
 COPY_API = "COPY app/ /srv/app/\n"
 # Las dos bases finales, para el mutante 198.
 BASE_CADDY = "caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0"
@@ -3454,9 +3670,9 @@ MUTANTES = [
     # literal tras los COPY del contexto.
     # Oleada 1b (§2.5): 187 y 188 cambian de oráculo frente a la v6; las
     # líneas son las del COPY en los Dockerfile ya editados (37 y 76).
-    (187, en_fichero(DOCKERFILE, COPY_API + RUN_API, COPY_API), "C5 sin RUN chmod literal tras el COPY: Dockerfile:37"),
+    (187, en_fichero(DOCKERFILE, COPY_API + RUN_API, COPY_API), "C5 sin RUN chmod literal tras el COPY: Dockerfile:48"),
     (188, en_fichero(PROXY_DOCKERFILE, "\nCOPY Caddyfile ", "\nCOPY --chmod=a=r,u+w,a+X Caddyfile "),
-     "C5 COPY de la tabla con --chmod: proxy/Dockerfile:76"),
+     "C5 COPY de la tabla con --chmod: proxy/Dockerfile:85"),
     (189, nuevo_al_final(PROXY_DOCKERFILE, "COPY extra /x/\n"),
      "C5 COPY del contexto fuera de la tabla: proxy/Dockerfile"),
     # Oleada 1, de ejecución (MUTANTES_EJECUCION): el motivo es una línea de la
@@ -3484,7 +3700,7 @@ MUTANTES = [
     # el control sobre otra base. 86 es la línea del COPY de estatico/.
     (196, en_fichero(PROXY_DOCKERFILE, "find /srv/estatico -type f -exec chmod 0644",
                      "find /srv/estatico -type f -exec chmod 0666"),
-     "C5 sin RUN chmod literal tras el COPY: proxy/Dockerfile:86"),
+     "C5 sin RUN chmod literal tras el COPY: proxy/Dockerfile:95"),
     (197, en_fichero(EJECUTAR_CI, "find DESTINO -type f -exec chmod 0644 {} +\"\n",
                      "find DESTINO -type f -exec chmod 0640 {} +\"\n"),
      "C5 control con una orden distinta de la de los Dockerfile"),
@@ -4063,6 +4279,82 @@ MUTANTES = [
     (358, en_fichero(SPA, "    while abiertas and time.monotonic() < limite:\n",
                      "    while abiertas and time.monotonic() < limite - PLAZO_REPOSO_S:\n"),
      MOTIVO_PUERTA_SPA),
+    # Plan C4 (Trivy e), v2 y enmienda v2.1, numeración desde el 359. Todos
+    # estáticos y los mata _reglas_c4 salvo que se diga otra cosa. No hay
+    # mutante de "una exacta por debajo del mínimo del Dockerfile" (el 367 de
+    # la v2, retirado en la v2.1): verificar_ci no tiene Docker ni red para
+    # comparar versiones, y además sobra, porque el build instala una versión
+    # >= que el mínimo y la igualdad exacta de e) (verificar_escaneos.py) da
+    # FALLA con la versión real. "FROM fuera de la lista" ya lo mata g) en
+    # ejecución.
+    # 359: un paquete de apk add sin >= (proxy/Dockerfile, busybox sin versión).
+    (359, en_fichero(PROXY_DOCKERFILE, "'busybox>=1.37.0-r32' 'busybox-binsh", "'busybox' 'busybox-binsh"),
+     f"C4 apk add sin >= en un paquete: {PROXY_DOCKERFILE}"),
+    # 360: = en lugar de >= (redis_imagen/Dockerfile).
+    (360, en_fichero(REDIS_DOCKERFILE, "'libssl3>=3.5.10-r0'", "'libssl3=3.5.10-r0'"),
+     f"C4 apk add sin >= en un paquete: {REDIS_DOCKERFILE}"),
+    # 361: un apk upgrade (mailpit/Dockerfile), que subiría todo sin fijar.
+    (361, en_fichero(MAILPIT_DOCKERFILE, "USER 10003:10003\n", "RUN apk upgrade --no-cache\nUSER 10003:10003\n"),
+     f"C4 apk upgrade: {MAILPIT_DOCKERFILE}"),
+    # 362: --repository a otro repositorio (db/Dockerfile).
+    (362, en_fichero(DB_DOCKERFILE, "RUN apk add --no-cache 'busybox",
+                     "RUN apk add --no-cache --repository https://dl-cdn.alpinelinux.org/alpine/edge/main 'busybox"),
+     f"C4 apk con otro repositorio o sin firma: {DB_DOCKERFILE}"),
+    # 363: la orden de apt sin --only-upgrade (instalaría lo que no está).
+    (363, en_fichero(DOCKERFILE, "--only-upgrade libc6", "libc6"), f"C4 apt fuera de ORDEN_APT_API: {DOCKERFILE}"),
+    # 364: apt con -t (otra rama de Debian).
+    (364, en_fichero(DOCKERFILE, "apt-get install -y --no-install-recommends",
+                     "apt-get install -y -t trixie-backports --no-install-recommends"),
+     f"C4 apt con -t o con las fuentes de apt: {DOCKERFILE}"),
+    # 365: un paquete en el Dockerfile sin fila en VERSIONES_EXACTAS.
+    (365, en_fichero(PROXY_DOCKERFILE, "'libssl3>=3.5.10-r0'", "'libssl3>=3.5.10-r0' 'zlib>=1.3.2-r1'"),
+     f"C4 paquete del Dockerfile sin fila en VERSIONES_EXACTAS: {PROXY_DOCKERFILE}"),
+    # 366: una fila de la tabla sin su paquete en el Dockerfile (libxml2).
+    (366, en_fichero(DB_DOCKERFILE, " 'libxml2>=2.13.9-r5'", ""),
+     f"C4 fila de VERSIONES_EXACTAS sin su paquete en el Dockerfile: {DB_DOCKERFILE}"),
+    # 367 (368 de la v2): redis_imagen/Dockerfile fuera de FROM_ESPERADOS. El de
+    # DOCKERFILES_C5 es una constante de este fichero, que un mutante sobre el
+    # árbol no puede cambiar; la regla la compara igual con los Dockerfiles
+    # del repositorio.
+    (367, en_fichero(ESCANEOS, '    "redis_imagen/Dockerfile": [IMG_REDIS_BASE],\n', ""),
+     f"C4 FROM_ESPERADOS o DOCKERFILES_TRIVY no cubren exactamente los Dockerfiles: {ESCANEOS}"),
+    # 368 (369 de la v2): redis sin build !reset null en producción.
+    (368, en_fichero(COMPOSE_PRODUCCION, "  redis:\n    build: !reset null\n", "  redis:\n"),
+     f"C4 redis sin build !reset null, image canario-redis y pull_policy never: {COMPOSE_PRODUCCION}"),
+    # 369 (370 de la v2, QA K1): la forma cerrada de la versión relajada en
+    # e); lo mata la comparación por AST con la copia de FORMAS_C4.
+    (369, en_fichero(ESCANEOS, 'PATRON_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+~:_-]{0,63}")',
+                     'PATRON_VERSION = re.compile(r".+")'),
+     "C4 forma cerrada de e) distinta de la copia: PATRON_VERSION"),
+    # 370 (371 de la v2, QA K1): el comparador invertido. Invertir el
+    # comparador de la imagen lo mata en ejecución el control (a) de e), que
+    # da SIN CONCLUSION (verificar_escaneos.py, con Docker); aquí solo se
+    # comprueba de forma estática que los pares existen, que son la copia
+    # literal y que e) los usa, y el mutante invierte el resultado de un par.
+    (370, en_fichero(ESCANEOS, '("1.37.0-r31", "1.37.0-r32", "<"), ("1.37.0-r32", "1.37.0-r31", ">"),',
+                     '("1.37.0-r31", "1.37.0-r32", ">"), ("1.37.0-r32", "1.37.0-r31", "<"),'),
+     f"C4 pares del comparador de e) distintos de la copia: {ESCANEOS}"),
+    # 371 (QA K5 y S4): una fila de VERSIONES_EXACTAS sin fecha literal.
+    (371, en_fichero(ESCANEOS, '"libzstd1": ("1.5.7+dfsg-1+deb13u1", "2026-11-24T23:59:59Z", None)',
+                     '"libzstd1": ("1.5.7+dfsg-1+deb13u1", None, None)'),
+     "C4 fila de VERSIONES_EXACTAS sin fecha literal: api libzstd1"),
+    # 372 (QA K3): ORDEN_APT_API de la batería relajado (con curl); lo mata
+    # el doble literal ORDEN_APT_API_C4.
+    (372, en_fichero(ESCANEOS, '"libssl3t64 openssl openssl-provider-legacy libzstd1 && rm',
+                     '"libssl3t64 openssl openssl-provider-legacy libzstd1 curl && rm'),
+     f"C4 ORDEN_APT_API de la bateria distinta del literal: {ESCANEOS}"),
+    # 373 (revisores, confirmación final): la marca de excepción de los 14
+    # días con el motivo vacío.
+    (373, en_fichero(ESCANEOS, '        "libc6": ("2.41-12+deb13u6", "2026-12-08T23:59:59Z",\n'
+                               '                  "DSA-6693-1 arregla CVE-2026-136270 (HIGH): excepcion de seguridad"),\n',
+                     '        "libc6": ("2.41-12+deb13u6", "2026-12-08T23:59:59Z", ""),\n'),
+     "C4 fila de VERSIONES_EXACTAS con excepcion sin motivo literal: api libc6"),
+    # 374 (tercera vuelta de C4): la lista blanca de escritores de log de f)
+    # neutralizada (la condición local siempre cierta); lo mata _reglas_c4.
+    # Los mutantes de C6 empiezan en el 375.
+    (374, en_fichero(ESCANEOS, "             all(x == ESCRITOR_LOG for x in real[\"escritores_log\"]), control_escritores)",
+                     "             True, control_escritores)"),
+     f"C4 f) sin la lista blanca literal de escritores de log: {ESCANEOS}"),
 ]
 # Los mutantes cuyo motivo esperado sale como SIN CONCLUSION, no como motivo.
 MUTANTES_SIN_CONCLUSION = {93, 264, 265}
@@ -4362,8 +4654,8 @@ def bateria(arbol):
         for motivo in sin_conclusion:
             p(f"SIN CONCLUSION control: {motivo}")
     numeros = [n for n, _, _ in MUTANTES]
-    if numeros != list(range(1, 359)):
-        p(f"FALLA la lista de mutantes no es 1-358: {numeros}")
+    if numeros != list(range(1, 375)):
+        p(f"FALLA la lista de mutantes no es 1-374: {numeros}")
         mal = True
     control_k5 = control_k5_estatico(arbol) and control_k5_ejecucion(arbol)
     if not control_k5:

@@ -32,6 +32,17 @@ RUN python -m pip uninstall --yes --no-cache-dir pip \
  && useradd --system --uid 10001 --gid 10001 --no-create-home \
         --home-dir /nonexistent --shell /usr/sbin/nologin canario
 
+# Arreglos de seguridad de Debian que la imagen base todavía no trae (glibc,
+# OpenSSL y zstd, todos HIGH con arreglo en trixie-security; plan C4). Como
+# root y antes de USER, en una sola orden literal: la batería de escaneos (f)
+# exige que esta sea la ÚNICA orden con apt, apt-get o dpkg y que sea
+# exactamente ORDEN_APT_API. --only-upgrade: solo sube lo que ya está
+# instalado, nunca añade un paquete. Sin -t ni fuentes nuevas: lo que llega
+# es lo firmado por Debian en las fuentes de la imagen. La lista de apt se
+# borra en la misma capa. La versión exacta que queda instalada la comprueba
+# e) contra VERSIONES_EXACTAS (una revisión nueva se ve como FALLA).
+RUN apt-get update && apt-get install -y --no-install-recommends --only-upgrade libc6 libc-bin libssl3t64 openssl openssl-provider-legacy libzstd1 && rm -rf /var/lib/apt/lists/*
+
 COPY --from=construccion /opt/venv /opt/venv
 # El código pertenece a root: el usuario de la API puede leerlo, no modificarlo.
 COPY app/ /srv/app/

@@ -26,9 +26,20 @@ Qué prueba:
      nueva con menos de 14 días es PENDIENTE (sale en el resumen y no cambia el
      resultado global), con 14 o más es FALLA;
      caddy sin curl, libcurl ni brotli-libs;
-     api, caddy y postgres con el índice de la imagen base fijado cuyo manifiesto
+     las cinco con el índice de la imagen base fijado cuyo manifiesto
      linux/amd64 es el literal esperado (la plataforma que se ejecuta, la que
      cuenta para la espera de 14 días);
+     las cinco con la VERSIÓN EXACTA de cada paquete subido con apk o apt
+     (VERSIONES_EXACTAS, leída sin privilegios de la base de datos de paquetes
+     de la imagen construida): una revisión nueva es FALLA visible, se mira su
+     fecha y se actualiza el literal; cada fila con su fecha de publicación
+     literal (14 días o la excepción de seguridad, publicada en su línea);
+     controles: el comparador de versiones de la imagen con pares literales y
+     la base sin actualizar (BASE_CONTROL) con versiones anteriores
+     (INSTALADAS_BASE); redis con USER 999:1000 (el usuario redis de su
+     /etc/passwd) y mailpit con USER 10003:10003 (sin cuenta en /etc/passwd);
+     cada vulnerabilidad con arreglo sin declarar, en su propia línea FALLA
+     publicable, con cada campo validado por una forma cerrada;
      que Trivy informa para cada imagen la familia y la versión del sistema
      operativo de una tabla literal y que esa versión tiene soporte (EOSL);
      el control de "ninguna HIGH o CRITICAL con arreglo sin declarar" de cada
@@ -46,24 +57,20 @@ Qué prueba:
      configuración que reducen superficie: Caddy solo con HTTP/1.1
      (configuración adaptada y ALPN real en los tres puertos), sin ECH, sin el
      servidor ACME (acme_server, que es la barrera frente a go-jose/v3 3.0.5,
-     sin arreglo) y sin verificar nunca el certificado de otro (lista blanca
-     sobre la configuración adaptada);
+     sin arreglo), sin verificar nunca el certificado de otro (lista blanca
+     sobre la configuración adaptada) y con cada escritor de log exactamente
+     stderr (lista blanca; un log a fichero lo escribe timberjack con zstd,
+     camino de CVE-2026-116591; control: un Caddyfile con output file);
      mailpit solo con la configuración de TLS de servidor (lista blanca) y solo
-     en su red interna; y en la API, que apt nunca se ejecuta (ningún RUN lo
-     llama, USER propio y servicios en solo lectura).
-     postgres con libxml2 2.13.9-r2 (CVE-2026-86144, solo XInclude), sobre la
-     imagen construida por su ID y con su sistema de ficheros leído con docker
-     export (una pasada, sin extraer, con control de integridad: si el export no
-     es íntegro, SIN CONCLUSION): (a) el código fuente de xml.c de REL_18_7 no
-     usa XInclude; (b) los ELF que enlazan libxml2 son una lista literal, con
-     scanelf y comprobando que scanelf y el export listan los mismos ELF dentro
-     de sus raíces (y un ELF del export fuera de ellas es FALLA); (c) los
-     ficheros regulares de toda la imagen que contienen xmlXInclude,
-     xmlTextReader o xmlReaderFor son exactamente una lista literal (ninguno
-     bajo /usr/local). No detecta copias estáticas stripeadas con visibilidad
-     oculta; (a) solo cubre el código de xml.c; una extensión C nueva bajo
-     /usr/local/lib/postgresql solo la cubre la lista literal de (b), y solo si
-     enlaza libxml2 de forma dinámica (el VEX de esa CVE se sostiene en esto);
+     en su red interna; y en la API, que la única orden RUN con apt, apt-get o
+     dpkg es exactamente ORDEN_APT_API (--only-upgrade de una lista, sin -t ni
+     fuentes nuevas), con USER propio y servicios en solo lectura: en
+     ejecución apt nunca se ejecuta.
+     La invariante de XInclude de postgres (CVE-2026-86144, libxml2 2.13.9-r2:
+     xml.c, los ELF que enlazan libxml2 y los ficheros con los símbolos de
+     XInclude, con docker export) se retiró el 15 de diciembre de 2026 con su
+     declaración del VEX: db/Dockerfile instala libxml2 2.13.9-r5, que la
+     arregla. Se recupera del historial de git si vuelve a hacer falta.
      Las comprobaciones de alcanzabilidad de postgres (libcurl enlazada solo
      por el módulo OAuth de libpq, pg_hba.conf sin el método oauth, gzprintf y
      gzvprintf solo en la libz) se retiraron el 23 de noviembre de 2026 al
@@ -72,8 +79,10 @@ Qué prueba:
      vigila con lista blanca exacta verificar_esquema.py (au), y el resto ya no
      respalda ninguna afirmación;
   g) Trivy sobre los Dockerfiles (sin fallos HIGH o CRITICAL) y los FROM de
-     los tres Dockerfiles contra una lista blanca literal, ordenada y por
-     fichero (imagen y digest; sin --platform, ARG ni variables);
+     los cinco Dockerfiles contra una lista blanca literal, ordenada y por
+     fichero (imagen y digest; sin --platform, ARG ni variables), que tiene
+     que cubrir exactamente los Dockerfiles del repositorio (git ls-files):
+     uno nuevo no queda fuera;
   h) un SBOM CycloneDX por imagen, que se deja en el directorio temporal del
      sistema (canario_sbom);
   i) versiones de las herramientas y fecha de la base de datos de Trivy, para
@@ -106,7 +115,9 @@ Si falla algo de eso, el resultado es SIN CONCLUSION. Los escaneos de Trivy y
 de gitleaks se ejecutan después sin red (--network none).
 
 Usa un proyecto de Docker propio (canario_escaneos): construye las imágenes de
-postgres, api y caddy con docker-compose.yml y no levanta ningún servicio. Los
+redis, postgres, api, caddy y mailpit con docker-compose.yml y no levanta
+ningún servicio. Construirlas descarga paquetes de los espejos de Debian y de
+Alpine: si fallan, SIN CONCLUSION, nunca PASA. Los
 contenedores de las herramientas no reciben el socket de Docker (las imágenes
 se les pasan exportadas con docker save), ni secretos, ni el directorio
 secrets/: el historial de Git se monta en solo lectura como un espejo propio
@@ -140,9 +151,7 @@ import stat
 import string
 import subprocess
 import sys
-import tarfile
 import tempfile
-import threading
 import traceback
 import urllib.error
 import urllib.parse
@@ -385,7 +394,23 @@ URL_HUB_POSTGRES = "https://hub.docker.com/v2/repositories/library/postgres/tags
 SERVICIOS_IMAGEN_API = ("api", "broker", "cartero", "gestion")
 USUARIO_API = "10001:10001"
 DOCKERFILE_API = RAIZ / "Dockerfile"
+# Desde el plan C4 el Dockerfile sí ejecuta apt al CONSTRUIR, una vez y como
+# root, para subir los paquetes de Debian con arreglos de seguridad que la
+# imagen base no trae. La invariante pasa a ser: la única orden RUN que llama
+# a apt, apt-get o dpkg es exactamente este literal, y ninguna línea toca las
+# fuentes de apt (sources.list o /etc/apt). --only-upgrade: solo sube lo ya
+# instalado; sin -t ni fuentes nuevas, lo que entra es lo firmado por Debian
+# en las fuentes de la imagen. Literal escrito a mano; verificar_ci.py guarda
+# otra copia y la compara con esta y con la línea del Dockerfile.
+ORDEN_APT_API = ("apt-get update && apt-get install -y --no-install-recommends --only-upgrade libc6 libc-bin "
+                 "libssl3t64 openssl openssl-provider-legacy libzstd1 && rm -rf /var/lib/apt/lists/*")
+# Controles de f): uno con otra orden de apt (tiene que fallar), otro con el
+# literal y una fuente de apt nueva (tiene que fallar) y otro con exactamente
+# el literal (tiene que pasar).
 DOCKERFILE_API_CONTROL = "FROM python:3.12-slim\nRUN apt-get update \\\n && apt-get install -y curl\nUSER 10001:10001\n"
+DOCKERFILE_API_CONTROL_FUENTE = ("FROM python:3.12-slim\nCOPY extra.list /etc/apt/sources.list.d/extra.list\n"
+                                 f"RUN {ORDEN_APT_API}\nUSER 10001:10001\n")
+DOCKERFILE_API_CONTROL_LITERAL = f"FROM python:3.12-slim\nRUN {ORDEN_APT_API}\nUSER 10001:10001\n"
 # Control del compose: la API con usuario root y sin solo lectura.
 COMPOSE_CONTROL_API = """services:
   api:
@@ -397,6 +422,22 @@ COMPOSE_CONTROL_API = """services:
 # sus CVE (CVE-2026-92392 y CVE-2026-111497). Control: la imagen base los trae.
 IMG_CADDY_BASE = "caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0"
 PAQUETES_SIN_CURL = ("curl", "libcurl", "brotli-libs")
+# Bases de redis y mailpit (redis_imagen/Dockerfile y mailpit/Dockerfile desde el plan
+# C4; antes se usaban tal cual desde docker-compose.yml).
+IMG_REDIS_BASE = "redis:8.10.2-alpine@sha256:9f8d2d789b9a1d1e3f283f979aa9cbf393373806472e1ccd460e2f9c869b833b"
+IMG_MAILPIT_BASE = ("axllent/mailpit:v1.34.0"
+                    "@sha256:23a2ef85bc50853ab3093645d1d64679afd8887e89da5e48a88940c172591a4e")
+# Usuarios que declaran sus Dockerfile, numéricos (plan C4). redis: el usuario
+# redis de la imagen oficial, con la línea de /etc/passwd que lo define
+# (adduser -u 999 y addgroup -g 1000 en el Dockerfile de alpine de
+# redis/docker-library-redis, etiqueta v8.10.2). mailpit: el user del compose,
+# sin ninguna cuenta con ese uid en /etc/passwd (Mailpit no la necesita).
+# Control de las dos lecturas de /etc/passwd: la línea de root.
+USUARIO_REDIS = "999:1000"
+PASSWD_REDIS = "redis:x:999:1000:"
+USUARIO_MAILPIT = "10003:10003"
+UID_MAILPIT = "10003"
+PASSWD_ROOT = "root:x:0:0:"
 # Node de la etapa de compilación de la SPA (proxy/Dockerfile, FROM de la
 # etapa "compilacion"), de literales_dependencias.py. Duplica IMG_NODE de
 # verificar_spa.py, que es donde se prueba la SPA: si una cambia, la otra
@@ -427,6 +468,16 @@ MANIFIESTOS_AMD64 = {
     # sin excepción). El índice se re-publicó el 24 de noviembre a las 19:03 UTC
     # y el 28 de noviembre (repo-info abe9d0133c7e y fd077aad1d24).
     "api": (IMG_PYTHON, "sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217"),
+    # Docker Hub (API v2 de la etiqueta 8.10.2-alpine), comprobado el 15 de
+    # diciembre de 2026: el manifiesto amd64 se subió el
+    # 2026-10-22T00:06:42Z; el índice se re-publicó el 26 de octubre solo para
+    # añadir riscv64. Desde el plan C4 redis se construye (redis_imagen/Dockerfile).
+    "redis": (IMG_REDIS_BASE, "sha256:16b124a2d3eacd620d917ead6fd26cbf1f1d7117fa94122398971931cfe2d403"),
+    # Docker Hub (API v2 de la etiqueta v1.34.0), comprobado el 15 de
+    # diciembre de 2026: el manifiesto amd64 se subió el
+    # 2026-11-17T07:07:16Z. Desde el plan C4 mailpit se construye
+    # (mailpit/Dockerfile) y su espera ya no se comprueba a mano.
+    "mailpit": (IMG_MAILPIT_BASE, "sha256:5040a9c533087d25dcb8f2ac748f45c9be5f7bc1d9fe5b860afb9597a2471d57"),
 }
 # Lista blanca de los FROM de cada Dockerfile (g): la imagen con su digest, en
 # orden, una por etapa. Se comparan con las constantes de esta batería, no con
@@ -435,7 +486,14 @@ FROM_ESPERADOS = {
     "Dockerfile": [IMG_PYTHON, IMG_PYTHON],
     "proxy/Dockerfile": [IMG_NODE, IMG_CADDY_BASE],
     "db/Dockerfile": [IMG_POSTGRES_BASE],
+    "redis_imagen/Dockerfile": [IMG_REDIS_BASE],
+    "mailpit/Dockerfile": [IMG_MAILPIT_BASE],
 }
+# El nombre de cada Dockerfile en el escaneo de configuración de g) (Trivy
+# config, cada uno en su directorio de la copia). Las mismas claves que
+# FROM_ESPERADOS: lo comprueba g).
+DOCKERFILES_TRIVY = {"Dockerfile": "api", "proxy/Dockerfile": "proxy", "db/Dockerfile": "db",
+                     "redis_imagen/Dockerfile": "redis", "mailpit/Dockerfile": "mailpit"}
 # Otro digest, sintético, para los controles de FROM.
 IMG_PYTHON_OTRO_DIGEST = "python:3.12-slim@sha256:" + "0" * 64
 
@@ -467,15 +525,22 @@ JUSTIFICACIONES_OPENVEX = {"component_not_present", "vulnerable_code_not_present
 # (libcurl, brotli-libs y zlib) se retiraron el 23 de noviembre de 2026 al
 # adoptar su imagen del 5 de noviembre, que las arregla.
 # CVE-2026-86144 (libxml2 2.13.9-r2, postgres) entró el 24 de noviembre de 2026
-# con la imagen 18.7: HIGH con arreglo en 2.13.9-r3, que ninguna imagen
-# oficial de postgres trae aún. Solo afecta a XInclude, que PostgreSQL no
-# usa (invariante de f). Caduca el 24 de diciembre de 2026 (30 días).
+# con la imagen 18.7 y se retiró el 15 de diciembre de 2026 (plan C4):
+# db/Dockerfile instala libxml2 2.13.9-r5, que la arregla (VEX versión 15). Su
+# invariante de XInclude de f) se retiró con ella.
+# CVE-2026-116591 (klauspost/compress v1.20.1, caddy; alias de GO-2026-6865)
+# entró el 15 de diciembre de 2026: en el modelo de govulncheck se alcanza por
+# encode y por el log a fichero (timberjack), los dos prohibidos en f) con
+# control, y por caddy file-server export-template, una arista de tipos que
+# midió govulncheck_caddy.py el 15 de diciembre de 2026 (todo PASA;
+# docs/threat-model.md, 6.17). Se
+# retira al adoptar una Caddy oficial con compress 1.20.2 o posterior,
+# cumplidos los 14 días.
 # Ojo: el control de que el VEX es lo que suprime en el binario de Go de caddy
-# depende hoy de CVE-2026-78661 (la única de caddy). Cuando se retire, caddy
-# dejará de estar en CVES_VEX y necesitará un control propio para el binario
-# de Go, o su cobertura desaparece en silencio.
-CVES_VEX = {"caddy": {"CVE-2026-78661"},
-            "postgres": {"CVE-2026-86144"}}
+# depende hoy de CVE-2026-78661 y CVE-2026-116591 (las dos de caddy). Cuando se
+# retiren, caddy dejará de estar en CVES_VEX y necesitará un control propio
+# para el binario de Go, o su cobertura desaparece en silencio.
+CVES_VEX = {"caddy": {"CVE-2026-78661", "CVE-2026-116591"}}
 # Lo que el mismo VEX declara no explotable en spa/package-lock.json (j).
 # CVE-2026-109869 (undici 8.11.2) se retiró el 29 de octubre de 2026 al
 # adoptar undici 8.12.2, que la arregla, cumplidos los 14 días.
@@ -483,8 +548,10 @@ CVES_VEX_LOCK = set()
 # Para el control de atadura a la versión: las mismas declaraciones con la
 # versión siguiente del componente no deben suprimir nada.
 VERSIONES_VEX = {"pkg:golang/golang.org/x/net@v0.60.0": "pkg:golang/golang.org/x/net@v0.62.0",
-                 # r3 es la versión que arregla CVE-2026-86144: con ella el VEX no debe suprimir nada.
-                 "pkg:apk/alpine/libxml2@2.13.9-r2": "pkg:apk/alpine/libxml2@2.13.9-r3"}
+                 # 1.20.2 es la versión que arregla CVE-2026-116591 (OSV): con
+                 # ella el VEX no debe suprimir nada.
+                 "pkg:golang/github.com/klauspost/compress@v1.20.1":
+                     "pkg:golang/github.com/klauspost/compress@v1.20.2"}
 
 # Caddy
 PROTOCOLOS_CADDY = ["h1"]
@@ -556,79 +623,141 @@ CONTROLES_EOSL = {
                      "var/lib/dpkg/status": DPKG_ZLIB_CONTROL}),
 }
 
-# Invariante de XInclude (f), que sostiene el VEX de CVE-2026-86144 (libxml2,
-# solo XInclude). El fuente de xml.c de REL_18_7, con su sha de blob git
-# (gh api "repos/postgres/postgres/contents/src/backend/utils/adt/xml.c?ref=REL_18_7"
-# --jq .sha, el 24 de noviembre de 2026; calculado también en local sobre el
-# fichero de 135749 bytes). Literales, escritos una sola vez. La cadena hasta el
-# binario de la imagen la cierra PG_SHA256 (el sha256 del tarball de 18.7).
-URL_XML_C = "https://raw.githubusercontent.com/postgres/postgres/REL_18_7/src/backend/utils/adt/xml.c"
-SHA_BLOB_XML_C = "ef8641d01d4dde325513d780626626b0d52803ef"
-# Lo que xml.c no debe contener (si lo usara, el código de XInclude sería alcanzable)
-# y, de control, lo que sí contiene (el cargador de entidades externas propio).
-PROHIBIDOS_XML_C = ("XInclude", "XML_PARSE_XINCLUDE", "xmlTextReader", "xmlReaderFor")
-CONTROL_XML_C = "xmlPgEntityLoader"
-# Símbolos de la API de XInclude y de lectura por flujo de libxml2 que ningún
-# fichero de PostgreSQL (bajo /usr/local) debe contener: solo la propia libxml2.
-SIMBOLOS_XINCLUDE = ("xmlXInclude", "xmlTextReader", "xmlReaderFor")
-# Raíces que recorre scanelf en (b), con la barra inicial que usa scanelf. En el
-# export del sistema de ficheros las rutas van sin ella: se comparan normalizadas.
-# /etc queda fuera a propósito: no lleva bibliotecas.
-RAICES_SCANELF = ("/usr/local", "/usr/lib", "/usr/bin", "/usr/sbin", "/lib", "/bin", "/sbin")
-# ELF del export (REGFILE que empiezan por \x7fELF) FUERA de las raíces de scanelf
-# que se aceptan a propósito, sin barra inicial y cada uno con su motivo. Empieza
-# vacío: el 24 de noviembre de 2026 no hay datos de qué ELF hay fuera de esas
-# raíces. Lo que aparezca sale impreso y da FALLA; se añade aquí solo tras
-# analizar si enlaza libxml2.
-ELF_FUERA_DE_RAICES_ESPERADOS = ()
-# Aciertos de (c): los REGFILE de TODO el sistema de ficheros de la imagen que
-# contienen alguno de SIMBOLOS_XINCLUDE. Literal, sin barra inicial. Salió de la
-# imagen base postgres:18.7-alpine el 24 de noviembre de 2026 con `grep -r`
-# (xsltproc los importa, libxml2 los exporta y libxslt los referencia). Se
-# excluyen los enlaces simbólicos libxml2.so.2 y libxslt.so.1, que no son ficheros
-# regulares. La imagen construida es la base menos /usr/local/bin/gosu (Go
-# estático, sin libxml2 ni esos símbolos): si no cuadran, FALLA visible y se
-# investiga sin ajustar el literal.
-ACIERTOS_SIMBOLOS_ESPERADOS = ("usr/bin/xsltproc",
-                               "usr/lib/libxml2.so.2.13.9",
-                               "usr/lib/libxslt.so.1.1.43")
-# Controles positivos de (c): uno que importa los símbolos y otro que los exporta.
-CONTROL_SIMBOLOS_IMPORTA = "usr/bin/xsltproc"
-CONTROL_SIMBOLOS_EXPORTA = "usr/lib/libxml2.so.2.13.9"
-# Integridad del export como control positivo: miembros literales alejados entre
-# sí en el tar (un export truncado o vacío no los trae todos) y un recuento mínimo
-# de ficheros regulares. El mínimo es PRUDENTE, no medido: ninguna ejecución ha
-# dado aún el recuento real (la batería imprime el observado). Una imagen
-# postgres:alpine lleva muchos miles de REGFILE (base Alpine unos 400, más las
-# extensiones contrib, las zonas horarias, las cabeceras y libLLVM), así que 1000
-# detecta un export cortado de verdad sin romper por ruido; hay que subirlo
-# cuando se conozca el recuento.
-MIEMBROS_INTEGRIDAD = ("usr/local/bin/postgres", "usr/lib/libxml2.so.2.13.9", "etc/passwd")
-MIN_REGFILE_EXPORT = 1000
-# Punto de montaje del VOLUME de postgres (PGDATA cuelga de él): el export no
-# trae el contenido de los volúmenes, así que debajo no puede haber ficheros.
-MONTAJE_PGDATA = "var/lib/postgresql"
-# docker create añade al sistema de ficheros del contenedor ficheros que no están
-# en la imagen: .dockerenv, etc/hosts, etc/hostname y etc/resolv.conf (vacíos). No
-# contienen los símbolos ni son ELF, así que no alteran (b) ni (c); sí cuentan en
-# el recuento de REGFILE, y por eso el mínimo no es exacto.
-LIMITE_EXPORT = 900  # segundos para docker export + lectura del tar
-BLOQUE_LECTURA = 1 << 20
-MAGIA_ELF = b"\x7fELF"
-# Lista literal de los ELF de la imagen que enlazan libxml2 (DT_NEEDED), leída a
-# mano con scanelf (que existe en la imagen; readelf no) sobre postgres:18.7-alpine
-# el 24 de noviembre de 2026. La propia libxml2 no está: no se enlaza a sí misma.
-# postgres la usa para el tipo xml; pgxml.so es la extensión xml2 (no creada,
-# no trusted); libxslt, libexslt y xsltproc solo los alcanza pgxml.so; libLLVM es
-# del JIT. Un ELF nuevo que la enlace cambia el análisis del VEX: FALLA.
-ELF_LIBXML2_ESPERADOS = ("/usr/bin/xsltproc",
-                         "/usr/lib/libLLVM.so.21.1",
-                         "/usr/lib/libexslt.so.0.8.24",
-                         "/usr/lib/libxslt.so.1.1.43",
-                         "/usr/local/bin/postgres",
-                         "/usr/local/lib/postgresql/pgxml.so")
-PREFIJO_LIBXSLT = "libxslt.so"
-PREFIJO_LIBXML2 = "libxml2.so"
+
+# Versión EXACTA de cada paquete que suben los Dockerfiles con apk o apt (plan
+# C4): {imagen: {paquete: (versión, publicación, excepción)}}. En el
+# Dockerfile va el mínimo arreglado (>=, porque Alpine retira revisiones
+# antiguas, o --only-upgrade en Debian, que no admite >=); aquí, la versión
+# que instala el build, con igualdad exacta: una revisión nueva da FALLA
+# visible con la versión real, se mira su fecha y se actualiza el literal. Así
+# la regla de los 14 días se aplica también a los paquetes del sistema
+# (docs/threat-model.md, 6.17): la publicación es la compilación del paquete
+# en Alpine (pkgs.alpinelinux.org, x86_64; sobreestima la edad frente a la
+# llegada a los espejos, declarado) y el aviso de seguridad en Debian (la
+# fecha del DSA en data/DSA/list del security-tracker, al final de ese día en
+# UTC, que es lo prudente). Con menos de 14 días y sin excepción, FALLA; con
+# la excepción de seguridad, PASA y su motivo literal sale en la línea. Los
+# subpaquetes (busybox-binsh, ssl_client, libcrypto3 y libssl3) salen de la
+# misma compilación que su origen (busybox u openssl). Leído el 15 de
+# diciembre de 2026: cada versión es la última de su rama ese día. Literal,
+# solo con literales (verificar_ci.py lo lee con ast.literal_eval y exige que
+# sus paquetes sean exactamente los de cada Dockerfile).
+VERSIONES_EXACTAS = {
+    "api": {
+        # glibc: DSA-6693-1, 8 de diciembre de 2026.
+        "libc6": ("2.41-12+deb13u6", "2026-12-08T23:59:59Z",
+                  "DSA-6693-1 arregla CVE-2026-136270 (HIGH): excepcion de seguridad"),
+        "libc-bin": ("2.41-12+deb13u6", "2026-12-08T23:59:59Z",
+                     "DSA-6693-1 arregla CVE-2026-136270 (HIGH): excepcion de seguridad"),
+        # openssl: DSA-6682-1, 4 de diciembre de 2026.
+        "libssl3t64": ("3.5.10-1~deb13u1", "2026-12-04T23:59:59Z",
+                       "DSA-6682-1 arregla CVE-2026-107494 y CVE-2026-124709 (HIGH): excepcion de seguridad"),
+        "openssl": ("3.5.10-1~deb13u1", "2026-12-04T23:59:59Z",
+                    "DSA-6682-1 arregla CVE-2026-107494 y CVE-2026-124709 (HIGH): excepcion de seguridad"),
+        "openssl-provider-legacy": (
+            "3.5.10-1~deb13u1", "2026-12-04T23:59:59Z",
+            "DSA-6682-1 arregla CVE-2026-107494 y CVE-2026-124709 (HIGH): excepcion de seguridad"),
+        # libzstd: DSA-6657-1, 24 de noviembre de 2026 (14 días cumplidos).
+        "libzstd1": ("1.5.7+dfsg-1+deb13u1", "2026-11-24T23:59:59Z", None),
+    },
+    "caddy": {
+        # Alpine 3.24: busybox 1.37.0-r32 compilado el 2026-12-01 09:54:04 y
+        # openssl 3.5.10-r0 el 2026-12-01 15:27:55.
+        "busybox": ("1.37.0-r32", "2026-12-01T09:54:04Z", None),
+        "busybox-binsh": ("1.37.0-r32", "2026-12-01T09:54:04Z", None),
+        "ssl_client": ("1.37.0-r32", "2026-12-01T09:54:04Z", None),
+        "libcrypto3": ("3.5.10-r0", "2026-12-01T15:27:55Z", None),
+        "libssl3": ("3.5.10-r0", "2026-12-01T15:27:55Z", None),
+    },
+    "postgres": {
+        # Alpine 3.24, como caddy, más libxml2 2.13.9-r5, compilado el
+        # 2026-11-26 14:14:38.
+        "busybox": ("1.37.0-r32", "2026-12-01T09:54:04Z", None),
+        "busybox-binsh": ("1.37.0-r32", "2026-12-01T09:54:04Z", None),
+        "ssl_client": ("1.37.0-r32", "2026-12-01T09:54:04Z", None),
+        "libcrypto3": ("3.5.10-r0", "2026-12-01T15:27:55Z", None),
+        "libssl3": ("3.5.10-r0", "2026-12-01T15:27:55Z", None),
+        "libxml2": ("2.13.9-r5", "2026-11-26T14:14:38Z", None),
+    },
+    "redis": {
+        # Alpine 3.23: busybox 1.37.0-r31 compilado el 2026-12-01 09:54:00 y
+        # openssl 3.5.10-r0 el 2026-12-01 15:32:57.
+        "busybox": ("1.37.0-r31", "2026-12-01T09:54:00Z", None),
+        "busybox-binsh": ("1.37.0-r31", "2026-12-01T09:54:00Z", None),
+        "ssl_client": ("1.37.0-r31", "2026-12-01T09:54:00Z", None),
+        "libcrypto3": ("3.5.10-r0", "2026-12-01T15:32:57Z", None),
+        "libssl3": ("3.5.10-r0", "2026-12-01T15:32:57Z", None),
+    },
+    "mailpit": {
+        # Alpine 3.24, como caddy.
+        "busybox": ("1.37.0-r32", "2026-12-01T09:54:04Z", None),
+        "busybox-binsh": ("1.37.0-r32", "2026-12-01T09:54:04Z", None),
+        "ssl_client": ("1.37.0-r32", "2026-12-01T09:54:04Z", None),
+        "libcrypto3": ("3.5.10-r0", "2026-12-01T15:27:55Z", None),
+        "libssl3": ("3.5.10-r0", "2026-12-01T15:27:55Z", None),
+    },
+}
+# Control (b) de la tabla: las mismas imágenes base SIN actualizar, fijadas por
+# digest como constantes propias (no FROM_ESPERADOS: cuando cambie un FROM,
+# este control sigue sobre la base vieja), y lo que tienen instalado según el
+# escaneo del 15 de diciembre de 2026 (diag_c4, columna instalada). La lectura
+# de la base tiene que dar exactamente esto y cada fila tiene que ser anterior
+# ("<", por el comparador de la propia imagen) a la exacta: así se demuestra
+# que la lectura y la comparación distinguen una imagen sin actualizar. Si no,
+# SIN CONCLUSION, nunca PASA.
+BASE_CONTROL = {
+    "api": "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016",
+    "caddy": "caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0",
+    "postgres": "postgres:18.7-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71",
+    "redis": "redis:8.10.2-alpine@sha256:9f8d2d789b9a1d1e3f283f979aa9cbf393373806472e1ccd460e2f9c869b833b",
+    "mailpit": "axllent/mailpit:v1.34.0@sha256:23a2ef85bc50853ab3093645d1d64679afd8887e89da5e48a88940c172591a4e",
+}
+INSTALADAS_BASE = {
+    "api": {"libc6": "2.41-12+deb13u5", "libc-bin": "2.41-12+deb13u5", "libssl3t64": "3.5.9-1~deb13u1",
+            "openssl": "3.5.9-1~deb13u1", "openssl-provider-legacy": "3.5.9-1~deb13u1", "libzstd1": "1.5.7+dfsg-1"},
+    "caddy": {"busybox": "1.37.0-r31", "busybox-binsh": "1.37.0-r31", "ssl_client": "1.37.0-r31",
+              "libcrypto3": "3.5.9-r0", "libssl3": "3.5.9-r0"},
+    "postgres": {"busybox": "1.37.0-r31", "busybox-binsh": "1.37.0-r31", "ssl_client": "1.37.0-r31",
+                 "libcrypto3": "3.5.9-r0", "libssl3": "3.5.9-r0", "libxml2": "2.13.9-r2"},
+    "redis": {"busybox": "1.37.0-r30", "busybox-binsh": "1.37.0-r30", "ssl_client": "1.37.0-r30",
+              "libcrypto3": "3.5.9-r0", "libssl3": "3.5.9-r0"},
+    "mailpit": {"busybox": "1.37.0-r31", "busybox-binsh": "1.37.0-r31", "ssl_client": "1.37.0-r31",
+                "libcrypto3": "3.5.9-r0", "libssl3": "3.5.9-r0"},
+}
+# Control (a): el comparador de versiones de cada familia (apk version -t en
+# Alpine, dpkg --compare-versions en Debian), ejecutado como nobody en la
+# propia imagen, con pares literales y su resultado escrito a mano, en los dos
+# sentidos y con una igualdad: un comparador invertido, o que siempre diga
+# "<", no cuadra y el control da SIN CONCLUSION.
+CONTROL_COMPARADOR = {
+    "alpine": (("1.37.0-r31", "1.37.0-r32", "<"), ("1.37.0-r32", "1.37.0-r31", ">"),
+               ("3.5.9-r2", "3.5.10-r0", "<"), ("3.5.10-r0", "3.5.9-r2", ">"),
+               ("3.5.10-r0", "3.5.10-r0", "=")),
+    "debian": (("1.5.7+dfsg-1", "1.5.7+dfsg-1+deb13u1", "<"), ("1.5.7+dfsg-1+deb13u1", "1.5.7+dfsg-1", ">"),
+               ("3.5.9-1~deb13u1", "3.5.10-1~deb13u1", "<"), ("3.5.10-1~deb13u1", "3.5.9-1~deb13u1", ">"),
+               ("3.5.10-1~deb13u1", "3.5.10-1~deb13u1", "=")),
+}
+# Base de datos de paquetes de cada familia, que se lee con cat como nobody,
+# sin red y con la raíz de solo lectura.
+BD_PAQUETES = {"alpine": "/lib/apk/db/installed", "debian": "/var/lib/dpkg/status"}
+# El comparador dentro de la imagen: los pares van como argumentos
+# posicionales de sh (nunca dentro del texto de la orden), una línea por par.
+ORDEN_COMPARADOR = {
+    "alpine": 'while [ "$#" -gt 1 ]; do apk version -t "$1" "$2" || echo ERROR; shift 2; done',
+    "debian": ('while [ "$#" -gt 1 ]; do if dpkg --compare-versions "$1" lt "$2"; then echo "<"; '
+               'elif dpkg --compare-versions "$1" eq "$2"; then echo "="; '
+               'elif dpkg --compare-versions "$1" gt "$2"; then echo ">"; else echo ERROR; fi; shift 2; done'),
+}
+# Formas cerradas de los campos de cada línea FALLA de e) que se publica (una
+# por vulnerabilidad con arreglo sin declarar, y la versión instalada en la
+# tabla exacta): lo que no casa sale como FORMA_DESCONOCIDA_E, como los
+# códigos de ruff en ejecutar_ci.py. Así ninguna cadena libre de Trivy o de la
+# imagen llega al log publicado. verificar_ci.py guarda copias literales y las
+# compara por AST.
+PATRON_ID_AVISO = re.compile(r"CVE-[0-9]{4}-[0-9]{4,7}|GHSA(-[23456789cfghjmpqrvwx]{4}){3}")
+PATRON_PAQUETE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+/-]{0,127}")
+PATRON_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+~:_-]{0,63}")
+FORMA_DESCONOCIDA_E = "forma desconocida"
 
 TEMPORAL = None
 ESTADO_GIT_ARRANQUE = None
@@ -1570,19 +1699,16 @@ def preparar_imagenes():
     # Igual el broker de canje (app/broker.py): misma imagen, otro punto de entrada.
     pasa(servicios["broker"].get("build") == servicios["api"].get("build"),
          "e) el broker se construye exactamente como la API (mismo build): escanear api la cubre")
-    r = dc("build", "postgres", "api", "caddy")
+    # Las cinco se construyen desde el plan C4: redis y mailpit también tienen
+    # Dockerfile propio (los arreglos de Alpine). mailpit está bajo el perfil
+    # desarrollo. Construir descarga paquetes de los espejos de Debian y de
+    # Alpine: si fallan, SinRed (SIN CONCLUSION), nunca PASA.
+    r = dc("--profile", "desarrollo", "build", "redis", "postgres", "api", "caddy", "mailpit")
     if r.rc != 0:
         # La salida de la orden va aparte, sangrada y con !r; la SIN CONCLUSION lleva solo literal (K5a).
         p(f"   {r.err.strip()[-300:]!r}")
         raise SinRed("no se pudieron construir las imagenes")
-    # Las imágenes que no se construyen se descargan tal como las fija
-    # docker-compose.yml (versión y digest).
-    for servicio in ("redis", "mailpit"):
-        NOMBRES[servicio] = servicios[servicio]["image"]
-        r = ejecutar(["docker", "pull", "-q", NOMBRES[servicio]], timeout=600)
-        if r.rc != 0:
-            raise SinRed(f"no se pudo descargar {NOMBRES[servicio]}")
-    for servicio in ("api", "caddy", "postgres"):
+    for servicio in IMAGENES:
         NOMBRES[servicio] = f"{PROYECTO}-{servicio}"
     (TEMPORAL / "imagenes").mkdir()
     for nombre in IMAGENES:
@@ -1644,15 +1770,17 @@ def seccion_e():
     negativo(f"e) caddy: la imagen no contiene {list(PAQUETES_SIN_CURL)} ({en_caddy})", en_caddy == [],
              en_base == sorted(PAQUETES_SIN_CURL), f"control: la base trae {en_base}")
 
-    # api, caddy y postgres: el manifiesto linux/amd64 del índice fijado de su imagen
+    # Las cinco: el manifiesto linux/amd64 del índice fijado de su imagen
     # base. La espera de 14 días cuenta desde la subida de ese manifiesto, y el
     # índice se puede re-publicar sin cambiarlo (riscv64, atestaciones).
     # Control: el índice se puede leer y tiene alguna entrada linux/amd64; sin
     # él, la comparación con el literal no demostraría nada (SIN CONCLUSION).
-    # Las claves de la tabla son exactamente api, caddy y postgres (literal): una
-    # imagen base nueva sin su manifiesto, o uno que sobra, se ve aquí.
-    pasa(set(MANIFIESTOS_AMD64) == {"api", "caddy", "postgres"},
-         f"e) manifiestos amd64: la tabla es exactamente {{api, caddy, postgres}} ({sorted(MANIFIESTOS_AMD64)})")
+    # Las claves de la tabla son exactamente las cinco imágenes (literal, desde
+    # el plan C4 también redis y mailpit): una imagen base nueva sin su
+    # manifiesto, o uno que sobra, se ve aquí.
+    pasa(set(MANIFIESTOS_AMD64) == {"api", "caddy", "postgres", "redis", "mailpit"},
+         f"e) manifiestos amd64: la tabla es exactamente {{api, caddy, postgres, redis, mailpit}} "
+         f"({sorted(MANIFIESTOS_AMD64)})")
     for servicio, (imagen_base, manifiesto) in sorted(MANIFIESTOS_AMD64.items()):
         indice = indice_oci(imagen_base)
         amd64 = entradas_plataforma(indice, PLATAFORMA_AMD64)
@@ -1662,6 +1790,11 @@ def seccion_e():
 
     # La versión de PostgreSQL de la imagen y frente a docker-library.
     comprobar_version_postgres()
+
+    # Plan C4: la versión exacta de cada paquete subido con apk o apt, con su
+    # espera de 14 días, y el USER de redis y mailpit.
+    comprobar_versiones_exactas()
+    comprobar_usuarios_redis_mailpit()
 
     # Control de Trivy: rootfs sintético con Jinja2 2.10 y un token.
     token = token_sintetico()
@@ -1796,6 +1929,14 @@ def seccion_e():
                  str(con_arreglo) if control_grave else
                  f"(control Jinja2: {control_vuln}; control de sistema {esperado_so}: {control_so}; "
                  f"familia y version informadas como se espera: {so_ok})")
+        # Plan C4: la línea sangrada de arriba no la publica el CI. Cada tupla
+        # va además en su propia línea FALLA, con cada campo por su forma
+        # cerrada (linea_tupla): el log publicado dice qué falla sin dejar
+        # pasar texto libre de Trivy. Solo con el control cumplido, como el
+        # negativo. Riesgo declarado (T1592, marginal): son datos públicos.
+        if control_grave:
+            for tupla in con_arreglo:
+                pasa(False, linea_tupla(nombre, tupla))
         negativo(f"e) {nombre}: ningun secreto en la imagen", not secretos_img, control_secreto, str(secretos_img))
         p(f"   {nombre} ({so.get('Family', '?')} {so.get('Name', '')}): sin arreglo publicado {len(sin_arreglo)}"
           + (f" -> {sorted({c for c, _, _ in sin_arreglo})}" if sin_arreglo else ""))
@@ -1951,300 +2092,213 @@ def comprobar_version_postgres():
         sinc(texto)
 
 
-def id_de_imagen(nombre):
-    """El ID de la imagen (sha256:<64 hex>) que docker resuelve para `nombre`, o
-    None si docker falla o no devuelve un ID con esa forma. Se calcula UNA vez y
-    se usa en docker create y en scanelf: así (b) y (c) hablan de la misma imagen
-    aunque otra construcción mueva la etiqueta entre medias."""
-    try:
-        r = ejecutar(["docker", "image", "inspect", "--format", "{{.Id}}", nombre], timeout=120)
-    except (subprocess.TimeoutExpired, OSError):
+def campo_cerrado(patron, valor):
+    """El valor si casa entero con su forma cerrada; si no, FORMA_DESCONOCIDA_E.
+    Así solo llega al log publicado lo que tiene la forma esperada."""
+    return valor if isinstance(valor, str) and patron.fullmatch(valor) else FORMA_DESCONOCIDA_E
+
+
+def linea_tupla(nombre, tupla):
+    """El texto de la línea FALLA de una vulnerabilidad con arreglo sin
+    declarar: '<imagen>: <CVE o GHSA> <paquete> <instalada> -> <arreglada>',
+    cada campo por su forma cerrada. nombre es una de IMAGENES (literal)."""
+    aviso, paquete, instalada, arreglada = tupla
+    return (f"e) {nombre}: {campo_cerrado(PATRON_ID_AVISO, aviso)} {campo_cerrado(PATRON_PAQUETE, paquete)} "
+            f"{campo_cerrado(PATRON_VERSION, instalada)} -> {campo_cerrado(PATRON_VERSION, arreglada)}")
+
+
+def bloques_bd(texto):
+    """Los bloques de una base de datos de paquetes (separados por una línea vacía)."""
+    return [b for b in texto.replace("\r\n", "\n").split("\n\n") if b.strip()]
+
+
+def instaladas_apk(texto):
+    """{paquete: versión} de /lib/apk/db/installed: un bloque por paquete, con
+    P: (nombre) y V: (versión). Un bloque sin alguno de los dos o un nombre
+    repetido da None: la lectura no es de fiar y no se concluye."""
+    resultado = {}
+    for bloque in bloques_bd(texto):
+        campos = {}
+        for linea in bloque.split("\n"):
+            if len(linea) > 2 and linea[1] == ":" and linea[0] in ("P", "V"):
+                campos.setdefault(linea[0], linea[2:])
+        if "P" not in campos or "V" not in campos or campos["P"] in resultado:
+            return None
+        resultado[campos["P"]] = campos["V"]
+    return resultado or None
+
+
+def instaladas_dpkg(texto):
+    """{paquete: versión} de /var/lib/dpkg/status, solo de las entradas con
+    Status: install ok installed (las demás no están instaladas de verdad). Una
+    entrada instalada sin Package o sin Version, o un nombre repetido (otra
+    arquitectura), da None."""
+    resultado = {}
+    for bloque in bloques_bd(texto):
+        campos = {}
+        for linea in bloque.split("\n"):
+            clave, separador, valor = linea.partition(": ")
+            if separador and not linea.startswith((" ", "\t")):
+                campos.setdefault(clave, valor.strip())
+        if campos.get("Status") != "install ok installed":
+            continue
+        paquete, numero = campos.get("Package"), campos.get("Version")
+        if not paquete or not numero or paquete in resultado:
+            return None
+        resultado[paquete] = numero
+    return resultado or None
+
+
+def leer_instaladas(imagen, familia):
+    """Lo instalado en una imagen según su base de datos de paquetes, leída
+    con cat como 65534:65534, sin red, sin capacidades y con la raíz de solo
+    lectura: no se ejecuta nada de la imagen salvo cat. None si no se puede
+    leer o no se puede interpretar (SIN CONCLUSION, nunca PASA)."""
+    if familia not in BD_PAQUETES:
         return None
-    valor = r.out.strip()
-    if r.rc != 0 or not re.fullmatch(r"sha256:[0-9a-f]{64}", valor):
-        return None
-    return valor
-
-
-def dentro_de_raices(ruta):
-    """True si la ruta (con o sin barra inicial) cuelga de una raíz de scanelf."""
-    ruta = ruta.lstrip("/")
-    return any(ruta == raiz.lstrip("/") or ruta.startswith(raiz.lstrip("/") + "/") for raiz in RAICES_SCANELF)
-
-
-def escanear_elf(imagen):
-    """scanelf sobre la imagen (por ID). Devuelve (enlazan, listados, sin_needed,
-    errores): los ELF cuyo DT_NEEDED incluye libxml2 (lista ordenada), TODOS los
-    ELF que lista scanelf (conjunto de rutas), cuántos de ellos no traen ninguna
-    dependencia y los errores.
-
-    Ojo: scanelf se salta lo que no puede leer o recorrer EN SILENCIO (pax-utils,
-    scanelf_fileat y scanelf_dirat solo lo dicen con -vvv, y por stdout). Su
-    silencio no prueba que lo viera todo: la completitud se comprueba aparte,
-    contra los ELF del export del sistema de ficheros. Aquí solo se comprueba que
-    docker y scanelf terminan bien y sin nada en stderr; un fallo da errores, no
-    una lista vacía."""
-    try:
-        r = ejecutar(["docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
-                      "--security-opt", "no-new-privileges", "--user", "70:70",
-                      "--entrypoint", "scanelf", imagen, "-R", "-n", "-B", "-F", "%F|%n"] + list(RAICES_SCANELF),
-                     timeout=300)
-    except (subprocess.TimeoutExpired, OSError) as e:
-        return [], set(), 0, [f"docker run scanelf no termino: {type(e).__name__}: {e}"]
-    errores = r.err.strip().splitlines()
+    r = ejecutar(["docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
+                  "--security-opt", "no-new-privileges", "--user", "65534:65534", "--entrypoint", "cat",
+                  imagen, BD_PAQUETES[familia]], timeout=120)
     if r.rc != 0:
-        errores = [f"docker run scanelf termina con codigo {r.rc}"] + errores
-    enlazan, listados, sin_needed = set(), set(), 0
-    for linea in r.out.splitlines():
-        ruta, _, libs = linea.partition("|")
-        listados.add(ruta)
-        if libs.strip() in ("", "-"):
-            sin_needed += 1
-        if any(lib.startswith(PREFIJO_LIBXML2) for lib in libs.split(",")):
-            enlazan.add(ruta)
-    return sorted(enlazan), listados, sin_needed, errores
+        return None
+    return instaladas_apk(r.out) if familia == "alpine" else instaladas_dpkg(r.out)
 
 
-def resultado_vacio():
-    return {"nombres": set(), "n_regfile": 0, "aciertos": set(), "elf": set(), "sin_resolver": [],
-            "nombres_barra": [], "pgdata": [], "errores": []}
+def comparar_en_imagen(imagen, familia, pares):
+    """El resultado ("<", "=" o ">") de comparar cada par (a, b) con el
+    comparador de la familia (ORDEN_COMPARADOR) dentro de la imagen, como
+    nobody y sin red. Los valores van como argumentos posicionales de sh,
+    nunca dentro de la orden. None si falla o no da una línea válida por par."""
+    if familia not in ORDEN_COMPARADOR or not pares:
+        return None
+    r = ejecutar(["docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
+                  "--security-opt", "no-new-privileges", "--user", "65534:65534", "--entrypoint", "sh",
+                  imagen, "-c", ORDEN_COMPARADOR[familia], "comparar", *[v for par in pares for v in par]],
+                 timeout=120)
+    resultados = r.out.split()
+    if r.rc != 0 or len(resultados) != len(pares) or any(x not in ("<", "=", ">") for x in resultados):
+        return None
+    return resultados
 
 
-def leer_tar(flujo, simbolos):
-    """Una sola pasada, sin extraer nada, sobre un tar leído en modo flujo
-    ("r|"). Devuelve un diccionario con:
-      nombres: todos los nombres vistos (cualquier tipo de miembro);
-      n_regfile: cuántos ficheros regulares;
-      aciertos: los ficheros (regulares, y enlaces duros resueltos) que contienen
-        alguno de los símbolos, como bytes en cualquier sitio del fichero;
-      elf: los ficheros (igual) que empiezan por \\x7fELF;
-      sin_resolver: enlaces duros cuyo destino no se vio antes (en modo flujo no
-        se puede volver atrás: sin destino no hay resultado y no se concluye);
-      nombres_barra: nombres con "/" inicial (docker export no los trae);
-      pgdata: ficheros regulares bajo el punto de montaje de PGDATA;
-      errores: lo que impidió leer el tar entero (no listas vacías ante un fallo).
-    Los símbolos se buscan en bloques con un solape de max(len)-1 bytes entre
-    ellos, para no perder uno partido por el límite de dos bloques."""
-    buscados = [s.encode("ascii") for s in simbolos]
-    solape = max(len(s) for s in buscados) - 1
-    res = resultado_vacio()
-    # Resultado por ruta (acierto, es_elf) para resolver los enlaces duros por
-    # linkname: el destino siempre se emite antes que el enlace en un tar.
-    por_ruta = {}
+def evaluar_espera(publicacion, excepcion, ahora):
+    """La regla de los 14 días sobre una fila de VERSIONES_EXACTAS: (estado,
+    días). PASA con DIAS_ESPERA o más; con menos, EXCEPCION si la fila trae un
+    motivo literal no vacío y FALLA si no. Una fecha ilegible o sin zona
+    horaria, SIN CONCLUSION."""
     try:
-        with tarfile.open(fileobj=flujo, mode="r|") as tar:
-            for miembro in tar:
-                nombre = miembro.name
-                res["nombres"].add(nombre)
-                if nombre.startswith("/"):
-                    res["nombres_barra"].append(nombre)
-                if miembro.isreg():
-                    res["n_regfile"] += 1
-                    if nombre == MONTAJE_PGDATA or nombre.startswith(MONTAJE_PGDATA + "/"):
-                        res["pgdata"].append(nombre)
-                    acierto, es_elf, cola, primero = False, False, b"", True
-                    fichero = tar.extractfile(miembro)
-                    while True:
-                        bloque = fichero.read(BLOQUE_LECTURA)
-                        if not bloque:
-                            break
-                        if primero:
-                            es_elf = bloque.startswith(MAGIA_ELF)
-                            primero = False
-                        if not acierto:
-                            visto = cola + bloque
-                            acierto = any(s in visto for s in buscados)
-                            cola = visto[-solape:]
-                    por_ruta[nombre] = (acierto, es_elf)
-                elif miembro.islnk():
-                    if miembro.linkname in por_ruta:
-                        por_ruta[nombre] = por_ruta[miembro.linkname]
-                    else:
-                        res["sin_resolver"].append(f"{nombre} -> {miembro.linkname}")
-                if nombre in por_ruta:
-                    acierto, es_elf = por_ruta[nombre]
-                    if acierto:
-                        res["aciertos"].add(nombre)
-                    if es_elf:
-                        res["elf"].add(nombre)
-    except (tarfile.TarError, EOFError, OSError) as e:
-        res["errores"].append(f"lectura del tar: {type(e).__name__}: {e}")
-    return res
+        fecha = datetime.datetime.fromisoformat(publicacion)
+    except (TypeError, ValueError):
+        return "SIN CONCLUSION", None
+    if fecha.tzinfo is None:
+        return "SIN CONCLUSION", None
+    dias = (ahora - fecha).total_seconds() / 86400
+    if dias >= DIAS_ESPERA:
+        return "PASA", dias
+    if isinstance(excepcion, str) and excepcion.strip():
+        return "EXCEPCION", dias
+    return "FALLA", dias
 
 
-def exportar_imagen(imagen_id, simbolos, limite=LIMITE_EXPORT):
-    """docker create <ID> + docker export por tubería a leer_tar, sin extraer
-    nada. stderr de docker export va a un fichero de TEMPORAL (con PIPE se
-    bloquearía si nadie lo lee), y un temporizador mata el proceso si pasa del
-    límite (SIN CONCLUSION, no un cuelgue). docker rm -v corre SIEMPRE en el
-    finally: borra el contenedor y el volumen anónimo que crea el VOLUME de la
-    imagen. Cualquier fallo queda en res["errores"]."""
-    res = resultado_vacio()
-    try:
-        r = ejecutar(["docker", "create", imagen_id], timeout=120)
-    except (subprocess.TimeoutExpired, OSError) as e:
-        res["errores"].append(f"docker create no termino: {type(e).__name__}: {e}")
-        return res
-    contenedor = r.out.strip()
-    if r.rc != 0 or not re.fullmatch(r"[0-9a-f]{64}", contenedor):
-        res["errores"].append(f"docker create falla (rc {r.rc}): {r.err.strip()[-300:]} {r.out.strip()[-100:]}")
-        return res
-    try:
-        ruta_err = TEMPORAL / "export_stderr.txt"
-        vencido = threading.Event()
-        with open(ruta_err, "wb") as f_err:
-            proc = subprocess.Popen(["docker", "export", contenedor], stdout=subprocess.PIPE, stderr=f_err)
+def comprobar_versiones_exactas():
+    """e) Plan C4: cada paquete de VERSIONES_EXACTAS instalado en la imagen
+    construida con exactamente su versión, y su espera de 14 días.
 
-            def matar():
-                vencido.set()
-                proc.kill()
-
-            temporizador = threading.Timer(limite, matar)
-            temporizador.start()
-            try:
-                res = leer_tar(proc.stdout, simbolos)
-                # Drenar lo que quede (el relleno final del tar) para que docker
-                # export termine y no se quede escribiendo en una tubería llena.
-                while proc.stdout.read(BLOQUE_LECTURA):
-                    pass
-                proc.wait()
-            finally:
-                temporizador.cancel()
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait()
-                proc.stdout.close()
-        stderr = ruta_err.read_bytes().decode("utf-8", "replace").strip()
-        if vencido.is_set():
-            res["errores"].append(f"docker export supero el limite de {limite} s y se mato")
-        if proc.returncode != 0:
-            res["errores"].append(f"docker export termina con codigo {proc.returncode}")
-        if stderr:
-            res["errores"].append(f"docker export escribe en stderr: {stderr[-300:]}")
-    except OSError as e:
-        res["errores"].append(f"export: {type(e).__name__}: {e}")
-    finally:
-        try:
-            r = ejecutar(["docker", "rm", "-v", contenedor], timeout=120)
-            if r.rc != 0:
-                res["errores"].append(f"docker rm -v {contenedor[:12]} falla (rc {r.rc}): {r.err.strip()[-200:]}")
-        except (subprocess.TimeoutExpired, OSError) as e:
-            res["errores"].append(f"docker rm -v {contenedor[:12]} no termino: {type(e).__name__}: {e}")
-    return res
-
-
-def integridad_export(exp):
-    """Control positivo del export: (True, []) solo si docker create, export y rm
-    fueron bien (rc 0, stderr vacío, sin error de lectura del tar ni de tiempo),
-    no quedan enlaces duros sin resolver, aparecen los miembros literales de
-    MIEMBROS_INTEGRIDAD y hay al menos MIN_REGFILE_EXPORT ficheros regulares. Si
-    no, devuelve los motivos y (b) y (c) son SIN CONCLUSION."""
-    motivos = list(exp["errores"])
-    if exp["sin_resolver"]:
-        motivos.append(f"enlaces duros con destino no visto: {exp['sin_resolver'][:5]}")
-    faltan = [m for m in MIEMBROS_INTEGRIDAD if m not in exp["nombres"]]
-    if faltan:
-        motivos.append(f"faltan miembros esperados en el export: {faltan}")
-    if exp["n_regfile"] < MIN_REGFILE_EXPORT:
-        motivos.append(f"solo {exp['n_regfile']} ficheros regulares (minimo literal {MIN_REGFILE_EXPORT})")
-    return not motivos, motivos
-
-
-def comprobar_xinclude_postgres():
-    """f) CVE-2026-86144 (libxml2, solo XInclude): PostgreSQL no llama al código
-    vulnerable. (a) el fuente de xml.c, (b) los ELF que enlazan libxml2 y (c) que
-    ningún fichero de PostgreSQL contiene los símbolos de XInclude.
-
-    (b) y (c) leen el sistema de ficheros de la imagen construida, por su ID, con
-    docker export (una pasada, sin extraer). (c) mira los ficheros regulares de
-    TODA la imagen y compara con una lista literal; no detecta copias estáticas
-    stripeadas con visibilidad oculta; (a) solo cubre el código de xml.c; una
-    extensión C nueva bajo /usr/local/lib/postgresql solo la cubre la lista
-    literal de (b), y solo si enlaza libxml2 de forma dinámica."""
-    # (a) El fuente de la etiqueta REL_18_7, con su sha de blob git literal. Sin
-    # red, SIN CONCLUSION. Un sha distinto es FALLA: no es el fichero que se revisó.
-    datos = leer_url(URL_XML_C)
-    if datos is None:
-        sinc(f"f) postgres: no se pudo descargar {URL_XML_C}: la invariante de XInclude no se puede comprobar")
-    else:
-        sha = hashlib.sha1(b"blob %d\0" % len(datos) + datos).hexdigest()
-        sha_ok = sha == SHA_BLOB_XML_C
-        pasa(sha_ok, f"f) postgres: xml.c de REL_18_7 tiene el sha de blob git {SHA_BLOB_XML_C} ({sha})")
-        texto = datos.decode("utf-8", "replace")
-        # Control: lo que sí tiene xml.c (el cargador de entidades propio) se encuentra.
-        control_xml = sha_ok and CONTROL_XML_C in texto
-        for prohibido in PROHIBIDOS_XML_C:
-            negativo(f"f) postgres: xml.c de REL_18_7 no contiene {prohibido}", prohibido not in texto, control_xml,
-                     f"control: el sha de blob o {CONTROL_XML_C} no cuadran")
-    # La imagen construida, por ID y una sola vez. Se imprime para el informe.
-    id_imagen = id_de_imagen(NOMBRES["postgres"])
-    if id_imagen is None:
-        sinc(f"f) postgres: no se pudo leer el ID de la imagen {NOMBRES['postgres']} (docker image inspect): "
-             "(b) y (c) no se pueden comprobar")
-        return
-    p(f"f) postgres: imagen construida {NOMBRES['postgres']} con ID {id_imagen}")
-    exp = exportar_imagen(id_imagen, SIMBOLOS_XINCLUDE)
-    p(f"f) postgres: export leido: {exp['n_regfile']} ficheros regulares observados "
-      f"(minimo literal de integridad {MIN_REGFILE_EXPORT}), {len(exp['nombres'])} miembros, "
-      f"{len(exp['elf'])} ELF y {len(exp['aciertos'])} ficheros con los simbolos")
-    # PARADA, sin tocar ningun literal: si el export no se parece a lo que se
-    # supuso al disenar la invariante, hay que investigar, no ajustar.
-    if not exp["errores"]:
-        if exp["nombres_barra"]:
-            raise Parada(f"f) postgres: nombres del export con '/' inicial, algo que no se esperaba: {exp['nombres_barra'][:5]}")
-        if exp["pgdata"]:
-            raise Parada(f"f) postgres: el punto de montaje {MONTAJE_PGDATA} trae ficheros en el export, "
-                         f"algo que no se esperaba: {exp['pgdata'][:5]}")
-    integro, motivos = integridad_export(exp)
-    if not integro:
-        sinc(f"f) postgres: el export de la imagen no es integro, (b) y (c) no se pueden comprobar: {motivos}")
-        return
-    # (b) Los ELF que enlazan libxml2. Control: libxslt, que enlaza libxml2, aparece.
-    # Antes, completitud: scanelf se salta lo ilegible en silencio, así que su lista
-    # de TODOS los ELF (%F, sin filtrar por DT_NEEDED) debe ser la de los ELF del
-    # export dentro de las mismas raíces. Esa igualdad cubre también los ELF sin
-    # DT_NEEDED (no se garantiza uno concreto sin datos: si scanelf se los saltara,
-    # la diferencia saldría aquí) y deja a (b) sin cabos sueltos.
-    enlazan, listados, sin_needed, errores_elf = escanear_elf(id_imagen)
-    en_tar = {x for x in exp["elf"] if dentro_de_raices(x)}
-    en_scanelf = {x.lstrip("/") for x in listados}
-    p(f"f) postgres: scanelf lista {len(en_scanelf)} ELF ({sin_needed} sin dependencias); el export tiene "
-      f"{len(en_tar)} dentro de las mismas raices")
-    if errores_elf:
-        sinc(f"f) postgres: scanelf no termino bien, la lista de ELF que enlazan libxml2 no es completa "
-             f"({errores_elf[:5]})")
-    elif en_tar != en_scanelf:
-        sinc("f) postgres: scanelf y el export no listan los mismos ELF: "
-             f"solo en el export {sorted(en_tar - en_scanelf)[:10]}; solo en scanelf {sorted(en_scanelf - en_tar)[:10]}")
-    else:
-        control_elf = any(pathlib.PurePosixPath(x).name.startswith(PREFIJO_LIBXSLT) for x in enlazan)
-        if not control_elf:
-            sinc(f"f) postgres: control: scanelf no encuentra {PREFIJO_LIBXSLT} entre los ELF que enlazan libxml2 ({enlazan})")
+    Controles por imagen, y si alguno falla la igualdad de esa imagen es SIN
+    CONCLUSION: (a) el comparador de la imagen da los resultados literales de
+    CONTROL_COMPARADOR (un comparador invertido no cuadra); (b) la base sin
+    actualizar (BASE_CONTROL) tiene instalado exactamente INSTALADAS_BASE y
+    cada fila es "<" que la exacta (la lectura y la comparación distinguen
+    una imagen sin actualizar). Si el Dockerfile instala una versión mayor que
+    la exacta (por ejemplo, con la exacta por debajo del mínimo del
+    Dockerfile), la igualdad da FALLA con la versión real."""
+    ahora = datetime.datetime.now(datetime.UTC)
+    hace_30 = (ahora - datetime.timedelta(days=30)).isoformat()
+    de_hoy = ahora.isoformat()
+    control_espera = (evaluar_espera(hace_30, None, ahora)[0], evaluar_espera(de_hoy, None, ahora)[0],
+                      evaluar_espera(de_hoy, "motivo", ahora)[0],
+                      evaluar_espera(de_hoy, "", ahora)[0]) == ("PASA", "FALLA", "EXCEPCION", "FALLA")
+    pasa(control_espera, "e) control: la regla de los 14 dias da PASA (30 dias), FALLA (hoy), excepcion (hoy con "
+                         "motivo) y FALLA (hoy con motivo vacio) sobre fechas sinteticas")
+    tablas = (set(VERSIONES_EXACTAS), set(INSTALADAS_BASE), set(BASE_CONTROL))
+    pasa(all(t == set(IMAGENES) for t in tablas),
+         "e) VERSIONES_EXACTAS, INSTALADAS_BASE y BASE_CONTROL tienen exactamente las cinco imagenes")
+    for nombre in IMAGENES:
+        familia = SO_ESPERADO[nombre][0]
+        exactas = VERSIONES_EXACTAS.get(nombre, {})
+        base = INSTALADAS_BASE.get(nombre, {})
+        paquetes = sorted(exactas)
+        claves_ok = bool(exactas) and set(base) == set(exactas)
+        pasa(claves_ok, f"e) {nombre}: INSTALADAS_BASE tiene los mismos paquetes que VERSIONES_EXACTAS")
+        control = CONTROL_COMPARADOR.get(familia, ())
+        pares = [(a, b) for a, b, _ in control] + [(base.get(x, ""), exactas[x][0]) for x in paquetes]
+        resultados = comparar_en_imagen(NOMBRES[nombre], familia, pares) if claves_ok and control else None
+        control_a = resultados is not None and resultados[:len(control)] == [esperado for _, _, esperado in control]
+        texto_a = f"e) {nombre}: control (a): el comparador de {familia} de la imagen da los resultados literales"
+        if control_a:
+            pasa(True, texto_a)
         else:
-            negativo(f"f) postgres: los ELF que enlazan libxml2 son exactamente {list(ELF_LIBXML2_ESPERADOS)} ({enlazan})",
-                     enlazan == sorted(ELF_LIBXML2_ESPERADOS), control_elf)
-    # Un ELF fuera de las raíces de scanelf no lo ve scanelf: se imprime y da FALLA
-    # salvo que esté en el literal comentado. Control: el export es íntegro.
-    fuera = sorted(x for x in exp["elf"] if not dentro_de_raices(x))
-    for x in fuera:
-        p(f"   ELF fuera de las raices de scanelf: {x}")
-    negativo(f"f) postgres: ningun ELF del export fuera de las raices de scanelf salvo {list(ELF_FUERA_DE_RAICES_ESPERADOS)} "
-             f"({fuera})", sorted(fuera) == sorted(ELF_FUERA_DE_RAICES_ESPERADOS), integro)
-    # (c) Los ficheros regulares de TODO el sistema de ficheros que contienen los
-    # símbolos son exactamente la lista literal (nada bajo /usr/local). Controles:
-    # xsltproc (los importa) y la propia libxml2 (los exporta) están entre los
-    # aciertos, y el export es íntegro. Un acierto nuevo o uno que falte: FALLA.
-    aciertos = exp["aciertos"]
-    control_simbolos = CONTROL_SIMBOLOS_IMPORTA in aciertos and CONTROL_SIMBOLOS_EXPORTA in aciertos
-    esperados = set(ACIERTOS_SIMBOLOS_ESPERADOS)
-    detalle = (f"control: {CONTROL_SIMBOLOS_IMPORTA} y {CONTROL_SIMBOLOS_EXPORTA} "
-               f"{'aparecen' if control_simbolos else 'no aparecen ambos'}; nuevos {sorted(aciertos - esperados)}; "
-               f"faltan {sorted(esperados - aciertos)}")
-    negativo(f"f) postgres: los ficheros con {list(SIMBOLOS_XINCLUDE)} son exactamente {list(ACIERTOS_SIMBOLOS_ESPERADOS)} "
-             f"({sorted(aciertos)}) (CVE-2026-86144)", aciertos == esperados, control_simbolos, detalle)
-    bajo_local = sorted(x for x in aciertos if x.startswith("usr/local/"))
-    negativo(f"f) postgres: ningun fichero bajo /usr/local contiene {list(SIMBOLOS_XINCLUDE)} ({bajo_local})",
-             not bajo_local, control_simbolos, detalle)
+            sinc(texto_a + " (no responde o no cuadra)")
+        ejecutar(["docker", "pull", "-q", BASE_CONTROL[nombre]], timeout=600)
+        en_base = leer_instaladas(BASE_CONTROL[nombre], familia)
+        lectura_base = en_base is not None and claves_ok and all(en_base.get(x) == base[x] for x in base)
+        anteriores = resultados is not None and resultados[len(control):] == ["<"] * len(paquetes)
+        control_b = claves_ok and lectura_base and anteriores
+        texto_b = (f"e) {nombre}: control (b): la base sin actualizar tiene INSTALADAS_BASE y cada fila es anterior "
+                   "a la exacta")
+        if control_b:
+            pasa(True, texto_b)
+        else:
+            sinc(texto_b + f" (lectura de la base como se espera: {lectura_base}; anteriores: {anteriores})")
+        instaladas = leer_instaladas(NOMBRES[nombre], familia)
+        if instaladas is None:
+            sinc(f"e) {nombre}: no se pudo leer {BD_PAQUETES.get(familia)} como 65534:65534 sin red: la tabla "
+                 "exacta no se puede comprobar")
+        for paquete in paquetes:
+            exacta, publicacion, excepcion = exactas[paquete]
+            if instaladas is not None:
+                instalada = instaladas.get(paquete)
+                visto = "ausente" if instalada is None else campo_cerrado(PATRON_VERSION, instalada)
+                negativo(f"e) {nombre}: {paquete} instalada es exactamente {exacta} ({visto})",
+                         instalada == exacta, control_a and control_b)
+            estado_espera, dias = evaluar_espera(publicacion, excepcion, ahora)
+            texto = f"e) {nombre}: {paquete} {exacta} publicada el {publicacion}"
+            if not control_espera or estado_espera == "SIN CONCLUSION":
+                sinc(texto + ": la regla de los 14 dias no se puede evaluar")
+            elif estado_espera == "EXCEPCION":
+                pasa(True, f"{texto}, con {dias:.1f} dias: excepcion de seguridad de los 14 dias ({excepcion})")
+            else:
+                pasa(estado_espera == "PASA", f"{texto}, con {dias:.1f} dias (minimo {DIAS_ESPERA} sin excepcion)")
+
+
+def leer_passwd(imagen):
+    """Las líneas de /etc/passwd de la imagen, leídas con cat como nobody sin
+    red; lista vacía si no se puede leer (y entonces el control falla)."""
+    r = ejecutar(["docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
+                  "--security-opt", "no-new-privileges", "--user", "65534:65534", "--entrypoint", "cat",
+                  imagen, "/etc/passwd"], timeout=120)
+    return r.out.splitlines() if r.rc == 0 else []
+
+
+def comprobar_usuarios_redis_mailpit():
+    """e) Plan C4: redis y mailpit declaran su USER numérico literal (control:
+    la base oficial no declara ninguno, arranca como root). redis: el uid y
+    el gid son los del usuario redis de su /etc/passwd. mailpit: ninguna
+    cuenta tiene su uid (control de las dos lecturas: la línea de root)."""
+    for nombre, base, esperado in (("redis", IMG_REDIS_BASE, USUARIO_REDIS),
+                                   ("mailpit", IMG_MAILPIT_BASE, USUARIO_MAILPIT)):
+        ejecutar(["docker", "pull", "-q", base], timeout=600)
+        declarado = usuario_imagen(NOMBRES[nombre])
+        negativo(f"e) {nombre}: la imagen declara USER {esperado} ({declarado!r})", declarado == esperado,
+                 usuario_imagen(base) == "")
+    passwd_redis = leer_passwd(NOMBRES["redis"])
+    negativo(f"e) redis: /etc/passwd define {USUARIO_REDIS} como el usuario redis ({PASSWD_REDIS})",
+             any(linea.startswith(PASSWD_REDIS) for linea in passwd_redis),
+             any(linea.startswith(PASSWD_ROOT) for linea in passwd_redis))
+    passwd_mailpit = leer_passwd(NOMBRES["mailpit"])
+    negativo(f"e) mailpit: ninguna cuenta de /etc/passwd tiene el uid {UID_MAILPIT}",
+             not any(linea.split(":")[2:3] == [UID_MAILPIT] for linea in passwd_mailpit),
+             any(linea.startswith(PASSWD_ROOT) for linea in passwd_mailpit))
 
 
 def json_de_texto(texto):
@@ -2413,6 +2467,23 @@ def mailpit_sin_salida(extra=()):
     }
 
 
+# Plan C4, tercera vuelta: lista blanca de los escritores de log de Caddy.
+# Cada log de la configuración adaptada escribe exactamente en este literal.
+# Un log a fichero lo escribe timberjack, que crea un zstd.Encoder (rotación
+# comprimida): es uno de los caminos de klauspost/compress (CVE-2026-116591,
+# GO-2026-6865) que el VEX da por no ejecutados. Un log sin "writer" usa el
+# de por defecto de Caddy, StderrWriter (logging.go de v2.11.9, l.350-351),
+# que adaptado se llama "stderr".
+ESCRITOR_LOG = "stderr"
+
+
+def escritores_log(configuracion):
+    """La salida de cada log de la configuración adaptada (logging.logs), con
+    la de por defecto de Caddy si el log no declara writer."""
+    logs = ((configuracion.get("logging") or {}).get("logs") or {}).values()
+    return [(log.get("writer") or {}).get("output", ESCRITOR_LOG) for log in logs]
+
+
 def caddyfile_control(destino, cambios):
     """Copia en destino la configuración local de Caddy (el Caddyfile y lo que
     importa) con los cambios aplicados, y devuelve la ruta de su Caddyfile.
@@ -2461,6 +2532,7 @@ def adaptar(caddyfile=None, ruta="/etc/caddy/Caddyfile"):
             # solo se ejecuta con el manejador encode.
             "encode": bool(manejadores(configuracion, "encode")),
             "buffers": buffers_sobre_limite(configuracion),
+            "escritores_log": escritores_log(configuracion),
             "x509": condiciones_x509(configuracion)}
 
 
@@ -2509,6 +2581,16 @@ def seccion_f():
     # (CVE-2026-111943) está arreglada en Go 1.27.3, pero la verificación de
     # cadenas ajenas no tiene motivo para existir en este despliegue. Control:
     # el Caddyfile con un cambio que rompe cada condición.
+    # Invariante de configuración (plan C4, tercera vuelta), lista blanca: cada
+    # escritor de log es exactamente ESCRITOR_LOG. Cierra el camino del log a
+    # fichero (timberjack con zstd) de CVE-2026-116591. Control: el Caddyfile
+    # con "log { output file /tmp/c.log }" en el sitio del 8443.
+    control_log = adaptar(caddyfile_control(TEMPORAL / "caddy_log", [
+        ("\trequest_header -Cookie\n", "\tlog {\n\t\toutput file /tmp/c.log\n\t}\n\trequest_header -Cookie\n")]))
+    control_escritores = bool(control_log["escritores_log"]) and any(
+        x != ESCRITOR_LOG for x in control_log["escritores_log"])
+    negativo(f"f) configuracion adaptada: cada escritor de log es exactamente {ESCRITOR_LOG} ({real['escritores_log']})",
+             all(x == ESCRITOR_LOG for x in real["escritores_log"]), control_escritores)
     control_x509 = adaptar(caddyfile_control(TEMPORAL / "caddy_x509", CONTROL_X509))
     for condicion, cumple in real["x509"].items():
         negativo(f"f) configuracion adaptada: {condicion}", cumple,
@@ -2530,6 +2612,8 @@ def seccion_f():
     negativo("f) produccion: sin el manejador acme_server (go-jose/v3 3.0.5)", not produccion["acme_server"],
              control["acme_server"])
     negativo("f) produccion: sin el manejador encode (GO-2026-6865)", not produccion["encode"], control["encode"])
+    negativo(f"f) produccion: cada escritor de log es exactamente {ESCRITOR_LOG} ({produccion['escritores_log']})",
+             all(x == ESCRITOR_LOG for x in produccion["escritores_log"]), control_escritores)
     negativo("f) produccion: todo reverse_proxy con request_buffers > max_size (GO-2026-6859)",
              produccion["buffers"], control["buffers"] is False)
     # Control: el local sí tiene app tls (tls internal), así que la
@@ -2554,23 +2638,28 @@ def seccion_f():
     for condicion, cumple in real_mailpit.items():
         negativo(f"f) mailpit sin reenvio ni salida: {condicion}", cumple, control_mailpit[condicion] is False)
 
-    # CVE-2026-86144 en postgres (libxml2): solo se declara mientras la
-    # invariante de XInclude se compruebe; sin la declaración, no hace falta.
-    if "CVE-2026-86144" in CVES_VEX.get("postgres", set()):
-        comprobar_xinclude_postgres()
-
-    # Invariante permanente de la API: apt nunca se ejecuta (sin declaración en el
-    # VEX desde el 8 de diciembre de 2026; ver la cabecera). Ninguna orden RUN del
-    # Dockerfile lo llama (control: un Dockerfile con apt-get), la imagen
-    # declara un usuario sin privilegios (control: la imagen base no declara
-    # ninguno) y los servicios que la usan no lo cambian y van en solo lectura
-    # (control: un compose con user 0 y sin read_only). Sin root y sin poder
-    # escribir, ni con ejecución de código dentro se instala un paquete.
-    run_apt = ordenes_apt(DOCKERFILE_API.read_text(encoding="utf-8"))
-    control_run = bool(ordenes_apt(DOCKERFILE_API_CONTROL))
-    pasa(control_run, "f) api: control: un Dockerfile con apt-get se detecta")
-    negativo(f"f) api: ninguna orden RUN del Dockerfile llama a apt, apt-get ni dpkg {run_apt}",
-             not run_apt, control_run)
+    # Invariante permanente de la API: apt nunca se ejecuta en EJECUCIÓN (sin
+    # declaración en el VEX desde el 8 de diciembre de 2026; ver la cabecera).
+    # Al construir, desde el plan C4, la única orden RUN con apt, apt-get o
+    # dpkg es exactamente ORDEN_APT_API (--only-upgrade de una lista) y
+    # ninguna línea toca las fuentes de apt (controles: un Dockerfile con otra
+    # orden de apt-get y otro con el literal más una fuente nueva tienen que
+    # fallar, y uno con exactamente el literal tiene que pasar). El literal en
+    # la etapa equivocada (la de construcción, que no llega a la imagen final)
+    # no lo ve esta comprobación: lo atrapa la tabla exacta de e), porque la
+    # imagen final quedaría con las versiones viejas. La imagen declara un
+    # usuario sin privilegios (control: la imagen base no declara ninguno) y
+    # los servicios que la usan no lo cambian y van en solo lectura (control:
+    # un compose con user 0 y sin read_only). Sin root y sin poder escribir,
+    # ni con ejecución de código dentro se instala un paquete.
+    texto_api = DOCKERFILE_API.read_text(encoding="utf-8")
+    control_run = (not apt_solo_literal(DOCKERFILE_API_CONTROL) and not apt_solo_literal(DOCKERFILE_API_CONTROL_FUENTE)
+                   and apt_solo_literal(DOCKERFILE_API_CONTROL_LITERAL))
+    pasa(control_run, "f) api: control: otra orden de apt-get o una fuente de apt nueva se detectan, y el literal "
+                      "exacto pasa")
+    negativo("f) api: la unica orden RUN con apt, apt-get o dpkg es exactamente ORDEN_APT_API y ninguna linea toca "
+             "las fuentes de apt", apt_solo_literal(texto_api), control_run,
+             f"ordenes {ordenes_apt(texto_api)}; fuentes {fuentes_apt(texto_api)}")
     ejecutar(["docker", "pull", "-q", IMG_PYTHON], timeout=600)
     usuario_api = usuario_imagen(NOMBRES["api"])
     control_usuario = usuario_imagen(IMG_PYTHON) == ""
@@ -2640,6 +2729,18 @@ def ordenes_apt(texto):
             if re.match(r"(?i)RUN\s", l) and re.search(r"\b(apt|apt-get|aptitude|dpkg)\b", l)]
 
 
+def fuentes_apt(texto):
+    """Las instrucciones de un Dockerfile que tocan las fuentes de apt."""
+    return [l for l in lineas_logicas(texto) if "sources.list" in l or "/etc/apt" in l]
+
+
+def apt_solo_literal(texto):
+    """La invariante de apt del Dockerfile de la API (plan C4): la única orden
+    RUN con apt, apt-get o dpkg es exactamente "RUN " + ORDEN_APT_API y
+    ninguna instrucción toca las fuentes de apt."""
+    return ordenes_apt(texto) == ["RUN " + ORDEN_APT_API] and not fuentes_apt(texto)
+
+
 def froms_de(texto):
     """Los FROM de un Dockerfile, en orden, como (imágenes, errores). Una
     imagen es la referencia con su digest (sin el " AS nombre" final). Es
@@ -2688,6 +2789,14 @@ def froms_validos(texto, esperado):
     return (not errores and imagenes == esperado), imagenes, errores
 
 
+def dockerfiles_de(rutas):
+    """Los Dockerfiles de una lista de rutas del repositorio, ordenados: un
+    fichero que se llama Dockerfile, Dockerfile.<algo> o <algo>.Dockerfile."""
+    return sorted(r for r in rutas if r and (pathlib.PurePosixPath(r).name == "Dockerfile"
+                                             or pathlib.PurePosixPath(r).name.startswith("Dockerfile.")
+                                             or pathlib.PurePosixPath(r).name.endswith(".Dockerfile")))
+
+
 def usuario_imagen(imagen):
     return ejecutar(["docker", "image", "inspect", "--format", "{{.Config.User}}", imagen]).out.strip()
 
@@ -2714,9 +2823,9 @@ def servicios_api_sin_root(extra=()):
 def seccion_g():
     p("=== g) configuracion de los Dockerfiles (Trivy config)")
     cfg = TEMPORAL / "dockerfiles"
-    for nombre, origen in (("api", RAIZ / "Dockerfile"), ("proxy", RAIZ / "proxy" / "Dockerfile"), ("db", RAIZ / "db" / "Dockerfile")):
+    for fichero, nombre in sorted(DOCKERFILES_TRIVY.items()):
         (cfg / nombre).mkdir(parents=True)
-        shutil.copyfile(origen, cfg / nombre / "Dockerfile")
+        shutil.copyfile(RAIZ / fichero, cfg / nombre / "Dockerfile")
     escribir(cfg / "control" / "Dockerfile", DOCKERFILE_CONTROL)
     # --skip-check-update: las comprobaciones que trae el binario fijado, sin
     # descargar otro artefacto que cambia.
@@ -2732,9 +2841,9 @@ def seccion_g():
     fallos = {res["Target"]: [m["ID"] for m in res.get("Misconfigurations") or []] for res in informe.get("Results") or []}
     control = CHECK_CONTROL_DOCKERFILE in fallos.get("control/Dockerfile", [])
     pasa(control, f"g) control: un Dockerfile sin USER da {CHECK_CONTROL_DOCKERFILE}")
-    for nombre in ("api", "proxy", "db"):
+    for fichero, nombre in sorted(DOCKERFILES_TRIVY.items()):
         objetivo = f"{nombre}/Dockerfile"
-        negativo(f"g) {objetivo if nombre != 'api' else 'Dockerfile'}: ningun fallo {SEVERIDADES}",
+        negativo(f"g) {fichero}: ningun fallo {SEVERIDADES}",
                  objetivo in fallos and not fallos[objetivo], control, str(fallos.get(objetivo)))
 
     # Lista blanca de los FROM: imagen y digest literales, en orden, por
@@ -2761,8 +2870,19 @@ def seccion_g():
         se_comporta = froms_validos(texto, esperado)[0] is debe_pasar
         control_from = control_from and se_comporta
         pasa(se_comporta, f"g) control: el analizador de FROM {'acepta' if debe_pasar else 'rechaza'} {descripcion}")
-    pasa(set(FROM_ESPERADOS) == {"Dockerfile", "proxy/Dockerfile", "db/Dockerfile"},
-         f"g) la lista blanca de FROM cubre exactamente los tres Dockerfiles ({sorted(FROM_ESPERADOS)})")
+    # Plan C4: la lista blanca y el escaneo de configuración cubren exactamente
+    # los Dockerfiles del repositorio (git ls-files, lo seguido más lo nuevo no
+    # ignorado): un Dockerfile nuevo sin su FROM en la lista no queda fuera.
+    # Control: la misma comparación con un Dockerfile de más tiene que fallar.
+    r = ejecutar(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=RAIZ,
+                 entorno=entorno_git(), timeout=120)
+    del_repo = dockerfiles_de(r.out.split("\0")) if r.rc == 0 else None
+    control_repo = del_repo is not None and dockerfiles_de([*del_repo, "otro/Dockerfile"]) != sorted(FROM_ESPERADOS)
+    pasa(set(DOCKERFILES_TRIVY) == set(FROM_ESPERADOS),
+         "g) el escaneo de configuracion y la lista blanca de FROM tienen los mismos Dockerfiles")
+    negativo(f"g) la lista blanca de FROM cubre exactamente los Dockerfiles del repositorio ({sorted(FROM_ESPERADOS)}; "
+             f"en el repositorio {del_repo})", del_repo == sorted(FROM_ESPERADOS), control_repo,
+             "control: git ls-files falla o un Dockerfile de mas no se detecta")
     for fichero, esperado in sorted(FROM_ESPERADOS.items()):
         cumple, imagenes, errores = froms_validos((RAIZ / fichero).read_text(encoding="utf-8"), esperado)
         negativo(f"g) {fichero}: sus {len(esperado)} FROM son exactamente la lista blanca (imagen y digest, en orden)",
@@ -2986,7 +3106,12 @@ def limpiar():
     ejecutar(["docker", "network", "rm", NOMBRES["red"]])
     for clave in ("cache", "salida_gitleaks", "salida_python", "salida_sbom"):
         ejecutar(["docker", "volume", "rm", NOMBRES[clave]])
-    return dc("down", "-v", "--rmi", "local")
+    r = dc("down", "-v", "--rmi", "local")
+    # Plan C4: las cinco imágenes se construyen, y mailpit está bajo el perfil
+    # desarrollo, que down sin --profile no ve. Se borran por nombre; s) sigue
+    # comprobando que no queda ninguna con el prefijo del proyecto.
+    ejecutar(["docker", "image", "rm", *[f"{PROYECTO}-{nombre}" for nombre in IMAGENES]])
+    return r
 
 
 def seccion_s():
