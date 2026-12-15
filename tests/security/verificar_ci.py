@@ -16,7 +16,7 @@ los jobs pip_audit y npm_audit con lo que llega a ejecutarse en ellos, y
 que ningún .py de app, tests o scripts lleva shebang, y ruff.toml con
 exactamente sus claves y valores, sin otra configuración de ruff en app,
 tests o scripts ni exenciones de fichero en sus .py).
-Después aplica 311 mutantes, cada
+Después aplica 344 mutantes, cada
 uno sobre una copia en memoria, y exige que salga
 su motivo literal entre los motivos (o entre los SIN CONCLUSION, en los
 mutantes de la firma y de los prefijos) (plan del CI, v3 §5.1 a v9, y oleada 1). Los de ejecución (MUTANTES_EJECUCION) se miden con
@@ -51,7 +51,20 @@ día UTC del cartero en r) y su margen; 310 y 311, la tanda del relleno de r)
 como copia de CORREOS_SIMULTANEOS de app/correo.py); 281, 282 y 290 a 296 se
 miden con la autoprueba de la copia mutada de ejecutar_ci.py, y 297, 298
 y 306 (MUTANTES_REGISTRO) con la de la copia mutada de verificar_registro.py, sin
-Docker.
+Docker. 312 a 333, los de C2c, n) de verificar_personal.py por hechos (plan
+diez v3.6, commit 3, con la numeración +11 sobre su tabla): el disparo de 3 y
+4 por el hecho 1, el sondeo en el contenedor de postgres, los plazos y las
+condiciones de los hechos, los literales sellados, las pruebas sin la cola
+del mamparo, la vigilancia en su propia sesión y antes de la tanda 1, la
+línea FIFO con el orden válido y el uso de evaluar_vigilancia (estáticos); y
+320 a 325, 329, 330, 332 y 333, que se miden con la autoprueba de la copia
+mutada de ejecutar_ci.py (clasificar_orden_n y evaluar_vigilancia). 334 a
+344, los de la segunda vuelta de C2c (seguridad y QA, con árbitro): las
+asignaciones que deciden en seccion_n enteras (el orden, la llamada a
+evaluar_vigilancia y su cobertura, el ctid final, el suelo, el techo y "3 y
+4 con turno" del FIFO y la retención de las 4 filas), ESPERA_TURNO_MS como
+copia de ESPERA_HASH de app/personal.py y, de ejecución, 341, la rama de dos
+tuplas en una sesión; 330 se rehízo (el máximo detrás del hueco).
 Además, 6 casos de YAML fuera del subconjunto que se admite tienen que dar SIN
 CONCLUSION.
 
@@ -1723,7 +1736,7 @@ RESUMENES_MEDIDA = ("resumen_muestras", "resumen_pareado", "resumen_pareado_99")
 # Plan diez v3.4, §3.5 (C2b): los veredictos de registro d) y p), con la
 # misma regla de copia igual por AST que las funciones MEDIDA.
 FUNCIONES_COPIA = ("veredicto_entre_caminos", "veredicto_camino_422", "veredicto_control", "decidir_parada",
-                   "clasificar_colgada", "condicion_fin")
+                   "clasificar_colgada", "condicion_fin", "clasificar_orden_n", "evaluar_vigilancia")
 
 
 def _claves_resumen(funcion):
@@ -1749,7 +1762,7 @@ def _reglas_medida(arbol, motivos, sin_conclusion):
     de publicar_medida; y las copias de FUNCIONES_MEDIDA de las baterías son
     iguales por AST a las de ejecutar_ci.py, que prueba su autoprueba."""
     try:
-        referencia = ast.parse(arbol[EJECUTAR_CI].decode("utf-8"))
+        referencia = _analizar(arbol[EJECUTAR_CI])
     except (KeyError, SyntaxError, UnicodeDecodeError):
         sin_conclusion.append("MEDIDA: ejecutar_ci.py no se puede leer")
         return
@@ -1777,7 +1790,7 @@ def _reglas_medida(arbol, motivos, sin_conclusion):
         if ruta == EJECUTAR_CI:
             continue
         try:
-            arbol_ast = ast.parse(arbol[ruta].decode("utf-8"))
+            arbol_ast = _analizar(arbol[ruta])
         except (SyntaxError, UnicodeDecodeError):
             continue  # Lo informa _reglas_codigo como SIN CONCLUSION.
         copias = [f for f in arbol_ast.body
@@ -1843,14 +1856,14 @@ def _reglas_copias_filtro(arbol, motivos, sin_conclusion):
     """Cada nombre de COPIAS_FILTRO está una vez en ejecutar_ci.py y en la
     batería, con el mismo AST."""
     try:
-        referencia = _definiciones(ast.parse(arbol[EJECUTAR_CI].decode("utf-8")),
+        referencia = _definiciones(_analizar(arbol[EJECUTAR_CI]),
                                    {n for nombres in COPIAS_FILTRO.values() for n in nombres})
     except (KeyError, SyntaxError, UnicodeDecodeError):
         sin_conclusion.append("copia del filtro: ejecutar_ci.py no se puede leer")
         return
     for ruta, nombres in COPIAS_FILTRO.items():
         try:
-            copia = _definiciones(ast.parse(arbol[ruta].decode("utf-8")), set(nombres))
+            copia = _definiciones(_analizar(arbol[ruta]), set(nombres))
         except (KeyError, SyntaxError, UnicodeDecodeError):
             sin_conclusion.append(f"copia del filtro: {ruta} no se puede leer")
             continue
@@ -1945,7 +1958,7 @@ def _envia_registro(nodo):
 def _reglas_registro_p2(arbol, motivos):
     """Mutantes 271 a 289, 299 a 301, 304, 305 y 307 a 311 (los estáticos de C2b)."""
     try:
-        modulo = ast.parse(arbol[REGISTRO].decode("utf-8"))
+        modulo = _analizar(arbol[REGISTRO])
     except (KeyError, SyntaxError, UnicodeDecodeError):
         motivos.append(f"registro P2: no se puede leer {REGISTRO}")
         return
@@ -1965,9 +1978,9 @@ def _reglas_registro_p2(arbol, motivos):
     funciones = {f.name: f for f in modulo.body if isinstance(f, ast.FunctionDef)}
     # Copias del producto: el cupo de registro del cartero y leer_token.
     try:
-        cupos = next(ast.literal_eval(n.value) for n in ast.parse(arbol[CARTERO].decode("utf-8")).body
+        cupos = next(ast.literal_eval(n.value) for n in _analizar(arbol[CARTERO]).body
                      if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "CUPO_DIARIO")
-        referencia = _definiciones(ast.parse(arbol[CRIPTO].decode("utf-8")), set(COPIAS_CRIPTO))
+        referencia = _definiciones(_analizar(arbol[CRIPTO]), set(COPIAS_CRIPTO))
     except (KeyError, StopIteration, SyntaxError, UnicodeDecodeError, ValueError):
         cupos, referencia = {}, {}
     if not isinstance(cupos, dict) or cupos.get("registro") != valores.get("CUPO_CORREO_REGISTRO"):
@@ -1975,7 +1988,7 @@ def _reglas_registro_p2(arbol, motivos):
     # La tanda del relleno de r) es CORREOS_SIMULTANEOS de la API: más grande,
     # la API descarta correos antes del cartero (motivo=envios_simultaneos).
     try:
-        simultaneos = next(ast.literal_eval(n.value) for n in ast.parse(arbol[CORREO].decode("utf-8")).body
+        simultaneos = next(ast.literal_eval(n.value) for n in _analizar(arbol[CORREO]).body
                            if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "CORREOS_SIMULTANEOS")
     except (KeyError, StopIteration, SyntaxError, UnicodeDecodeError, ValueError):
         simultaneos = None
@@ -2069,6 +2082,214 @@ def _reglas_registro_p2(arbol, motivos):
                               for s in rama for n in ast.walk(s))
                 if envia and not anotado:
                     motivos.append(f"registro P2: envio condicional sin su entrada en el cupo: {nombre}")
+
+
+# C2c (plan diez v3.3, §4; v3.4, §4; v3.5, §1; v3.6, §2, §3 y commit 3): n)
+# de verificar_personal.py por hechos, sin Docker. Literales sellados y
+# condiciones de los hechos escritos a mano aquí, nunca leídos de la batería;
+# y las reglas de forma y de uso (sin las de uso, los mutantes de ejecución
+# de evaluar_vigilancia no protegerían la batería: bastaría con no llamarla).
+LITERALES_N = {"PLAZO_HECHO_1_MS": 500, "PLAZO_HECHO_34_MS": 500, "VENTANA_34_REL_MS": 2500, "SUELO_34_MS": 4000,
+               "PLAZO_VIGILANCIA_MS": 7000, "HUECO_MAXIMO_US": 50000, "RETRASO_34_S": 0.5,
+               "INTERVALO_PRUEBAS_S": 0.5, "M_ORDEN_MS": 100, "M_TARDIO_MS": 100, "M_TEMPRANO_MS": 100,
+               "ESPERA_TURNO_MS": 2000}
+# Cada condición con el motivo de su mutante: la del hecho 1 no puede ser el
+# oráculo (2 en transactionid y 0 en tuple), el detector se dispara con 2
+# sesiones y "3 y 4 con turno" filtra por query_start.
+CONDICIONES_N = {
+    "CONDICION_HECHO_1": ("json_array_length($1) >= 2", "personal n): la condicion del hecho 1 es el propio oraculo"),
+    "CONDICION_DETECTOR": ("json_array_length($1) >= 2", "personal n): el detector se dispara con 1 sesion"),
+    "CONDICION_HECHO_34": (("(select count(*) from json_array_elements($1) s where (s->>'tx')::boolean "
+                            "and (s->>'qs')::bigint > $2) = 2"),
+                           "personal n): 3 y 4 con turno sin el filtro de query_start"),
+}
+# Las formas que deciden, tal como las devuelve ast.unparse.
+ARGV_PSQL_N = ("[*BASE, 'exec', '-T', 'postgres', 'psql', '-U', 'postgres', '-d', 'canario', '-X', '-q', '-A', "
+               "'-t', '-v', 'ON_ERROR_STOP=1', '-f', '-']")
+PLAZO_SQL_HECHO = "if cumple or clock_timestamp() - inicio >= plazo_ms * interval '1 millisecond' then"
+PLAZO_SQL_VIGILANCIA = "while clock_timestamp() - inicio < plazo_ms * interval '1 millisecond' loop"
+PLAZOS_HECHO = ("PLAZO_HECHO_1_MS", "PLAZO_HECHO_34_MS")
+TANDA_2_N = "hecho_1['marca'] + RETRASO_34_S"
+CONTROL_PRUEBAS_N = ("control_pruebas = visto and detector_ok and requisitos and hecho_1_ok and retencion_ok "
+                     "and orden_valido and control_cuenta")
+CONTROL_BYTES_N = ("control_bytes = visto and detector_ok and requisitos and hecho_1_ok and retencion_ok "
+                   "and orden_valido")
+LINEAS_PRUEBAS_N = {"n) sin turno en 2 s": "control_pruebas", "n) el 503 sin turno es igual": "control_bytes"}
+VIGILANCIA_N = ("veredicto_vigilancia == 'PASA'", "veredicto_vigilancia != 'SIN CONCLUSION'")
+# Segunda vuelta de C2c (seguridad y QA, con árbitro): las asignaciones que
+# deciden en seccion_n, enteras, con su motivo. Así mueren las que QA midió
+# como supervivientes (el orden a True, un margen o el hueco cambiados en la
+# llamada, la cobertura a True, el mapa final sin releer, el techo de 3 y 4
+# desde t0) y las de la retención y de "3 y 4 con turno".
+APP_PERSONAL = "app/personal.py"
+FORMAS_N = {
+    "personal n): el orden no sale de clasificar_orden_n": {
+        "(veredicto_orden, margenes)": "veredicto_orden, margenes = clasificar_orden_n(marcas, ESPERA_TURNO_MS, "
+                                       "M_ORDEN_MS, M_TARDIO_MS, M_TEMPRANO_MS)",
+        "orden_valido": "orden_valido = veredicto_orden == 'valido'"},
+    "personal n): el oraculo de la vigilancia no usa evaluar_vigilancia": {
+        "(veredicto_vigilancia, datos_vigilancia)": "veredicto_vigilancia, datos_vigilancia = evaluar_vigilancia("
+                                                    "medida.get('muestras') or [], medida.get('mapa') or {}, "
+                                                    "medida.get('mapa_final'), cobertura, HUECO_MAXIMO_US)",
+        "cobertura": "cobertura = [medida.get('nota') is not None and medida.get('tanda_2') is not None and "
+                     "(medida['nota'] < medida['tanda_2']), None not in horas_34 and llegada_vigilancia is not None "
+                     "and (max(horas_34) < llegada_vigilancia), retencion_ok]"},
+    "personal n): el ctid final no se vuelve a leer": {
+        "(mapa_final, retenidas_final)": "mapa_final, retenidas_final = mapa_ctid(propias)"},
+    "personal n): la condicion FIFO no es la sellada": {
+        "t0": "t0 = None if None in inicios_12 else min(inicios_12)",
+        "ultima_12": "ultima_12 = None if None in respuestas_12 else max(respuestas_12)",
+        "desde_t0": "desde_t0 = [resta(r.get('respuesta'), t0) for r in de_ocupan]",
+        "distancias": "distancias = [resta(r.get('respuesta'), ultima_12) for r in de_ocupan[2:]]",
+        "hecho_34_concluyente": "hecho_34_concluyente = hecho_34['ok'] or (hecho_34['enviado'] is not None and None "
+                                "not in horas_34 and (hecho_34['marca'] < min(horas_34)))",
+        "fifo": "fifo = hecho_34['ok'] and all((r.get('estado') == 503 and r.get('cuerpo') == CUERPO_503_OCUPADO "
+                "for r in de_ocupan)) and all((ms is not None and 2000 <= ms <= 2500 for ms in ms_ocupan[:2])) and "
+                "all((ms is not None and ms >= SUELO_34_MS for ms in desde_t0[2:])) and all((ms is not None and ms "
+                "<= VENTANA_34_REL_MS for ms in distancias))"},
+    "personal n): la retencion de las 4 filas no es un control literal": {
+        "retencion_ok": "retencion_ok = visto and retenidas == 4"},
+}
+CONTROL_FIFO_N = "orden_valido and visto and requisitos and hecho_1_ok and retencion_ok and hecho_34_concluyente"
+
+
+def _llamadas_resultado(funcion, prefijo):
+    """Las llamadas a pasa() y negativo() de funcion cuyo texto empieza por
+    prefijo: {nombre de la función: [llamadas]}."""
+    llamadas = {"pasa": [], "negativo": []}
+    for n in ast.walk(funcion):
+        for nombre, indice in (("pasa", 1), ("negativo", 0)):
+            if (_llamada_a(n, nombre) and len(n.args) > indice
+                    and any(t.startswith(prefijo) for t in _primeros_literales(n.args[indice]))):
+                llamadas[nombre].append(n)
+    return llamadas
+
+
+def _orden_de(nodo):
+    """La orden de texto de una llamada x.orden("..."), o None."""
+    if (isinstance(nodo, ast.Call) and isinstance(nodo.func, ast.Attribute) and nodo.func.attr == "orden"
+            and nodo.args and isinstance(nodo.args[0], ast.Constant) and isinstance(nodo.args[0].value, str)):
+        return nodo.args[0].value
+    return None
+
+
+def _reglas_personal_n(arbol, motivos):
+    """Mutantes 312 a 319, 326 a 328, 331 y 334 a 344 salvo 341 (los
+    estáticos de C2c). El árbol viene de la caché de _analizar y aquí solo se
+    lee (ast.walk y ast.unparse no lo modifican)."""
+    try:
+        texto = arbol[PERSONAL].decode("utf-8")
+        modulo = _analizar(arbol[PERSONAL])
+        producto = _analizar(arbol[APP_PERSONAL])
+    except (KeyError, SyntaxError, UnicodeDecodeError):
+        motivos.append(f"personal n): no se puede leer {PERSONAL} o {APP_PERSONAL}")
+        return
+    valores = {}
+    for nodo in modulo.body:
+        if isinstance(nodo, ast.Assign) and len(nodo.targets) == 1 and isinstance(nodo.targets[0], ast.Name):
+            nombre = nodo.targets[0].id
+            try:
+                valor = ast.literal_eval(nodo.value)
+            except ValueError:
+                valor = None
+            valores[nombre] = None if nombre in valores else valor
+    for nombre, esperado in LITERALES_N.items():
+        if not _igual_estricto(valores.get(nombre), esperado):
+            motivos.append(f"personal n): literal sellado distinto: {nombre}")
+    for nombre, (esperado, motivo) in CONDICIONES_N.items():
+        if not _igual_estricto(valores.get(nombre), esperado):
+            motivos.append(motivo)
+    # ESPERA_TURNO_MS es la copia, en ms, de ESPERA_HASH del producto (como
+    # 310 y 311 con CORREOS_SIMULTANEOS).
+    try:
+        espera = next(ast.literal_eval(n.value) for n in producto.body
+                      if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "ESPERA_HASH")
+    except (StopIteration, ValueError):
+        espera = None
+    if type(espera) is not float or espera * 1000 != valores.get("ESPERA_TURNO_MS"):
+        motivos.append("personal n): ESPERA_TURNO_MS no es ESPERA_HASH de app/personal.py")
+    funciones = {f.name: f for f in modulo.body if isinstance(f, ast.FunctionDef)}
+    seccion, abrir = funciones.get("seccion_n"), funciones.get("abrir_psql")
+    if seccion is None or abrir is None:
+        motivos.append("personal n): falta seccion_n o abrir_psql")
+        return
+    # 313: las dos sesiones (sondeo y vigilancia) son psql en el contenedor de
+    # postgres, no peticiones por la API.
+    if (sum(_llamada_a(n, "abrir_psql") for n in ast.walk(seccion)) != 2
+            or [ast.unparse(n.args[0]) for n in ast.walk(abrir) if _llamada_a(n, "Proceso") and n.args]
+            != [ARGV_PSQL_N]):
+        motivos.append("personal n): el sondeo no corre en el contenedor de postgres")
+    # 312: ningún diccionario de n) lleva el reloj de antes, y la tanda 2 sale
+    # anclada al hecho 1.
+    reloj = any(isinstance(n, ast.Dict) and any(isinstance(k, ast.Constant) and k.value in ("retraso", "inicio")
+                                                for k in n.keys) for n in ast.walk(seccion))
+    tandas_2 = [n for n in ast.walk(seccion) if _orden_de(n) == "tanda 2"]
+    if reloj or len(tandas_2) != 1 or [ast.unparse(a) for a in tandas_2[0].args[1:]] != [TANDA_2_N]:
+        motivos.append("personal n): los ocupantes 3 y 4 no se disparan con el hecho 1")
+    # 314: cada hecho con su plazo sellado, también dentro del SQL.
+    hechos = [n for n in ast.walk(modulo) if _llamada_a(n, "esperar_hecho")]
+    vigilancias = [n for n in ast.walk(modulo) if _llamada_a(n, "vigilar")]
+    if (not hechos or any(len(n.args) < 3 or not isinstance(n.args[2], ast.Name) or n.args[2].id not in PLAZOS_HECHO
+                          for n in hechos)
+            or not vigilancias or any(len(n.args) < 2 or ast.unparse(n.args[1]) != "PLAZO_VIGILANCIA_MS"
+                                      for n in vigilancias)
+            or PLAZO_SQL_HECHO not in texto or PLAZO_SQL_VIGILANCIA not in texto):
+        motivos.append("personal n): un hecho sin plazo literal")
+    # 326: la vigilancia va en otra sesión que el sondeo y empieza antes de la
+    # tanda 1.
+    sesiones_hecho = {ast.unparse(n.args[0]) for n in ast.walk(seccion) if _llamada_a(n, "esperar_hecho") and n.args}
+    sesiones_vigilancia = [ast.unparse(n.args[0]) for n in ast.walk(seccion) if _llamada_a(n, "vigilar") and n.args]
+    tandas_1 = [n.lineno for n in ast.walk(seccion) if _orden_de(n) == "tanda 1" and "detector" not in
+                ast.unparse(n.func)]
+    lineas_vigilar = [n.lineno for n in ast.walk(seccion) if _llamada_a(n, "vigilar")]
+    if (len(sesiones_vigilancia) != 1 or sesiones_vigilancia[0] in sesiones_hecho or len(tandas_1) != 1
+            or lineas_vigilar[0] >= tandas_1[0]):
+        motivos.append("personal n): la vigilancia no es continua ni empieza antes de 3 y 4")
+    # 319: las pruebas no dependen de la cola del mamparo.
+    controles = [ast.unparse(a) for nombre in ("control_pruebas", "control_bytes")
+                 for a in _asignaciones(seccion, nombre)]
+    lineas_pruebas = [ast.unparse(n.args[2]) if len(n.args) > 2 else None
+                      for prefijo in LINEAS_PRUEBAS_N
+                      for n in _llamadas_resultado(seccion, prefijo)["negativo"]]
+    if controles != [CONTROL_PRUEBAS_N, CONTROL_BYTES_N] or lineas_pruebas != list(LINEAS_PRUEBAS_N.values()):
+        motivos.append("personal n): las pruebas dependen del control de la cola")
+    # 328: la línea FIFO es un negativo que depende del orden válido.
+    fifo = _llamadas_resultado(seccion, "n) el mamparo es FIFO")
+    unica = fifo["negativo"][0] if len(fifo["negativo"]) == 1 else None
+    control_fifo = unica.args[2] if unica is not None and len(unica.args) > 2 else None
+    if (fifo["pasa"] or control_fifo is None
+            or not any(isinstance(n, ast.Name) and n.id == "orden_valido" for n in ast.walk(control_fifo))):
+        motivos.append("personal n): la linea FIFO no depende del orden valido")
+    # 331: el oráculo de la vigilancia sale de evaluar_vigilancia.
+    vigilancia = _llamadas_resultado(seccion, "n) nunca hay mas de 2 sesiones")["negativo"]
+    evaluadas = [n for n in ast.walk(seccion) if isinstance(n, ast.Assign)
+                 and _llamada_a(n.value, "evaluar_vigilancia")
+                 and ast.unparse(n.targets[0]) == "(veredicto_vigilancia, datos_vigilancia)"]
+    if (len(evaluadas) != 1 or len(vigilancia) != 1
+            or tuple(ast.unparse(a) for a in vigilancia[0].args[1:3]) != VIGILANCIA_N):
+        motivos.append("personal n): el oraculo de la vigilancia no usa evaluar_vigilancia")
+    # 334 a 340, 343 y 344: las asignaciones que deciden, enteras y una sola
+    # vez cada una.
+    asignaciones = {}
+    for n in ast.walk(seccion):
+        if isinstance(n, ast.Assign) and len(n.targets) == 1:
+            asignaciones.setdefault(ast.unparse(n.targets[0]), []).append(ast.unparse(n))
+    for motivo, formas in FORMAS_N.items():
+        if any(asignaciones.get(objetivo) != [forma] for objetivo, forma in formas.items()):
+            motivos.append(motivo)
+    # El mapa final que llega a evaluar_vigilancia es el releído al acabar.
+    valores_mapa_final = [ast.unparse(v) for n in ast.walk(seccion) if isinstance(n, ast.Dict)
+                          for k, v in zip(n.keys, n.values) if isinstance(k, ast.Constant) and k.value == "mapa_final"]
+    if valores_mapa_final != ["mapa_final"]:
+        motivos.append("personal n): el ctid final no se vuelve a leer")
+    # La línea FIFO con su control entero, y la retención en el control del
+    # oráculo del hecho 1 (las pruebas la llevan en CONTROL_PRUEBAS_N).
+    if control_fifo is None or ast.unparse(control_fifo) != CONTROL_FIFO_N:
+        motivos.append("personal n): la condicion FIFO no es la sellada")
+    hecho_1 = _llamadas_resultado(seccion, "n) en el hecho 1 cada ocupante")["negativo"]
+    if (len(hecho_1) != 1 or len(hecho_1[0].args) < 3
+            or not any(isinstance(n, ast.Name) and n.id == "retencion_ok" for n in ast.walk(hecho_1[0].args[2]))):
+        motivos.append("personal n): la retencion de las 4 filas no es un control literal")
 
 
 # C3 (plan v3.1, §3.3): .gitleaksignore y la parte de b) de
@@ -2269,6 +2490,7 @@ def revisar(arbol):
     _reglas_medida(arbol, motivos, sin_conclusion)
     _reglas_copias_filtro(arbol, motivos, sin_conclusion)
     _reglas_registro_p2(arbol, motivos)
+    _reglas_personal_n(arbol, motivos)
     _reglas_gitleaks(arbol, motivos)
     _reglas_literales(arbol, motivos)
     _reglas_plazo(arbol, motivos)
@@ -2295,7 +2517,7 @@ def _reglas_literales(arbol, motivos):
         motivos.append(f"falta {LITERALES}")
         return
     try:
-        modulo = ast.parse(arbol[LITERALES].decode("utf-8"))
+        modulo = _analizar(arbol[LITERALES])
     except (SyntaxError, UnicodeDecodeError):
         motivos.append(f"{LITERALES} no se puede analizar")
         return
@@ -2333,7 +2555,7 @@ def _reglas_plazo(arbol, motivos):
     Límite declarado: las lecturas o escrituras por getattr o globals(), como
     en R6."""
     try:
-        modulo = ast.parse(arbol[AUDITAR].decode("utf-8")) if AUDITAR in arbol else None
+        modulo = _analizar(arbol[AUDITAR]) if AUDITAR in arbol else None
     except (SyntaxError, UnicodeDecodeError):
         modulo = None
     for nombre, literal in PLAZOS_AUDITORIA.items():
@@ -2409,7 +2631,7 @@ def _modulo(arbol, ruta):
     puede analizar: así cada regla de abajo da su motivo ("ausente o
     duplicada" o "distinto del literal") y nunca calla."""
     try:
-        return ast.parse(arbol[ruta].decode("utf-8")) if ruta in arbol else ast.Module(body=[], type_ignores=[])
+        return _analizar(arbol[ruta]) if ruta in arbol else ast.Module(body=[], type_ignores=[])
     except (SyntaxError, UnicodeDecodeError):
         return ast.Module(body=[], type_ignores=[])
 
@@ -2568,6 +2790,17 @@ def _bloque_job(texto, job):
 def en_fichero(ruta, original, mutado):
     def aplicar(arbol):
         arbol[ruta] = _reemplazar(arbol[ruta].decode("utf-8"), original, mutado).encode("utf-8")
+    return aplicar
+
+
+def en_fichero_varios(ruta, pares):
+    """Varios reemplazos en el mismo fichero, en orden, cada original una
+    sola vez (para mover una sentencia de sitio)."""
+    def aplicar(arbol):
+        texto = arbol[ruta].decode("utf-8")
+        for original, mutado in pares:
+            texto = _reemplazar(texto, original, mutado)
+        arbol[ruta] = texto.encode("utf-8")
     return aplicar
 
 
@@ -3447,6 +3680,113 @@ MUTANTES = [
      "registro: la tanda del relleno de r) no es CORREOS_SIMULTANEOS de app/correo.py"),
     (311, en_fichero(REGISTRO, "TANDA_RELLENO = 4\n", "TANDA_RELLENO = 25\n"),
      "registro P2: literal sellado distinto: TANDA_RELLENO"),
+    # Plan diez v3.6, commit 3 (C2c, n) de personal por hechos), con la
+    # numeración de la tabla de la v3.6 §8 más 11 (el commit 2 acabó en el
+    # 311). Estáticos: 312 a 319, 326 a 328 y 331, que dependen del control
+    # general. De ejecución (autoprueba de ejecutar_ci.py): 320 a 322, el orden
+    # del grupo (clasificar_orden_n), y 323 a 325, 329, 330, 332 y 333, la
+    # vigilancia (evaluar_vigilancia).
+    (312, en_fichero(PERSONAL, '"2": ocupan[2:],', '"2": [{**peticion, "retraso": 0.5} for peticion in ocupan[2:]],'),
+     "personal n): los ocupantes 3 y 4 no se disparan con el hecho 1"),
+    (313, en_fichero(PERSONAL, '[*BASE, "exec", "-T", "postgres", "psql"', '[*BASE, "exec", "-T", "api", "psql"'),
+     "personal n): el sondeo no corre en el contenedor de postgres"),
+    (314, en_fichero(PERSONAL, "esperar_hecho(sondeo, CONDICION_HECHO_34, PLAZO_HECHO_34_MS, inicio_hecho_1)",
+                     "esperar_hecho(sondeo, CONDICION_HECHO_34, None, inicio_hecho_1)"),
+     "personal n): un hecho sin plazo literal"),
+    (315, en_fichero(PERSONAL, 'CONDICION_HECHO_1 = "json_array_length($1) >= 2"\n',
+                     "CONDICION_HECHO_1 = (\"(select count(*) from json_array_elements($1) s "
+                     "where (s->>'tx')::boolean) = 2 and (select count(*) from json_array_elements($1) s "
+                     "where (s->>'tupla')::boolean) = 0\")\n"),
+     "personal n): la condicion del hecho 1 es el propio oraculo"),
+    (316, en_fichero(PERSONAL, "PLAZO_HECHO_1_MS = 500\n", "PLAZO_HECHO_1_MS = 1500\n"),
+     "personal n): literal sellado distinto: PLAZO_HECHO_1_MS"),
+    (317, en_fichero(PERSONAL, "\"where (s->>'tx')::boolean and (s->>'qs')::bigint > $2) = 2\")",
+                     "\"where (s->>'tx')::boolean) = 2\")"),
+     "personal n): 3 y 4 con turno sin el filtro de query_start"),
+    (318, en_fichero(PERSONAL, 'CONDICION_DETECTOR = "json_array_length($1) >= 2"\n',
+                     'CONDICION_DETECTOR = "json_array_length($1) >= 1"\n'),
+     "personal n): el detector se dispara con 1 sesion"),
+    (319, en_fichero(PERSONAL, "                       and control_cuenta)\n",
+                     "                       and control_cuenta and fifo)\n"),
+     "personal n): las pruebas dependen del control de la cola"),
+    (320, en_fichero(EJECUTAR_CI, "    if orden < m_orden:\n", "    if orden < 0:\n"),
+     "FALLA orden n: pruebas pegadas a 3 y 4 dan SIN CONCLUSION"),
+    (321, en_fichero(EJECUTAR_CI, '    if tardio < m_tardio:\n        return "SIN CONCLUSION", margenes\n', ""),
+     "FALLA orden n: pruebas 1.6 s despues dan SIN CONCLUSION"),
+    (322, en_fichero(EJECUTAR_CI, '    if temprano < m_temprano:\n        return "SIN CONCLUSION", margenes\n', ""),
+     "FALLA orden n: 3 y 4 demasiado pronto dan SIN CONCLUSION"),
+    (323, en_fichero(EJECUTAR_CI, '    if datos["maximo"] is not None and datos["maximo"] >= 3:\n',
+                     '    if datos["maximo"] is not None and datos["maximo"] >= 4:\n'),
+     "FALLA vigilancia n: un maximo de 3 da FALLA"),
+    (324, en_fichero(EJECUTAR_CI, '    if min(datos["fase_antes"], datos["fase_despues"]) < 2:\n',
+                     '    if min(datos["fase_antes"], datos["fase_despues"]) < 1:\n'),
+     "FALLA vigilancia n: un maximo de 1 da SIN CONCLUSION"),
+    (325, en_fichero(EJECUTAR_CI, '    if datos["hueco_us"] >= hueco_maximo_us:\n'
+                                  '        return "SIN CONCLUSION", {**datos, "motivo": "hueco"}\n', ""),
+     "FALLA vigilancia n: un hueco de 60 ms da SIN CONCLUSION"),
+    (326, en_fichero(PERSONAL, "vigilar(vigia, PLAZO_VIGILANCIA_MS)", "vigilar(sondeo, PLAZO_VIGILANCIA_MS)"),
+     "personal n): la vigilancia no es continua ni empieza antes de 3 y 4"),
+    (327, en_fichero(PERSONAL, "VENTANA_34_REL_MS = 2500\n", "VENTANA_34_REL_MS = 4600\n"),
+     "personal n): literal sellado distinto: VENTANA_34_REL_MS"),
+    (328, en_fichero(PERSONAL, "fifo, orden_valido and visto and requisitos and hecho_1_ok and retencion_ok",
+                     "fifo, visto and requisitos and hecho_1_ok and retencion_ok"),
+     "personal n): la linea FIFO no depende del orden valido"),
+    (329, en_fichero(EJECUTAR_CI, '    if datos["filas"] < 4:\n'
+                                  '        return "SIN CONCLUSION", {**datos, "motivo": "filas"}\n', ""),
+     "FALLA vigilancia n: solo 2 filas vistas da SIN CONCLUSION"),
+    # 330, rehecho en la segunda vuelta: con el máximo delante de las
+    # precondiciones, el de la v3.6 (una fase exactamente 2) ya no moría. Este
+    # devuelve el máximo detrás del hueco.
+    (330, en_fichero_varios(EJECUTAR_CI, (
+        ('    if datos["maximo"] is not None and datos["maximo"] >= 3:\n        return "FALLA", datos\n', ""),
+        ('        return "SIN CONCLUSION", {**datos, "motivo": "hueco"}\n',
+         ('        return "SIN CONCLUSION", {**datos, "motivo": "hueco"}\n'
+          '    if datos["maximo"] is not None and datos["maximo"] >= 3:\n        return "FALLA", datos\n')))),
+     "FALLA vigilancia n: un maximo de 3 con un hueco de 60 ms da FALLA"),
+    (331, en_fichero(PERSONAL, '             veredicto_vigilancia == "PASA", veredicto_vigilancia != "SIN CONCLUSION")',
+                     '             datos_vigilancia["maximo"] == 2, visto)'),
+     "personal n): el oraculo de la vigilancia no usa evaluar_vigilancia"),
+    (332, en_fichero(EJECUTAR_CI, '            if len(tuplas) > 1 or any(t not in mapa for t in tuplas):\n'
+                                  '                return "SIN CONCLUSION", '
+                                  '{**datos, "motivo": "tupla fuera del mapa o mas de una por sesion"}\n', ""),
+     "FALLA vigilancia n: una tupla fuera del mapa de ctid da SIN CONCLUSION"),
+    (333, en_fichero(EJECUTAR_CI, '    if mapa_final != mapa:\n'
+                                  '        return "SIN CONCLUSION", '
+                                  '{**datos, "motivo": "ctid distinto al final"}\n', ""),
+     "FALLA vigilancia n: un ctid distinto al final da SIN CONCLUSION"),
+    # Segunda vuelta de C2c (seguridad y QA, con árbitro; numeración desde el
+    # 334, aprobada por Eduardo): cada forma que QA midió como superviviente
+    # con su mutante. 341 es de ejecución (la rama de dos tuplas); el resto,
+    # estáticos.
+    (334, en_fichero(PERSONAL, '    orden_valido = veredicto_orden == "valido"\n', "    orden_valido = True\n"),
+     "personal n): el orden no sale de clasificar_orden_n"),
+    (335, en_fichero(PERSONAL, "clasificar_orden_n(marcas, ESPERA_TURNO_MS, M_ORDEN_MS,",
+                     "clasificar_orden_n(marcas, ESPERA_TURNO_MS, 0,"),
+     "personal n): el orden no sale de clasificar_orden_n"),
+    (336, en_fichero(PERSONAL, 'medida.get("mapa_final"), cobertura, HUECO_MAXIMO_US)',
+                     'medida.get("mapa_final"), cobertura, 10**9)'),
+     "personal n): el oraculo de la vigilancia no usa evaluar_vigilancia"),
+    (337, en_fichero(PERSONAL, '    cobertura = [medida.get("nota") is not None',
+                     '    cobertura = [True, True] or [medida.get("nota") is not None'),
+     "personal n): el oraculo de la vigilancia no usa evaluar_vigilancia"),
+    (338, en_fichero(PERSONAL, '"mapa_final": mapa_final,', '"mapa_final": mapa,'),
+     "personal n): el ctid final no se vuelve a leer"),
+    (339, en_fichero(PERSONAL, 'distancias = [resta(r.get("respuesta"), ultima_12)',
+                     'distancias = [resta(r.get("respuesta"), t0)'),
+     "personal n): la condicion FIFO no es la sellada"),
+    (340, en_fichero(PERSONAL, "ms >= SUELO_34_MS for ms", "ms >= 0 for ms"),
+     "personal n): la condicion FIFO no es la sellada"),
+    (341, en_fichero(EJECUTAR_CI, "            if len(tuplas) > 1 or any(t not in mapa for t in tuplas):\n",
+                     "            if any(t not in mapa for t in tuplas):\n"),
+     "FALLA vigilancia n: dos tuplas en una sesion dan SIN CONCLUSION"),
+    (342, en_fichero(APP_PERSONAL, "ESPERA_HASH = 2.0\n", "ESPERA_HASH = 3.0\n"),
+     "personal n): ESPERA_TURNO_MS no es ESPERA_HASH de app/personal.py"),
+    (343, en_fichero(PERSONAL, "retencion_ok = visto and retenidas == 4\n",
+                     "retencion_ok = visto and retenidas == len(propias)\n"),
+     "personal n): la retencion de las 4 filas no es un control literal"),
+    (344, en_fichero(PERSONAL, '    hecho_34_concluyente = hecho_34["ok"] or (',
+                     '    hecho_34_concluyente = True or ('),
+     "personal n): la condicion FIFO no es la sellada"),
 ]
 # Los mutantes cuyo motivo esperado sale como SIN CONCLUSION, no como motivo.
 MUTANTES_SIN_CONCLUSION = {93, 264, 265}
@@ -3454,7 +3794,8 @@ MUTANTES_SIN_CONCLUSION = {93, 264, 265}
 MUTANTES_K5 = {*range(71, 76), *range(82, 238), *range(262, 266)}
 # Los que se miden también con la autoprueba de la copia mutada de
 # ejecutar_ci.py; dependen del control de ejecución.
-MUTANTES_EJECUCION = {190, 191, 207, 208, 209, 214, 215, 216, 263, 281, 282, *range(290, 297)}
+MUTANTES_EJECUCION = {190, 191, 207, 208, 209, 214, 215, 216, 263, 281, 282, *range(290, 297), *range(320, 326),
+                      329, 330, 332, 333, 341}
 # Los que se miden con la autoprueba de la copia mutada de verificar_registro.py
 # (plan diez v3.6, §5); dependen del control del registro.
 MUTANTES_REGISTRO = {297, 298, 306}
@@ -3506,6 +3847,22 @@ LINEAS_CONTROL_EJECUCION = (
     "PASA  tiempos: entre caminos (-500, 100) us da SIN CONCLUSION",
     "PASA  tiempos: una anchura de 200 us exacta sigue midiendo",
     "PASA  tiempos: a 80 muestras se decide con el IC",
+    "PASA  orden n: 3 y 4 a 520 ms y las pruebas a 1021 ms dan valido con margenes 500, 988 y 508 ms",
+    "PASA  orden n: pruebas pegadas a 3 y 4 dan SIN CONCLUSION",
+    "PASA  orden n: pruebas 1.6 s despues dan SIN CONCLUSION",
+    "PASA  orden n: 3 y 4 demasiado pronto dan SIN CONCLUSION",
+    "PASA  vigilancia n: dos fases de 2 sesiones sobre las 4 filas dan PASA (maximo 2, hueco 10 ms)",
+    "PASA  vigilancia n: un maximo de 3 da FALLA",
+    "PASA  vigilancia n: un maximo de 1 da SIN CONCLUSION",
+    "PASA  vigilancia n: un hueco de 60 ms da SIN CONCLUSION",
+    "PASA  vigilancia n: solo 2 filas vistas da SIN CONCLUSION",
+    "PASA  vigilancia n: una fase con 3 da FALLA",
+    "PASA  vigilancia n: una tupla fuera del mapa de ctid da SIN CONCLUSION",
+    "PASA  vigilancia n: un ctid distinto al final da SIN CONCLUSION",
+    "PASA  vigilancia n: un maximo de 3 con un hueco de 60 ms da FALLA",
+    "PASA  vigilancia n: dos tuplas en una sesion dan SIN CONCLUSION",
+    "PASA  vigilancia n: una cobertura incompleta da SIN CONCLUSION",
+    "PASA  orden n: una marca que falta da SIN CONCLUSION",
 )
 # S2: lo que publica el filtro con el token sintético, con el original (el
 # control) y con el mutante 190 (la guarda). Literales escritos a mano.
@@ -3719,8 +4076,8 @@ def bateria(arbol):
         for motivo in sin_conclusion:
             p(f"SIN CONCLUSION control: {motivo}")
     numeros = [n for n, _, _ in MUTANTES]
-    if numeros != list(range(1, 312)):
-        p(f"FALLA la lista de mutantes no es 1-311: {numeros}")
+    if numeros != list(range(1, 345)):
+        p(f"FALLA la lista de mutantes no es 1-344: {numeros}")
         mal = True
     control_k5 = control_k5_estatico(arbol) and control_k5_ejecucion(arbol)
     if not control_k5:

@@ -72,6 +72,7 @@ import contextlib
 import datetime
 import importlib.util
 import io
+import itertools
 import math
 import os
 import pathlib
@@ -144,6 +145,9 @@ NOMBRES_MEDIDA = (
     # semilla del orden de P2, la parada, TCP_NODELAY, la anchura de cada IC
     # del 99 % y P1 (los tres caminos con PostgreSQL en pausa y el fin).
     "registro_d_semilla", "registro_d_parada", "registro_d_nodelay", "registro_d_anchura", "registro_p_sin_bd",
+    # verificar_personal.py, C2c (plan diez v3.3, §4.2, y v3.4, §4.4): los
+    # hechos del orden de n) en el reloj del cliente y la vigilancia continua.
+    "personal_n_orden", "personal_n_vigilancia",
 )
 CLAVES_MEDIDA = (
     "mediana", "riq", "n", "ic_inf", "ic_sup",
@@ -154,6 +158,10 @@ CLAVES_MEDIDA = (
     "ocupante_1", "ocupante_2", "ocupante_3", "ocupante_4",
     "prueba_1", "prueba_2", "prueba_3", "prueba_4",
     "semilla", "muestras", "mirada", "conexiones", "activas", "control", "inexistente", "cuenta", "nuevo", "fin_s",
+    # C2c: n) de personal (hechos del orden, vigilancia, ms desde el primer
+    # envío y distancia de 3 y 4 al 503 de 1 y 2).
+    "hecho_1_ms", "orden_ms", "tardio_ms", "temprano_ms", "latencia_ms", "maximo", "hueco_us",
+    "desde_t0_1", "desde_t0_2", "desde_t0_3", "desde_t0_4", "distancia_3", "distancia_4",
 )
 # Decimal con signo opcional, acotado a lo que de verdad se publica (S1 de
 # seguridad): hasta 7 cifras enteras y hasta 3 decimales. Caben los ms con 3
@@ -601,6 +609,115 @@ def condicion_fin(correo, activas, recuentos, estable_s):
     if not previas:
         return False
     return all(n == ultimo_n for t, n in recuentos if t >= max(previas))
+
+
+# n) de personal (plan diez v3.3, §4.2; v3.4, §4.2; v3.5, §1.2; v3.6, §2 y
+# §3): el orden del grupo y la vigilancia de pg_locks. Copias de referencia,
+# como los veredictos de registro: las prueba la autoprueba de este fichero y
+# verificar_ci.py exige que la copia de verificar_personal.py sea igual por
+# AST. Los umbrales los pasa la batería, que tiene los literales sellados.
+def clasificar_orden_n(marcas, espera_ms, m_orden, m_tardio, m_temprano):
+    """El orden del grupo de n), comprobado en el reloj del cliente.
+    marcas tiene "ocupantes_12", "ocupantes_34" y "pruebas": por petición,
+    en ms, el inicio del envío, el fin del sendall y la respuesta. Tres
+    hechos, cada uno con su margen:
+    * orden: las pruebas salen después de que acabe el envío de 3 y 4, así
+      que hacen cola detrás de ellos;
+    * tardío: las pruebas acaban de enviarse antes de la primera respuesta
+      de 1 y 2, así que estaban en la cola antes de que se soltaran los
+      turnos;
+    * temprano: el plazo de turno de 3 y 4 (espera_ms desde su envío) no
+      vence antes de la última respuesta de 1 y 2, así que pueden heredar.
+    Devuelve (veredicto, márgenes en ms): "valido" si se cumplen los tres;
+    si no, o si falta una marca, "SIN CONCLUSION" (un orden roto es un
+    defecto del test, nunca un FALLA ni un PASA del producto)."""
+    try:
+        orden = (min(m["inicio"] for m in marcas["pruebas"])
+                 - max(m["fin_envio"] for m in marcas["ocupantes_34"]))
+        tardio = (min(m["respuesta"] for m in marcas["ocupantes_12"])
+                  - max(m["fin_envio"] for m in marcas["pruebas"]))
+        temprano = (min(m["inicio"] for m in marcas["ocupantes_34"]) + espera_ms
+                    - max(m["respuesta"] for m in marcas["ocupantes_12"]))
+    except (KeyError, TypeError, ValueError):
+        return "SIN CONCLUSION", {"orden": None, "tardio": None, "temprano": None}
+    margenes = {"orden": orden, "tardio": tardio, "temprano": temprano}
+    if orden < m_orden:
+        return "SIN CONCLUSION", margenes
+    if tardio < m_tardio:
+        return "SIN CONCLUSION", margenes
+    if temprano < m_temprano:
+        return "SIN CONCLUSION", margenes
+    return "valido", margenes
+
+
+def evaluar_vigilancia(muestras, mapa, mapa_final, cobertura, hueco_maximo_us):
+    """El oráculo "nunca más de 2 sesiones esperando" de n), con sus
+    precondiciones. muestras: las de vigilar_cola, cada una {"t": µs,
+    "e": sesiones de la API que esperan un bloqueo no concedido}, y cada
+    sesión con "tx" (espera un transactionid) y "tuplas" (los ctid de sus
+    bloqueos de tupla concedidos en canal.usuario_personal). mapa: {ctid:
+    fila}, con las filas 1 a 4 de los ocupantes, leído tras retenerlas;
+    mapa_final, el mismo leído al acabar. cobertura: los hechos del reloj del
+    orquestador y la retención de las 4 filas (la nota de inicio antes de
+    enviar 3 y 4, sus respuestas antes del resultado y las 4 filas con el
+    xmax de la sesión que retiene).
+
+    Primero el oráculo: FALLA si alguna muestra bien formada tiene 3 o más
+    sesiones esperando (el mamparo deja pasar a más de 2). Ver 3 a la vez ya
+    es la prueba, así que las precondiciones solo frenan un PASA, nunca una
+    FALLA.
+
+    Una fila se ve cuando una sesión espera el transactionid con su tupla
+    concedida (el mismo pid). La frontera de las fases es la última muestra
+    con la fila 1 o la 2 vista: antes esperan 1 y 2, después 3 y 4.
+
+    SIN CONCLUSION (el vigilante no vio lo que tenía que ver): una muestra
+    sin su lista de sesiones o sin su hora, mapa cambiado, cobertura
+    incompleta, hueco entre muestras de hueco_maximo_us o más, una sesión
+    con más de una tupla o con una fuera del mapa, menos de 4 filas vistas,
+    o una fase con menos de 2 sesiones. Si no, PASA. Devuelve (veredicto,
+    datos)."""
+    datos = {"maximo": None, "muestras": len(muestras), "hueco_us": None, "filas": None, "fase_antes": None,
+             "fase_despues": None, "motivo": ""}
+    sesiones_por_muestra = [m.get("e") if isinstance(m, dict) and isinstance(m.get("e"), list) else None
+                            for m in muestras]
+    recuentos = [len(sesiones) for sesiones in sesiones_por_muestra if sesiones is not None]
+    datos["maximo"] = max(recuentos, default=None)
+    if datos["maximo"] is not None and datos["maximo"] >= 3:
+        return "FALLA", datos
+    if None in sesiones_por_muestra or any(not isinstance(m.get("t"), int) for m in muestras):
+        return "SIN CONCLUSION", {**datos, "motivo": "muestra mal formada"}
+    if mapa_final != mapa:
+        return "SIN CONCLUSION", {**datos, "motivo": "ctid distinto al final"}
+    if len(mapa) != 4 or sorted(mapa.values()) != [1, 2, 3, 4] or not cobertura or not all(cobertura):
+        return "SIN CONCLUSION", {**datos, "motivo": "mapa o cobertura"}
+    if len(muestras) < 2:
+        return "SIN CONCLUSION", {**datos, "motivo": "sin muestras"}
+    tiempos = [muestra["t"] for muestra in muestras]
+    datos["hueco_us"] = max(b - a for a, b in itertools.pairwise(tiempos))
+    if datos["hueco_us"] >= hueco_maximo_us:
+        return "SIN CONCLUSION", {**datos, "motivo": "hueco"}
+    vistas_por_muestra = []
+    for sesiones in sesiones_por_muestra:
+        vistas = set()
+        for sesion in sesiones:
+            tuplas = sesion.get("tuplas") if isinstance(sesion, dict) else None
+            if not isinstance(tuplas, list):
+                return "SIN CONCLUSION", {**datos, "motivo": "muestra mal formada"}
+            if len(tuplas) > 1 or any(t not in mapa for t in tuplas):
+                return "SIN CONCLUSION", {**datos, "motivo": "tupla fuera del mapa o mas de una por sesion"}
+            if tuplas and sesion.get("tx") is True:
+                vistas.add(mapa.get(tuplas[0]))
+        vistas_por_muestra.append(vistas)
+    datos["filas"] = len(set().union(*vistas_por_muestra))
+    if datos["filas"] < 4:
+        return "SIN CONCLUSION", {**datos, "motivo": "filas"}
+    frontera = max(i for i, vistas in enumerate(vistas_por_muestra) if vistas & {1, 2})
+    datos["fase_antes"] = max(recuentos[:frontera + 1])
+    datos["fase_despues"] = max(recuentos[frontera + 1:], default=0)
+    if min(datos["fase_antes"], datos["fase_despues"]) < 2:
+        return "SIN CONCLUSION", {**datos, "motivo": "fase"}
+    return "PASA", datos
 
 
 def medida_cerrada(linea):
@@ -1460,6 +1577,76 @@ def autoprueba():
              "fin p: un recuento que cambia dentro de los 15 s da False")
     negativo(not condicion_fin(True, 0, estables[1:], 15), control_fin,
              "fin p: sin una muestra al comienzo de los 15 s da False")
+    # n) de personal: el orden del grupo (plan diez v3.3, §4.2), con el plazo
+    # de turno de 2000 ms y márgenes de 100 ms escritos aquí a mano. Tiempos
+    # sintéticos en ms del reloj del cliente: 1 y 2 salen en 0 y responden en
+    # 2010 y 2012; cada caso mueve solo el envío de 3 y 4 o el de las pruebas.
+    def marcas_n(envio_34, envio_pruebas):
+        return {"ocupantes_12": [{"inicio": 0.0, "fin_envio": 1.0, "respuesta": 2010.0},
+                                 {"inicio": 0.5, "fin_envio": 1.5, "respuesta": 2012.0}],
+                "ocupantes_34": [{"inicio": envio_34, "fin_envio": envio_34 + 1.0, "respuesta": 4030.0}] * 2,
+                "pruebas": [{"inicio": envio_pruebas, "fin_envio": envio_pruebas + 1.0, "respuesta": 4040.0}] * 4}
+
+    control_orden = clasificar_orden_n(marcas_n(520.0, 1021.0), 2000, 100, 100, 100) == (
+        "valido", {"orden": 500.0, "tardio": 988.0, "temprano": 508.0})
+    caso(control_orden, "orden n: 3 y 4 a 520 ms y las pruebas a 1021 ms dan valido con margenes 500, 988 y 508 ms")
+    negativo(clasificar_orden_n(marcas_n(520.0, 521.0), 2000, 100, 100, 100)[0] == "SIN CONCLUSION", control_orden,
+             "orden n: pruebas pegadas a 3 y 4 dan SIN CONCLUSION")
+    negativo(clasificar_orden_n(marcas_n(520.0, 2121.0), 2000, 100, 100, 100)[0] == "SIN CONCLUSION", control_orden,
+             "orden n: pruebas 1.6 s despues dan SIN CONCLUSION")
+    negativo(clasificar_orden_n(marcas_n(5.0, 506.0), 2000, 100, 100, 100)[0] == "SIN CONCLUSION", control_orden,
+             "orden n: 3 y 4 demasiado pronto dan SIN CONCLUSION")
+    sin_respuesta = marcas_n(520.0, 1021.0)
+    sin_respuesta["ocupantes_12"] = [{"inicio": 0.0, "fin_envio": 1.0}, {"inicio": 0.5, "fin_envio": 1.5}]
+    negativo(clasificar_orden_n(sin_respuesta, 2000, 100, 100, 100)[0] == "SIN CONCLUSION", control_orden,
+             "orden n: una marca que falta da SIN CONCLUSION")
+    # n) de personal: la vigilancia (plan diez v3.4, §4.2; v3.5, §1.2; v3.6,
+    # §2 y §3), con un hueco máximo de 50 ms escrito aquí a mano. Una muestra
+    # cada 10 ms; cada sesión espera el transactionid con la tupla de su fila.
+    def sesion_n(pid, ctid):
+        return {"pid": pid, "tx": True, "tupla": False, "tuplas": [ctid] if ctid else []}
+
+    def muestras_n(listas, paso_us=10000):
+        return [{"t": i * paso_us, "e": sesiones} for i, sesiones in enumerate(listas)]
+
+    mapa_n = {"(0,1)": 1, "(0,2)": 2, "(0,3)": 3, "(0,4)": 4}
+    uno_dos = [sesion_n(101, "(0,1)"), sesion_n(102, "(0,2)")]
+    tres_cuatro = [sesion_n(103, "(0,3)"), sesion_n(104, "(0,4)")]
+    sana = [[], uno_dos, uno_dos, [], tres_cuatro, tres_cuatro, []]
+    control_vigilancia = evaluar_vigilancia(muestras_n(sana), mapa_n, dict(mapa_n), [True, True], 50000) == (
+        "PASA", {"maximo": 2, "muestras": 7, "hueco_us": 10000, "filas": 4, "fase_antes": 2, "fase_despues": 2,
+                 "motivo": ""})
+    caso(control_vigilancia, "vigilancia n: dos fases de 2 sesiones sobre las 4 filas dan PASA (maximo 2, hueco 10 ms)")
+
+    def vigilancia_n(listas, paso_us=10000, final=None, cobertura=(True, True)):
+        return evaluar_vigilancia(muestras_n(listas, paso_us), mapa_n, dict(mapa_n) if final is None else final,
+                                  list(cobertura), 50000)[0]
+
+    negativo(vigilancia_n([[], [*uno_dos, sesion_n(103, "(0,3)")], uno_dos, [], tres_cuatro, []]) == "FALLA",
+             control_vigilancia, "vigilancia n: un maximo de 3 da FALLA")
+    # El oráculo va antes que las precondiciones: 3 a la vez es FALLA aunque
+    # el hueco deje la vigilancia sin cobertura.
+    negativo(vigilancia_n([[], [*uno_dos, sesion_n(103, "(0,3)")], uno_dos, [], tres_cuatro, []], paso_us=60000)
+             == "FALLA", control_vigilancia, "vigilancia n: un maximo de 3 con un hueco de 60 ms da FALLA")
+    negativo(evaluar_vigilancia([{"t": 0, "e": uno_dos}, {"t": 10000}], mapa_n, dict(mapa_n), [True, True], 50000)[0]
+             == "SIN CONCLUSION", control_vigilancia, "vigilancia n: una muestra sin sesiones da SIN CONCLUSION")
+    negativo(vigilancia_n([[], uno_dos[:1], uno_dos[1:], [], tres_cuatro[:1], tres_cuatro[1:], []])
+             == "SIN CONCLUSION", control_vigilancia, "vigilancia n: un maximo de 1 da SIN CONCLUSION")
+    negativo(vigilancia_n(sana, paso_us=60000) == "SIN CONCLUSION", control_vigilancia,
+             "vigilancia n: un hueco de 60 ms da SIN CONCLUSION")
+    negativo(vigilancia_n([[], uno_dos, [], [sesion_n(103, None), sesion_n(104, None)], []]) == "SIN CONCLUSION",
+             control_vigilancia, "vigilancia n: solo 2 filas vistas da SIN CONCLUSION")
+    negativo(vigilancia_n([[], uno_dos, [], [*tres_cuatro, sesion_n(105, None)], []]) == "FALLA",
+             control_vigilancia, "vigilancia n: una fase con 3 da FALLA")
+    negativo(vigilancia_n([[], uno_dos, [sesion_n(105, "(9,9)")], tres_cuatro, []]) == "SIN CONCLUSION",
+             control_vigilancia, "vigilancia n: una tupla fuera del mapa de ctid da SIN CONCLUSION")
+    dos_tuplas = {"pid": 105, "tx": True, "tupla": False, "tuplas": ["(0,1)", "(0,2)"]}
+    negativo(vigilancia_n([[], uno_dos, [dos_tuplas], tres_cuatro, []]) == "SIN CONCLUSION", control_vigilancia,
+             "vigilancia n: dos tuplas en una sesion dan SIN CONCLUSION")
+    negativo(vigilancia_n(sana, final={"(0,1)": 1, "(0,2)": 2, "(0,3)": 3, "(0,5)": 4}) == "SIN CONCLUSION",
+             control_vigilancia, "vigilancia n: un ctid distinto al final da SIN CONCLUSION")
+    negativo(vigilancia_n(sana, cobertura=(True, False)) == "SIN CONCLUSION", control_vigilancia,
+             "vigilancia n: una cobertura incompleta da SIN CONCLUSION")
 
     # -- Detector exacto, con secretos sintéticos de la autoprueba ---------
     with tempfile.TemporaryDirectory() as temporal:
