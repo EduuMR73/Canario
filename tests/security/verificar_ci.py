@@ -1,6 +1,6 @@
 """Verificación estática del CI de Canario, sin Docker ni red.
 
-Comprueba con una lista blanca .github/ (los dos workflows y dependabot.yml)
+Comprueba con una lista blanca .github/ (los tres workflows y dependabot.yml)
 y lo que el CI exige del código de tests/ (C1, el modo hostil, el detalle de
 negativo(), la cadena prohibida del mecanismo de desactivar C1 y K5, lo que
 puede llegar a una línea que publica el filtro, y C5: el RUN chmod literal
@@ -19,7 +19,7 @@ tests o scripts ni exenciones de fichero en sus .py, y C4: los paquetes de apk
 y apt de los Dockerfiles contra VERSIONES_EXACTAS de verificar_escaneos.py, la
 orden de apt como doble literal, redis en producción, las formas cerradas de e)
 y los pares de su comparador).
-Después aplica 374 mutantes, cada
+Después aplica 397 mutantes, cada
 uno sobre una copia en memoria, y exige que salga
 su motivo literal entre los motivos (o entre los SIN CONCLUSION, en los
 mutantes de la firma y de los prefijos) (plan del CI, v3 §5.1 a v9, y oleada 1). Los de ejecución (MUTANTES_EJECUCION) se miden con
@@ -91,7 +91,18 @@ de su copia (369), los pares del comparador cambiados (370; el comparador
 invertido en la imagen lo mata en ejecución el control (a) de e)), una fila
 sin fecha literal (371), ORDEN_APT_API de la batería relajado (372) y una
 marca de excepción de los 14 días con el motivo vacío (373), y 374, la lista
-blanca de escritores de log de f) neutralizada (tercera vuelta de C4).
+blanca de escritores de log de f) neutralizada (tercera vuelta de C4). 375 a
+390, los de C6 (plan C6 v2, §3, con la numeración +1), todos estáticos: la
+concurrency de ci.yml sin queue, con cancel-in-progress: true o con
+queue: single (375 a 377); y vigilancia.yml ausente, con pull_request, con un
+job más, con otro cron, con una batería sin filtro, con permisos de escritura
+o distintos de contents: read, con otra concurrency, sin timeout, con el
+checkout sin SHA o con persist-credentials: true, y con inputs en
+workflow_dispatch (378 a 390). 391 a 397, los de la segunda vuelta de C6
+(seguridad y QA): un if: false en un job y una clave de raíz fuera de la
+lista blanca (391 y 392), una expresión en el name de un paso, el timeout de
+escaneos a 91, sin el job pip_audit, escaneos sin fetch-depth: 0 y npm_audit
+con la orden de pip (393 a 397).
 Además, 6 casos de YAML fuera del subconjunto que se admite tienen que dar SIN
 CONCLUSION.
 
@@ -124,6 +135,8 @@ RAIZ = pathlib.Path(__file__).resolve().parent.parent.parent
 
 CI = ".github/workflows/ci.yml"
 CONTROL = ".github/workflows/control-token.yml"
+# C6 (plan C6 v2, §1): el tercer workflow, la vigilancia diaria.
+VIGILANCIA = ".github/workflows/vigilancia.yml"
 DEPENDABOT = ".github/dependabot.yml"
 SHA_CHECKOUT = "3d3c42e5aac5ba805825da76410c181273ba90b1"
 ACCIONES_PERMITIDAS = ("actions/checkout",)
@@ -161,6 +174,23 @@ TEST_LITERAL = ('test "$R" = "success,success,success,success,success,success,su
                 'success,success,success,success,success,success,success,success,success,success,success,success,'
                 'success"')
 GRUPO_LITERAL = "${{ github.workflow }}-${{ github.ref }}"
+# C6 (plan C6 v2, §1): la concurrency de ci.yml y de vigilancia.yml, literal
+# escrito a mano. Sin cancelar y con la cola máxima: cada commit tiene su
+# veredicto completo, y queue: single (por defecto) cancelaría el pendiente.
+CONCURRENCIA_LITERAL = {"group": GRUPO_LITERAL, "cancel-in-progress": False, "queue": "max"}
+# C6: los jobs de vigilancia.yml, exactamente estos; sus órdenes son las de
+# ORDENES y sus timeouts los de TIMEOUTS (los mismos literales que ci.yml, así
+# que _reglas_timeout_auditoria cubre también los suyos), y el cron diario es
+# este literal.
+JOBS_VIGILANCIA = ("escaneos", "pip_audit", "npm_audit")
+CRON_VIGILANCIA = "17 5 * * *"
+# C6, segunda vuelta (seguridad): las claves admitidas en la raíz y en cada
+# job de vigilancia.yml, literales escritos a mano. vigilancia no tiene
+# veredicto, así que un if: false, un strategy o un defaults en un job la
+# apagarían o la cambiarían sin dejar nada en rojo: todo lo que no está en
+# la lista es motivo.
+CLAVES_RAIZ_VIGILANCIA = ("name", "on", "permissions", "concurrency", "jobs")
+CLAVES_JOB_VIGILANCIA = ("runs-on", "timeout-minutes", "permissions", "steps")
 PASO_IMAGEN = 'echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"\ntest -n "$ImageVersion"\n'
 ORDENES = {"workflows": ["python3 tests/security/verificar_ci.py", "python3 tests/security/ejecutar_ci.py autoprueba"],
            "ruff": ["python3 tests/security/ejecutar_ci.py ruff"],
@@ -174,7 +204,8 @@ ORDENES = {"workflows": ["python3 tests/security/verificar_ci.py", "python3 test
 for _b in BATERIAS:
     ORDENES[_b] = [f"python3 tests/security/ejecutar_ci.py bateria {_b}"]
 
-DISPARADORES = {CI: ("pull_request", "push", "workflow_dispatch", "schedule"), CONTROL: ("workflow_dispatch",)}
+DISPARADORES = {CI: ("pull_request", "push", "workflow_dispatch", "schedule"), CONTROL: ("workflow_dispatch",),
+                VIGILANCIA: ("schedule", "workflow_dispatch")}
 RUTAS_PROHIBIDAS = ("tests/produccion", "tests/estres", "verificar_google_real", "trazas/", "informe_bruto",
                     "datos.json", "secretos.json")
 # Las rutas de la única invocación de ruff en suborden_ruff, literales
@@ -719,13 +750,15 @@ def _reglas_github(arbol, motivos):
         if resto == "dependabot.yml":
             continue
         if resto.startswith("workflows/"):
-            if ruta not in (CI, CONTROL):
+            if ruta not in (CI, CONTROL, VIGILANCIA):
                 motivos.append(f"fichero fuera de la lista blanca: {ruta}")
         elif "/" in resto:
             motivos.append(f"directorio fuera de la lista blanca: .github/{resto.split('/')[0]}/")
         else:
             motivos.append(f"fichero fuera de la lista blanca: {ruta}")
-    for ruta in (CI, CONTROL, DEPENDABOT):
+    # Los tres workflows son obligatorios: sin vigilancia.yml nadie repetiría
+    # los escaneos entre los cron semanales de ci.yml, y nada lo diría.
+    for ruta in (CI, CONTROL, VIGILANCIA, DEPENDABOT):
         if ruta not in arbol:
             motivos.append(f"falta {ruta}")
 
@@ -891,6 +924,28 @@ def _pasos_run(job):
     return [p["run"].strip() for p in job.get("steps") or [] if isinstance(p, dict) and isinstance(p.get("run"), str)]
 
 
+def _reglas_ordenes(nombre, job, motivos):
+    """El checkout como segundo paso, el clon entero en escaneos y las órdenes
+    iguales a ORDENES, en un job de ci.yml o de vigilancia.yml (C6: la misma
+    comprobación en los dos, para que una copia no se aparte del original)."""
+    if nombre not in ORDENES or "uses" in job:
+        return
+    pasos = job.get("steps") or []
+    checkout = pasos[1] if len(pasos) > 1 and isinstance(pasos[1], dict) else {}
+    if not str(checkout.get("uses", "")).startswith("actions/checkout@"):
+        motivos.append(f"el segundo paso no es el checkout: {nombre}")
+    con = checkout.get("with") if isinstance(checkout.get("with"), dict) else {}
+    if nombre == "escaneos" and con.get("fetch-depth") != 0:
+        motivos.append("escaneos con clon superficial")
+    ordenes = _pasos_run(job)[1:]
+    if ordenes != ORDENES[nombre]:
+        otra = [re.fullmatch(r"python3 tests/security/ejecutar_ci\.py bateria (\S+)", o) for o in ordenes]
+        if nombre in BATERIAS and any(m and m.group(1) != nombre for m in otra):
+            motivos.append(f"job y bateria no coinciden: {nombre}")
+        else:
+            motivos.append(f"ordenes distintas del literal en {nombre}")
+
+
 def _reglas_ci(doc, texto, motivos):
     if not isinstance(doc, dict) or not isinstance(doc.get("jobs"), dict):
         return
@@ -901,7 +956,7 @@ def _reglas_ci(doc, texto, motivos):
         motivos.append("push distinto del literal (solo main)")
     if "schedule" in disparadores and disparadores.get("schedule") != [{"cron": "17 6 * * 1"}]:
         motivos.append("schedule distinto del literal")
-    if doc.get("concurrency") != {"group": GRUPO_LITERAL, "cancel-in-progress": True}:
+    if doc.get("concurrency") != CONCURRENCIA_LITERAL:
         motivos.append("concurrency distinta del literal")
     for linea in texto.splitlines():
         limpia = linea.strip()
@@ -924,21 +979,7 @@ def _reglas_ci(doc, texto, motivos):
                 if "${{" in str(valor) and not (nombre == "veredicto" and clave == "R"):
                     motivos.append("expresion no permitida en el env de veredicto" if nombre == "veredicto"
                                    else "expresion en env de ci.yml")
-        if nombre in ORDENES and "uses" not in job:
-            pasos = job.get("steps") or []
-            checkout = pasos[1] if len(pasos) > 1 and isinstance(pasos[1], dict) else {}
-            if not str(checkout.get("uses", "")).startswith("actions/checkout@"):
-                motivos.append(f"el segundo paso no es el checkout: {nombre}")
-            con = checkout.get("with") if isinstance(checkout.get("with"), dict) else {}
-            if nombre == "escaneos" and con.get("fetch-depth") != 0:
-                motivos.append("escaneos con clon superficial")
-            ordenes = _pasos_run(job)[1:]
-            if ordenes != ORDENES[nombre]:
-                otra = [re.fullmatch(r"python3 tests/security/ejecutar_ci\.py bateria (\S+)", o) for o in ordenes]
-                if nombre in BATERIAS and any(m and m.group(1) != nombre for m in otra):
-                    motivos.append(f"job y bateria no coinciden: {nombre}")
-                else:
-                    motivos.append(f"ordenes distintas del literal en {nombre}")
+        _reglas_ordenes(nombre, job, motivos)
     veredicto = jobs.get("veredicto")
     if not isinstance(veredicto, dict):
         return
@@ -958,6 +999,52 @@ def _reglas_ci(doc, texto, motivos):
         motivos.append("veredicto: R distinta del literal")
     if str(pasos[-1].get("run")).strip() != TEST_LITERAL:
         motivos.append("veredicto: cadena de test distinta del literal")
+
+
+def _reglas_vigilancia(doc, texto, motivos):
+    """C6 (plan C6 v2, §1): vigilancia.yml, además de _reglas_comunes (que ya
+    exige permissions: {} en la raíz, workflow_dispatch sin inputs, un
+    timeout en cada job, el checkout por SHA y persist-credentials: false).
+    Los jobs, exactamente los de JOBS_VIGILANCIA: uno más ampliaría lo que
+    corre cada día sin revisión. Los permisos de cada job, exactamente
+    contents: read, ni más ni menos. Las órdenes, las de ORDENES (todo pasa
+    por el filtro de ejecutar_ci.py), los timeouts, los de TIMEOUTS, el cron,
+    CRON_VIGILANCIA, la concurrency, CONCURRENCIA_LITERAL, y ninguna expresión
+    salvo la línea del grupo: nada del evento llega a un run ni a un env."""
+    if not isinstance(doc, dict) or not isinstance(doc.get("jobs"), dict):
+        return
+    for clave in doc:
+        if clave not in CLAVES_RAIZ_VIGILANCIA:
+            motivos.append(f"clave de raiz fuera de la lista blanca en vigilancia.yml: {clave}")
+    disparadores = doc.get("on") if isinstance(doc.get("on"), dict) else {}
+    if disparadores.get("schedule") != [{"cron": CRON_VIGILANCIA}]:
+        motivos.append("schedule distinto del literal en vigilancia.yml")
+    if doc.get("concurrency") != CONCURRENCIA_LITERAL:
+        motivos.append("concurrency distinta del literal en vigilancia.yml")
+    for linea in texto.splitlines():
+        limpia = linea.strip()
+        if "${{" in limpia and limpia != f"group: {GRUPO_LITERAL}":
+            motivos.append("expresion fuera de la lista blanca en vigilancia.yml")
+    jobs = doc["jobs"]
+    for nombre in jobs:
+        if nombre not in JOBS_VIGILANCIA:
+            motivos.append(f"job fuera de la lista blanca en vigilancia.yml: {nombre}")
+    for nombre in JOBS_VIGILANCIA:
+        if nombre not in jobs:
+            motivos.append(f"job ausente en vigilancia.yml: {nombre}")
+    for nombre, job in jobs.items():
+        if not isinstance(job, dict):
+            continue
+        for clave in job:
+            if clave not in CLAVES_JOB_VIGILANCIA:
+                motivos.append(f"clave de job fuera de la lista blanca en vigilancia.yml: {nombre}: {clave}")
+        if job.get("permissions") != {"contents": "read"}:
+            motivos.append(f"permisos distintos de contents: read en vigilancia.yml: {nombre}")
+        # Sin timeout ya lo dice _reglas_comunes; aquí solo el valor.
+        minutos = job.get("timeout-minutes")
+        if isinstance(minutos, int) and not isinstance(minutos, bool) and minutos != TIMEOUTS.get(nombre):
+            motivos.append(f"timeout distinto del literal en vigilancia.yml: {nombre}")
+        _reglas_ordenes(nombre, job, motivos)
 
 
 def _reglas_control(doc, texto, motivos):
@@ -2904,7 +2991,7 @@ def revisar(arbol):
     _reglas_github(arbol, motivos)
     _reglas_c5(arbol, motivos, sin_conclusion)
     _reglas_c4(arbol, motivos)
-    for ruta in (CI, CONTROL):
+    for ruta in (CI, CONTROL, VIGILANCIA):
         if ruta not in arbol:
             continue
         texto = _texto(arbol, ruta)
@@ -2916,6 +3003,8 @@ def revisar(arbol):
         _reglas_comunes(ruta, doc, texto, motivos)
         if ruta == CI:
             _reglas_ci(doc, texto, motivos)
+        elif ruta == VIGILANCIA:
+            _reglas_vigilancia(doc, texto, motivos)
         else:
             _reglas_control(doc, texto, motivos)
     if DEPENDABOT in arbol:
@@ -3242,19 +3331,31 @@ def en_fichero_varios(ruta, pares):
     return aplicar
 
 
-def en_job(job, original, mutado):
+def en_job(job, original, mutado, ruta=CI):
+    """El reemplazo dentro del bloque de un job de ci.yml (o de otro
+    workflow, con ruta: los de C6 lo usan con vigilancia.yml)."""
     def aplicar(arbol):
-        texto = arbol[CI].decode("utf-8")
+        texto = arbol[ruta].decode("utf-8")
         inicio, fin = _bloque_job(texto, job)
-        arbol[CI] = (texto[:inicio] + _reemplazar(texto[inicio:fin], original, mutado) + texto[fin:]).encode("utf-8")
+        arbol[ruta] = (texto[:inicio] + _reemplazar(texto[inicio:fin], original, mutado) + texto[fin:]).encode("utf-8")
     return aplicar
 
 
-def sin_job(job, sustituto=""):
+def sin_fichero(ruta):
     def aplicar(arbol):
-        texto = arbol[CI].decode("utf-8")
+        if ruta not in arbol:
+            raise MutanteDefectuoso(f"{ruta} no existe")
+        del arbol[ruta]
+    return aplicar
+
+
+def sin_job(job, sustituto="", ruta=CI):
+    """Sustituye el bloque entero de un job de ci.yml (o de otro workflow,
+    con ruta: el mutante 395 lo usa con vigilancia.yml)."""
+    def aplicar(arbol):
+        texto = arbol[ruta].decode("utf-8")
         inicio, fin = _bloque_job(texto, job)
-        arbol[CI] = (texto[:inicio] + sustituto + texto[fin:]).encode("utf-8")
+        arbol[ruta] = (texto[:inicio] + sustituto + texto[fin:]).encode("utf-8")
     return aplicar
 
 
@@ -4355,6 +4456,75 @@ MUTANTES = [
     (374, en_fichero(ESCANEOS, "             all(x == ESCRITOR_LOG for x in real[\"escritores_log\"]), control_escritores)",
                      "             True, control_escritores)"),
      f"C4 f) sin la lista blanca literal de escritores de log: {ESCANEOS}"),
+    # 375 a 390, los de C6 (plan C6 v2, §3, con la numeración +1 porque C4
+    # usó el 374), todos estáticos. 375 a 377, la concurrency de ci.yml: sin
+    # queue, queue: max con cancel-in-progress: true (error de validación en
+    # GitHub) y queue: single (cancelaría el pendiente).
+    (375, en_fichero(CI, "  cancel-in-progress: false\n  queue: max\n", "  cancel-in-progress: false\n"),
+     "concurrency distinta del literal"),
+    (376, en_fichero(CI, "  cancel-in-progress: false\n", "  cancel-in-progress: true\n"),
+     "concurrency distinta del literal"),
+    (377, en_fichero(CI, "  queue: max\n", "  queue: single\n"), "concurrency distinta del literal"),
+    # 378 a 382, vigilancia.yml: el fichero ausente, un pull_request (correría
+    # con cada PR, fuera de su papel), un job más, otro cron y una batería
+    # lanzada sin el filtro de ejecutar_ci.py.
+    (378, sin_fichero(VIGILANCIA), f"falta {VIGILANCIA}"),
+    (379, en_fichero(VIGILANCIA, "on:\n  schedule:\n", "on:\n  pull_request:\n  schedule:\n"),
+     "disparador prohibido: pull_request"),
+    (380, nuevo_al_final(VIGILANCIA, "\n  personal:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 120\n"
+                                     "    permissions:\n      contents: read\n    steps:\n"
+                                     "      - name: ImageOS e ImageVersion\n        run: |\n"
+                                     '          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"\n'
+                                     '          test -n "$ImageVersion"\n      - name: checkout\n'
+                                     f"        uses: {USES_CHECKOUT}\n        with:\n"
+                                     "          persist-credentials: false\n      - name: bateria\n"
+                                     "        run: python3 tests/security/ejecutar_ci.py bateria personal\n"),
+     "job fuera de la lista blanca en vigilancia.yml: personal"),
+    (381, en_fichero(VIGILANCIA, "    - cron: '17 5 * * *'\n", "    - cron: '17 5 * * 1'\n"),
+     "schedule distinto del literal en vigilancia.yml"),
+    (382, en_job("escaneos", "        run: python3 tests/security/ejecutar_ci.py bateria escaneos\n",
+                 "        run: python3 tests/security/verificar_escaneos.py\n", ruta=VIGILANCIA),
+     "bateria sin filtro: verificar_escaneos.py"),
+    # 383 y 384, los permisos de un job de vigilancia: escritura, y uno de
+    # lectura de más (que _permisos admite y solo ve la regla exacta).
+    (383, en_job("pip_audit", PERMISOS_RUFF, "    permissions:\n      contents: write\n", ruta=VIGILANCIA),
+     "permiso de escritura: contents"),
+    (384, en_job("npm_audit", PERMISOS_RUFF, PERMISOS_RUFF + "      actions: read\n", ruta=VIGILANCIA),
+     "permisos distintos de contents: read en vigilancia.yml: npm_audit"),
+    # 385 y 386, la concurrency de vigilancia.yml: cancelando y con otro grupo.
+    (385, en_fichero(VIGILANCIA, "  cancel-in-progress: false\n", "  cancel-in-progress: true\n"),
+     "concurrency distinta del literal en vigilancia.yml"),
+    (386, en_fichero(VIGILANCIA, f"  group: {GRUPO_LITERAL}\n", "  group: vigilancia\n"),
+     "concurrency distinta del literal en vigilancia.yml"),
+    # 387 a 390, lo que vigila _reglas_comunes, ahora también en vigilancia.yml:
+    # un job sin timeout, el checkout sin SHA o con persist-credentials: true,
+    # y workflow_dispatch con inputs.
+    (387, en_job("pip_audit", "    timeout-minutes: 45\n", "", ruta=VIGILANCIA), "job sin timeout-minutes: pip_audit"),
+    (388, en_job("npm_audit", USES_CHECKOUT, "actions/checkout@v7", ruta=VIGILANCIA),
+     "accion sin SHA de 40 hex: actions/checkout@v7"),
+    (389, en_job("escaneos", "          persist-credentials: false\n", "          persist-credentials: true\n",
+                 ruta=VIGILANCIA), "checkout sin persist-credentials: false"),
+    (390, en_fichero(VIGILANCIA, "  workflow_dispatch:\n",
+                     "  workflow_dispatch:\n    inputs:\n      x:\n        type: string\n"),
+     "workflow_dispatch con inputs"),
+    # 391 y 392 (segunda vuelta de C6, seguridad): un if: false en un job, que
+    # apagaría la vigilancia sin rojo, y una clave de raíz fuera de la lista.
+    (391, en_job("escaneos", "    timeout-minutes: 90\n", "    timeout-minutes: 90\n    if: false\n", ruta=VIGILANCIA),
+     "clave de job fuera de la lista blanca en vigilancia.yml: escaneos: if"),
+    (392, en_fichero(VIGILANCIA, "\npermissions: {}\n", "\npermissions: {}\ndefaults:\n  run:\n    shell: bash\n"),
+     "clave de raiz fuera de la lista blanca en vigilancia.yml: defaults"),
+    # 393 a 397 (segunda vuelta de C6, QA): las reglas de _reglas_vigilancia
+    # que aún no veía fallar ningún mutante. 393 pone la expresión en el
+    # name de un paso, que solo ve la regla de expresiones (un env de job
+    # caería antes por la lista de claves y por _reglas_comunes).
+    (393, en_job("pip_audit", "      - name: pip-audit\n", "      - name: pip-audit ${{ github.sha }}\n",
+                 ruta=VIGILANCIA), "expresion fuera de la lista blanca en vigilancia.yml"),
+    (394, en_job("escaneos", "    timeout-minutes: 90\n", "    timeout-minutes: 91\n", ruta=VIGILANCIA),
+     "timeout distinto del literal en vigilancia.yml: escaneos"),
+    (395, sin_job("pip_audit", ruta=VIGILANCIA), "job ausente en vigilancia.yml: pip_audit"),
+    (396, en_job("escaneos", "          fetch-depth: 0\n", "", ruta=VIGILANCIA), "escaneos con clon superficial"),
+    (397, en_job("npm_audit", "ejecutar_ci.py auditoria npm\n", "ejecutar_ci.py auditoria pip\n", ruta=VIGILANCIA),
+     "ordenes distintas del literal en npm_audit"),
 ]
 # Los mutantes cuyo motivo esperado sale como SIN CONCLUSION, no como motivo.
 MUTANTES_SIN_CONCLUSION = {93, 264, 265}
@@ -4654,8 +4824,8 @@ def bateria(arbol):
         for motivo in sin_conclusion:
             p(f"SIN CONCLUSION control: {motivo}")
     numeros = [n for n, _, _ in MUTANTES]
-    if numeros != list(range(1, 375)):
-        p(f"FALLA la lista de mutantes no es 1-374: {numeros}")
+    if numeros != list(range(1, 398)):
+        p(f"FALLA la lista de mutantes no es 1-397: {numeros}")
         mal = True
     control_k5 = control_k5_estatico(arbol) and control_k5_ejecucion(arbol)
     if not control_k5:

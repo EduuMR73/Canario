@@ -1,0 +1,90 @@
+# Vigilancia diaria de Canario: los escaneos (job escaneos) y la auditoría de
+# dependencias (pip_audit y npm_audit) cada día, aunque no haya ningún push.
+# Un escaneo es una foto: cada día se publican vulnerabilidades nuevas, y
+# ci.yml solo los repite una vez por semana. Los tres jobs son copias de los
+# de ci.yml, con las mismas órdenes y los mismos timeouts: todo pasa por
+# tests/security/ejecutar_ci.py, que manda la salida completa a un fichero del
+# runner y publica solo lo filtrado, porque el log de un repositorio público lo
+# puede leer cualquiera. La lista blanca de este fichero la comprueba
+# tests/security/verificar_ci.py. No forma parte de veredicto: si sale una
+# vulnerabilidad nueva, este workflow queda en rojo en main y avisa, sin
+# bloquear ningún PR. Sin secretos de GitHub, sin artefactos, sin caché y sin
+# CD.
+name: vigilancia
+
+# Solo el cron y el lanzamiento manual, sin inputs: ningún dato que controle
+# quien lanza el workflow llega a los jobs. Sin pull_request ni push: el
+# código de un PR ya pasa por ci.yml. El minuto 17 y no el 0 porque GitHub
+# avisa de que al principio de cada hora hay más carga y un run programado
+# puede retrasarse o perderse; las 05:17 UTC quedan una hora antes del cron
+# semanal de ci.yml, para que no coincidan sus descargas de Docker Hub.
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+
+# Sin permisos por defecto; cada job pide solo lectura del contenido.
+permissions: {}
+
+# El mismo bloque que ci.yml: un lanzamiento manual mientras corre el del cron
+# espera en la cola en vez de cancelarlo, y ningún run se queda a medias.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  escaneos:
+    # gitleaks recorre la historia entera: con un clon superficial no ve nada.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: ImageOS e ImageVersion
+        run: |
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          test -n "$ImageVersion"
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: bateria
+        run: python3 tests/security/ejecutar_ci.py bateria escaneos
+
+  # 45 min, como en ci.yml: cubren el plazo global de la auditoría (1200 s),
+  # más su limpieza (1020 s), más un margen.
+  pip_audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: ImageOS e ImageVersion
+        run: |
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          test -n "$ImageVersion"
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: pip-audit
+        run: python3 tests/security/ejecutar_ci.py auditoria pip
+
+  npm_audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: ImageOS e ImageVersion
+        run: |
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          test -n "$ImageVersion"
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: npm audit
+        run: python3 tests/security/ejecutar_ci.py auditoria npm

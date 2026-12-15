@@ -22,11 +22,17 @@ on:
 # Sin permisos por defecto; cada job pide solo lectura del contenido.
 permissions: {}
 
-# Un push nuevo al mismo PR o rama cancela el run anterior: ahorra minutos y
-# descargas de Docker Hub.
+# Un push nuevo al mismo PR o rama no cancela nada: con queue: max los runs
+# esperan en cola (hasta 100) y corren de uno en uno, así que cada commit
+# tiene su veredicto completo. Con cancel-in-progress: true, o con
+# queue: single (el valor por defecto, un solo pendiente que se cancela al
+# llegar otro), un commit se quedaba sin resultado. El coste: los runs de un
+# PR van en serie. max con cancel-in-progress: true es un error de validación
+# de GitHub. tests/security/verificar_ci.py exige este bloque literal.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
+  queue: max
 
 jobs:
   workflows:
