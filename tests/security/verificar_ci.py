@@ -18,8 +18,9 @@ exactamente sus claves y valores, sin otra configuración de ruff en app,
 tests o scripts ni exenciones de fichero en sus .py, y C4: los paquetes de apk
 y apt de los Dockerfiles contra VERSIONES_EXACTAS de verificar_escaneos.py, la
 orden de apt como doble literal, redis en producción, las formas cerradas de e)
-y los pares de su comparador).
-Después aplica 397 mutantes, cada
+y los pares de su comparador), y B: los overrides de spa/package.json con la
+copia literal de su criterio en verificar_escaneos.py, comparada por AST.
+Después aplica 407 mutantes, cada
 uno sobre una copia en memoria, y exige que salga
 su motivo literal entre los motivos (o entre los SIN CONCLUSION, en los
 mutantes de la firma y de los prefijos) (plan del CI, v3 §5.1 a v9, y oleada 1). Los de ejecución (MUTANTES_EJECUCION) se miden con
@@ -102,7 +103,14 @@ workflow_dispatch (378 a 390). 391 a 397, los de la segunda vuelta de C6
 (seguridad y QA): un if: false en un job y una clave de raíz fuera de la
 lista blanca (391 y 392), una expresión en el name de un paso, el timeout de
 escaneos a 91, sin el job pip_audit, escaneos sin fetch-depth: 0 y npm_audit
-con la orden de pip (393 a 397).
+con la orden de pip (393 a 397). 398 a 407, los de B (plan semver B v1.2,
+§3), todos estáticos y de _reglas_overrides, con su control (b): con solo
+@angular/build arreglado no sale ningún motivo; si falla, son SIN
+CONCLUSION. Son package.json sin el override de semver (398), los dos
+padres arreglados (399), dos copias de semver en el lock (400), un padre en
+rango y un padre sin semver (401 y 406), la copia del criterio cambiada en
+la batería (402 a 404), el override sin regenerar el lock (405) y una
+entrada de OVERRIDES_MOTIVO sin su override (407).
 Además, 6 casos de YAML fuera del subconjunto que se admite tienen que dar SIN
 CONCLUSION.
 
@@ -124,6 +132,7 @@ import ast
 import contextlib
 import hashlib
 import io
+import json
 import pathlib
 import re
 import subprocess
@@ -2985,12 +2994,116 @@ def _reglas_c4(arbol, motivos):
         motivos.append(f"C4 f) sin la lista blanca literal de escritores de log: {ESCANEOS}")
 
 
+# B (plan semver B v1.2, §2 y §3): los overrides de spa/package.json. El
+# criterio (qué override hace falta, cuál sobra y cuándo no se puede decidir)
+# tiene una sola implementación, la de j) en verificar_escaneos.py. Aquí va
+# una copia literal de sus cuatro definiciones, escrita a mano y comparada
+# por AST (como las formas cerradas de C4): si la batería cambia el criterio
+# sin cambiar la copia, sale un motivo. Con esa copia, y nunca con código del
+# árbol, se evalúan el package.json y el lock reales, así que un lock que
+# deja de necesitar un override (o que no permite decidirlo) da rojo aquí,
+# sin Docker ni red, y no solo en escaneos.
+PAQUETE_SPA = "spa/package.json"
+LOCK_SPA = "spa/package-lock.json"
+NOMBRES_OVERRIDES = ("OVERRIDES_SPA", "OVERRIDES_MOTIVO", "version", "override_necesario")
+FORMAS_OVERRIDES = r'''OVERRIDES_SPA = {"vite": "8.3.4", "zod": "4.6.6", "semver": "7.8.6"}
+OVERRIDES_MOTIVO = {"vite": (("@angular/build",), (8, 3, 3), "8.3.4"),
+                    "zod": (("@angular/cli",), (4, 6, 6), "4.6.6"),
+                    "semver": (("@angular/build", "@angular/cli"), (7, 8, 6), "7.8.6")}
+
+
+def version(texto):
+    """'8.3.0' -> (8, 3, 0); None si no es una versión exacta X.Y.Z."""
+    m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", texto or "")
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def override_necesario(lock, nombre):
+    """True si alguno de los paquetes que fijan la dependencia declara una
+    versión anterior a la arreglada: el override hace falta. False si todos
+    la traen ya arreglada: el override sobra y se retira. None si el lock no
+    permite decidirlo (falta un padre, o declara un rango en vez de una
+    versión exacta X.Y.Z): las dos baterías lo dan como FALLA, nunca como
+    PASA ni como "sobra"."""
+    padres, arreglada, _ = OVERRIDES_MOTIVO[nombre]
+    paquetes = lock.get("packages") or {}
+    declaradas = [version((paquetes.get(f"node_modules/{padre}") or {}).get("dependencies", {}).get(nombre)) for padre in padres]
+    if None in declaradas:
+        return None
+    return any(d < arreglada for d in declaradas)
+'''
+# Anclas de los mutantes y del control (b) en el lock (8 espacios de
+# sangría). "semver": "7.8.5" aparece dos veces, una por padre, así que cada
+# ancla es el par con la línea anterior: sass-embedded solo está en el bloque
+# de @angular/build, y parse5-html-rewriting-stream seguido de semver solo
+# en el de @angular/cli.
+ANCLA_BUILD_SPA = '        "sass-embedded": "1.104.1",\n        "semver": "7.8.5",'
+ANCLA_CLI_SPA = '        "parse5-html-rewriting-stream": "8.0.1",\n        "semver": "7.8.5",'
+
+
+def _json_del_arbol(arbol, ruta):
+    """El JSON de un fichero del árbol, o {} si falta, no se puede leer o no
+    es un objeto: así las reglas de abajo dan su motivo y nunca callan."""
+    try:
+        valor = json.loads(arbol[ruta].decode("utf-8"))
+    except (KeyError, UnicodeDecodeError, ValueError):
+        return {}
+    return valor if isinstance(valor, dict) else {}
+
+
+def _reglas_overrides(arbol, motivos):
+    """B: la copia de FORMAS_OVERRIDES igual por AST a la de la batería, las
+    mismas claves en OVERRIDES_SPA y OVERRIDES_MOTIVO, y, con la copia, los
+    overrides de spa/package.json, una sola copia instalada en el lock y que
+    cada override siga haciendo falta. Los motivos de j) son las líneas de
+    escaneos sin el prefijo. None (el lock no permite decidir) es motivo,
+    como en escaneos: no decidir no puede pasar por "hace falta"."""
+    escaneos = _modulo(arbol, ESCANEOS)
+    copia = _definiciones(ast.parse(FORMAS_OVERRIDES), set(NOMBRES_OVERRIDES))
+    reales = _definiciones(escaneos, set(NOMBRES_OVERRIDES))
+    for nombre in NOMBRES_OVERRIDES:
+        if reales.get(nombre) is None or reales[nombre] != copia[nombre]:
+            motivos.append(f"overrides: {nombre} distinta de la copia: {ESCANEOS}")
+    # Las claves, sobre los literales del árbol: una entrada de
+    # OVERRIDES_MOTIVO sin su override (o al revés) no se evaluaría nunca.
+    spa_arbol = _literal(_valor_unico(escaneos, "OVERRIDES_SPA"))
+    motivo_arbol = _literal(_valor_unico(escaneos, "OVERRIDES_MOTIVO"))
+    if not isinstance(spa_arbol, dict) or not isinstance(motivo_arbol, dict) or set(spa_arbol) != set(motivo_arbol):
+        motivos.append("overrides: claves de OVERRIDES_SPA y OVERRIDES_MOTIVO distintas")
+    # La copia se ejecuta en un espacio de nombres con solo re (version lo
+    # usa); Python añade los builtins al ejecutar. Es un literal de este
+    # fichero: nunca se ejecuta código del árbol que se revisa.
+    espacio = {"re": re}
+    exec(compile(FORMAS_OVERRIDES, "FORMAS_OVERRIDES", "exec"), espacio)  # noqa: S102
+    overrides_spa, overrides_motivo = espacio["OVERRIDES_SPA"], espacio["OVERRIDES_MOTIVO"]
+    paquete = _json_del_arbol(arbol, PAQUETE_SPA)
+    lock = _json_del_arbol(arbol, LOCK_SPA)
+    if paquete.get("overrides") != overrides_spa:
+        motivos.append(f"j) spa/package.json: overrides exactamente {overrides_spa}")
+    for nombre, forzada in sorted(overrides_spa.items()):
+        padres, arreglada, _ = overrides_motivo[nombre]
+        copias = sorted({datos.get("version") for ruta, datos in (lock.get("packages") or {}).items()
+                         if ruta == f"node_modules/{nombre}" or ruta.endswith(f"/node_modules/{nombre}")})
+        if copias != [forzada]:
+            motivos.append(f"j) el lock instala solo el {nombre} del override ({copias})")
+        lista = list(padres)
+        texto_arreglada = ".".join(map(str, arreglada))
+        necesario = espacio["override_necesario"](lock, nombre)
+        if necesario is False:
+            motivos.append(f"j) el override de {nombre} sobra: {lista} declaran la {texto_arreglada} o posterior; "
+                           f"retirar el override de {nombre} de spa/package.json")
+        elif necesario is not True:
+            motivos.append(f"j) el override de {nombre}: el lock no permite decidir si hace falta (algun padre de "
+                           f"{lista} sin version exacta X.Y.Z)")
+
+
 def revisar(arbol):
     """Devuelve (motivos, sin_conclusion)."""
     motivos, sin_conclusion = [], []
     _reglas_github(arbol, motivos)
     _reglas_c5(arbol, motivos, sin_conclusion)
     _reglas_c4(arbol, motivos)
+    _reglas_overrides(arbol, motivos)
     for ruta in (CI, CONTROL, VIGILANCIA):
         if ruta not in arbol:
             continue
@@ -4525,6 +4638,47 @@ MUTANTES = [
     (396, en_job("escaneos", "          fetch-depth: 0\n", "", ruta=VIGILANCIA), "escaneos con clon superficial"),
     (397, en_job("npm_audit", "ejecutar_ci.py auditoria npm\n", "ejecutar_ci.py auditoria pip\n", ruta=VIGILANCIA),
      "ordenes distintas del literal en npm_audit"),
+    # 398 a 407 (plan semver B v1.2, §3), los de los overrides de la SPA,
+    # todos estáticos y de _reglas_overrides. Dependen del control (b)
+    # (MUTANTES_OVERRIDES): con solo @angular/build arreglado, el lock real no
+    # da motivos. 398, package.json sin el override de semver; 399, los dos
+    # padres arreglados (sobra); 400, una segunda copia de semver en el lock;
+    # 401, un padre con un rango (no se decide); 402, any cambiado por all en
+    # la batería; 403, semver con un solo padre en la batería; 404,
+    # OVERRIDES_SPA sin semver en la batería; 405, el override sin regenerar
+    # el lock; 406, @angular/cli sin semver (no se decide, por ausencia); 407,
+    # una entrada de OVERRIDES_MOTIVO sin su override.
+    (398, en_fichero(PAQUETE_SPA, ',\n    "semver": "7.8.6"', ""),
+     "j) spa/package.json: overrides exactamente {'vite': '8.3.4', 'zod': '4.6.6', 'semver': '7.8.6'}"),
+    (399, en_fichero_varios(LOCK_SPA, [
+        (ANCLA_BUILD_SPA, '        "sass-embedded": "1.104.1",\n        "semver": "7.8.6",'),
+        (ANCLA_CLI_SPA, '        "parse5-html-rewriting-stream": "8.0.1",\n        "semver": "7.8.6",')]),
+     ("j) el override de semver sobra: ['@angular/build', '@angular/cli'] declaran la 7.8.6 o posterior; "
+      "retirar el override de semver de spa/package.json")),
+    (400, en_fichero(LOCK_SPA, '    "node_modules/semver": {\n',
+                     '    "node_modules/@angular/cli/node_modules/semver": {\n      "version": "7.8.5",\n'
+                     '      "dev": true\n    },\n    "node_modules/semver": {\n'),
+     "j) el lock instala solo el semver del override (['7.8.5', '7.8.6'])"),
+    (401, en_fichero(LOCK_SPA, ANCLA_BUILD_SPA, '        "sass-embedded": "1.104.1",\n        "semver": "^7.8.5",'),
+     ("j) el override de semver: el lock no permite decidir si hace falta (algun padre de "
+      "['@angular/build', '@angular/cli'] sin version exacta X.Y.Z)")),
+    (402, en_fichero(ESCANEOS, "any(d < arreglada", "all(d < arreglada"),
+     "overrides: override_necesario distinta de la copia: tests/security/verificar_escaneos.py"),
+    (403, en_fichero(ESCANEOS, '"semver": (("@angular/build", "@angular/cli"), (7, 8, 6), "7.8.6")',
+                     '"semver": (("@angular/build",), (7, 8, 6), "7.8.6")'),
+     "overrides: OVERRIDES_MOTIVO distinta de la copia: tests/security/verificar_escaneos.py"),
+    (404, en_fichero(ESCANEOS, 'OVERRIDES_SPA = {"vite": "8.3.4", "zod": "4.6.6", "semver": "7.8.6"}',
+                     'OVERRIDES_SPA = {"vite": "8.3.4", "zod": "4.6.6"}'),
+     "overrides: OVERRIDES_SPA distinta de la copia: tests/security/verificar_escaneos.py"),
+    (405, en_fichero(LOCK_SPA, '    "node_modules/semver": {\n      "version": "7.8.6",\n',
+                     '    "node_modules/semver": {\n      "version": "7.8.5",\n'),
+     "j) el lock instala solo el semver del override (['7.8.5'])"),
+    (406, en_fichero(LOCK_SPA, ANCLA_CLI_SPA, '        "parse5-html-rewriting-stream": "8.0.1",'),
+     ("j) el override de semver: el lock no permite decidir si hace falta (algun padre de "
+      "['@angular/build', '@angular/cli'] sin version exacta X.Y.Z)")),
+    (407, en_fichero(ESCANEOS, 'OVERRIDES_MOTIVO = {"vite": ',
+                     'OVERRIDES_MOTIVO = {"esbuild": (("@angular/build",), (0, 0, 0), "0.0.0"), "vite": '),
+     "overrides: claves de OVERRIDES_SPA y OVERRIDES_MOTIVO distintas"),
 ]
 # Los mutantes cuyo motivo esperado sale como SIN CONCLUSION, no como motivo.
 MUTANTES_SIN_CONCLUSION = {93, 264, 265}
@@ -4547,6 +4701,9 @@ LINEAS_CONTROL_REGISTRO = (
 # Los que se miden con la autoprueba de la copia mutada de
 # auditar_dependencias.py; dependen del control de la auditoría.
 MUTANTES_AUDITORIA = {234, 235, *range(239, 247)}
+# Los de los overrides de la SPA (plan semver B v1.2, §3); dependen del
+# control (b) de los overrides.
+MUTANTES_OVERRIDES = set(range(398, 408))
 # Control de la auditoría: su autoprueba real tiene que dar OK y contener
 # estas líneas, las de los casos que rompen los mutantes 234, 235 y 239 a 246.
 LINEAS_CONTROL_AUDITORIA = (
@@ -4783,6 +4940,24 @@ def control_registro(arbol):
     return ok
 
 
+def control_overrides(arbol):
+    """Control (b) de los mutantes 398 a 407: con solo @angular/build en la
+    semver 7.8.6, el override sigue haciendo falta, así que el árbol no da
+    ningún motivo ni SIN CONCLUSION. Si la regla diera rojo también aquí, un
+    mutante que la hace saltar no probaría nada."""
+    copia = dict(arbol)
+    try:
+        en_fichero(LOCK_SPA, ANCLA_BUILD_SPA, '        "sass-embedded": "1.104.1",\n        "semver": "7.8.6",')(copia)
+        motivos, sin_conclusion = revisar(copia)
+        ok = not motivos and not sin_conclusion
+    except (MutanteDefectuoso, KeyError, UnicodeDecodeError):
+        # El ancla no está una sola vez o falta el lock: SIN CONCLUSION, no un PASA.
+        ok = False
+    p(("PASA  " if ok else "SIN CONCLUSION ") + "control de los overrides: con solo @angular/build en la semver "
+      "7.8.6 el override sigue haciendo falta y no sale ningun motivo")
+    return ok
+
+
 def guarda_publicada(arbol):
     """S2: lo que publica publicar_bateria de la copia de ejecutar_ci.py del
     árbol con el token sintético en la línea 1. El módulo se ejecuta solo
@@ -4824,8 +4999,8 @@ def bateria(arbol):
         for motivo in sin_conclusion:
             p(f"SIN CONCLUSION control: {motivo}")
     numeros = [n for n, _, _ in MUTANTES]
-    if numeros != list(range(1, 398)):
-        p(f"FALLA la lista de mutantes no es 1-397: {numeros}")
+    if numeros != list(range(1, 408)):
+        p(f"FALLA la lista de mutantes no es 1-407: {numeros}")
         mal = True
     control_k5 = control_k5_estatico(arbol) and control_k5_ejecucion(arbol)
     if not control_k5:
@@ -4850,10 +5025,13 @@ def bateria(arbol):
     control_reg = control_registro(arbol)
     if not control_reg:
         mal = True
+    control_ov = control_overrides(arbol)
+    if not control_ov:
+        mal = True
     for n, aplicar, esperado in MUTANTES:
         if (not control or (n == 79 and not control_k6) or (n in MUTANTES_K5 and not control_k5)
                 or (n in MUTANTES_EJECUCION and not control_ej) or (n in MUTANTES_AUDITORIA and not control_aud)
-                or (n in MUTANTES_REGISTRO and not control_reg)):
+                or (n in MUTANTES_REGISTRO and not control_reg) or (n in MUTANTES_OVERRIDES and not control_ov)):
             # mal ya es True: lo marcó el control que falló.
             p(f"SIN CONCLUSION mutante {n}: el control positivo fallo")
             continue

@@ -94,11 +94,12 @@ Qué prueba:
      compilado, sin package.json: Trivy no sabría de qué paquetes viene, así
      que se escanea el lock. Las de desarrollo cuentan porque se ejecutan al
      compilar (proxy/Dockerfile). Además: cada override de spa/package.json
-     (vite y zod) es el que está en el lock y sigue haciendo falta (falla
-     cuando el paquete que lo fija ya trae una versión arreglada, para
-     retirarlo), y cada entrada del lock que cambia respecto a HEAD se lista
-     con su fecha de publicación y tiene al menos 14 días (la consulta al
-     registro de npm es solo de metadatos, en JSON).
+     (vite, zod y semver) es el que está en el lock y sigue haciendo falta
+     (falla cuando todos los paquetes que lo fijan ya traen una versión
+     arreglada, para retirarlo, y cuando el lock no permite decidirlo), y
+     cada entrada del lock que cambia respecto a HEAD se lista con su fecha
+     de publicación y tiene al menos 14 días (la consulta al registro de npm
+     es solo de metadatos, en JSON).
 Cada prueba negativa lleva su control positivo con datos sintéticos: si el
 control falla, el resultado es SIN CONCLUSION, nunca PASA. Los oráculos son
 literales.
@@ -245,16 +246,26 @@ CHECK_CONTROL_DOCKERFILE = "DS-0002"
 # va el CVE porque es lo que da Trivy (literales_dependencias.py).
 AVISO_CONTROL_NPM = _literales.AVISO_CONTROL_NPM_TRIVY
 LOCK_CONTROL = _literales.LOCK_CONTROL
-# Overrides de spa/package.json: (paquete que fija la versión vulnerable,
-# dependencia, primera versión arreglada, versión que declararía un padre ya
-# arreglado, para el control). vite (CVE-2026-112942, arreglada en la 8.3.3):
-# @angular/build 22.2.x fija vite 8.3.0 exacta; se fuerza la 8.3.4, la que ya
-# usa @angular/build 22.3.0-next, con más de 14 días al fijarla. zod
-# (CVE-2023-54404, arreglada en la 4.6.6): @angular/cli 22.2.x fija zod 4.6.5
-# exacta; la 4.6.6 se publicó el 11 de octubre de 2026.
-OVERRIDES_SPA = {"vite": "8.3.4", "zod": "4.6.6"}
-OVERRIDES_MOTIVO = {"vite": ("@angular/build", (8, 3, 3), "8.3.4"),
-                    "zod": ("@angular/cli", (4, 6, 6), "4.6.6")}
+# Overrides de spa/package.json: (tupla de paquetes que fijan la versión
+# vulnerable, primera versión arreglada, versión que declararía un padre ya
+# arreglado, para el control en rango). Es una tupla porque una dependencia
+# puede estar fijada por varios padres, y el override hace falta mientras
+# alguno de ellos declare una versión anterior a la arreglada. vite
+# (CVE-2026-112942, arreglada en la 8.3.3): @angular/build 22.2.x fija vite
+# 8.3.0 exacta; se fuerza la 8.3.4, la que ya usa @angular/build 22.3.0-next,
+# con más de 14 días al fijarla. zod (CVE-2023-54404, arreglada en la 4.6.6):
+# @angular/cli 22.2.x fija zod 4.6.5 exacta; la 4.6.6 se publicó el 11 de
+# octubre de 2026. semver (GHSA-rfgr-cjwv-66j6, CVE-2026-137201, ReDoS,
+# arreglada en la 7.8.6): @angular/build y @angular/cli 22.2.2 fijan semver
+# 7.8.5 exacta; la 7.8.6 se publicó el 2 de noviembre de 2026. Las cuatro
+# definiciones (OVERRIDES_SPA, OVERRIDES_MOTIVO, version y
+# override_necesario) tienen una copia literal en verificar_ci.py, que las
+# compara por AST y evalúa el lock con su copia: un cambio aquí sin cambiar
+# allí es un rojo visible, no un criterio distinto en cada batería.
+OVERRIDES_SPA = {"vite": "8.3.4", "zod": "4.6.6", "semver": "7.8.6"}
+OVERRIDES_MOTIVO = {"vite": (("@angular/build",), (8, 3, 3), "8.3.4"),
+                    "zod": (("@angular/cli",), (4, 6, 6), "4.6.6"),
+                    "semver": (("@angular/build", "@angular/cli"), (7, 8, 6), "7.8.6")}
 # Regla de los 14 días (docs/threat-model.md, 6.17) sobre lo que cambia en el
 # lock. Control: vite 8.3.4 (publicada el 8 de octubre) evaluada como si
 # hoy fuera el 9 de octubre tiene menos de 14 días.
@@ -2917,13 +2928,25 @@ def version(texto):
 
 
 def override_necesario(lock, nombre):
-    """True si el paquete que fija la dependencia declara una versión anterior
-    a la arreglada: el override hace falta. False si ya la trae arreglada: el
-    override sobra y se retira. None si el lock no permite decidirlo."""
-    padre, arreglada, _ = OVERRIDES_MOTIVO[nombre]
-    declarada = version(((lock.get("packages") or {}).get(f"node_modules/{padre}") or {})
-                        .get("dependencies", {}).get(nombre))
-    return None if declarada is None else declarada < arreglada
+    """True si alguno de los paquetes que fijan la dependencia declara una
+    versión anterior a la arreglada: el override hace falta. False si todos
+    la traen ya arreglada: el override sobra y se retira. None si el lock no
+    permite decidirlo (falta un padre, o declara un rango en vez de una
+    versión exacta X.Y.Z): las dos baterías lo dan como FALLA, nunca como
+    PASA ni como "sobra"."""
+    padres, arreglada, _ = OVERRIDES_MOTIVO[nombre]
+    paquetes = lock.get("packages") or {}
+    declaradas = [version((paquetes.get(f"node_modules/{padre}") or {}).get("dependencies", {}).get(nombre)) for padre in padres]
+    if None in declaradas:
+        return None
+    return any(d < arreglada for d in declaradas)
+
+
+def lock_sintetico(nombre, declaradas):
+    """Un lock mínimo para los controles de j): cada padre de declaradas con
+    la versión (o el rango) de nombre que declara."""
+    return {"packages": {f"node_modules/{padre}": {"dependencies": {nombre: declarada}}
+                         for padre, declarada in declaradas.items()}}
 
 
 def entradas_cambiadas(lock, lock_antes):
@@ -3020,20 +3043,52 @@ def seccion_j():
     p(f"   resto de avisos (otras severidades o sin arreglo): {len(resto)}" + (f" -> {resto}" if resto else ""))
 
     # Cada override: el de package.json, el instalado según el lock (una sola
-    # copia), y que sigue haciendo falta. Control: un padre que ya declara la
-    # versión arreglada hace que sobre.
+    # copia), y que sigue haciendo falta. Los tres resultados de
+    # override_necesario tienen su propia línea: True es PASA; False es FALLA
+    # con el texto de retirar el override; None (falta un padre o declara un
+    # rango) es FALLA, porque no decidir no puede pasar por "hace falta" ni
+    # por "sobra". Controles con locks sintéticos, uno por línea, que cubren
+    # las tres ramas: todos los padres en la arreglada da False; con dos o
+    # más padres, solo el primero arreglado da True (any y no all: basta un
+    # padre vulnerable para que haga falta); y el primero en rango da None.
+    # Si falla cualquiera, la negativa del override es SIN CONCLUSION.
     paquete = json_de(RAIZ / "spa" / "package.json") or {}
     lock = json_de(RAIZ / "spa" / "package-lock.json") or {}
     pasa(paquete.get("overrides") == OVERRIDES_SPA, f"j) spa/package.json: overrides exactamente {OVERRIDES_SPA}")
     for nombre, forzada in sorted(OVERRIDES_SPA.items()):
-        padre, arreglada, declarada_control = OVERRIDES_MOTIVO[nombre]
+        padres, arreglada, declarada_control = OVERRIDES_MOTIVO[nombre]
         copias = sorted({datos.get("version") for ruta, datos in (lock.get("packages") or {}).items()
                          if ruta == f"node_modules/{nombre}" or ruta.endswith(f"/node_modules/{nombre}")})
         pasa(copias == [forzada], f"j) el lock instala solo el {nombre} del override ({copias})")
-        lock_control = {"packages": {f"node_modules/{padre}": {"dependencies": {nombre: declarada_control}}}}
-        negativo(f"j) el override de {nombre} sigue haciendo falta: {padre} declara una {nombre} anterior a la "
-                 f"{'.'.join(map(str, arreglada))} (si no, se retira)",
-                 override_necesario(lock, nombre) is True, override_necesario(lock_control, nombre) is False)
+        lista = list(padres)
+        texto_arreglada = ".".join(map(str, arreglada))
+        control_sobra = override_necesario(lock_sintetico(nombre, dict.fromkeys(padres, texto_arreglada)),
+                                           nombre) is False
+        pasa(control_sobra, f"j) control: con {lista} en la {texto_arreglada} el override de {nombre} sobra")
+        controles = [control_sobra]
+        if len(padres) >= 2:
+            # Los demás padres, en una versión anterior a cualquier arreglada.
+            declaradas = {**dict.fromkeys(padres, "0.0.0"), padres[0]: texto_arreglada}
+            control_falta = override_necesario(lock_sintetico(nombre, declaradas), nombre) is True
+            pasa(control_falta, f"j) control: con solo {padres[0]} en la {texto_arreglada} el override de {nombre} "
+                 "sigue haciendo falta")
+            controles.append(control_falta)
+        declaradas = {**dict.fromkeys(padres, texto_arreglada), padres[0]: f"^{declarada_control}"}
+        control_rango = override_necesario(lock_sintetico(nombre, declaradas), nombre) is None
+        pasa(control_rango, f"j) control: con {padres[0]} en rango (^{declarada_control}) el override de {nombre} "
+             "no se decide")
+        controles.append(control_rango)
+        necesario = override_necesario(lock, nombre)
+        if necesario is True:
+            texto = (f"j) el override de {nombre} sigue haciendo falta: alguno de {lista} declara una {nombre} "
+                     f"anterior a la {texto_arreglada}")
+        elif necesario is False:
+            texto = (f"j) el override de {nombre} sobra: {lista} declaran la {texto_arreglada} o posterior; "
+                     f"retirar el override de {nombre} de spa/package.json")
+        else:
+            texto = (f"j) el override de {nombre}: el lock no permite decidir si hace falta (algun padre de {lista} "
+                     "sin version exacta X.Y.Z)")
+        negativo(texto, necesario is True, all(controles))
 
     # Lo que cambia en el lock respecto a HEAD, con su fecha, para revisarlo
     # en el commit, y la regla de los 14 días. Control: vite 8.3.4 evaluada

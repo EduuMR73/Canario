@@ -184,11 +184,37 @@ Errores reconocidos que no se han corregido antes de la entrega:
 
 ### Rojos abiertos del CI
 
-El CI no se debilita para dejarlos pasar: `veredicto` sigue en rojo mientras haya uno. Cada uno tiene su causa y su arreglo previsto.
+El CI no se debilita para dejarlos pasar: `veredicto` sigue en rojo mientras haya uno. Cada uno tiene su causa y su arreglo previsto. Las líneas completas de cada fila están en su issue.
 
 | Job | Línea literal del log | Run | Causa | Arreglo previsto | Fecha límite |
 |---|---|---|---|---|---|
-| `npm_audit` | `FALLA c) spa/package-lock.json: 1 avisos de npm audit: moderate x1 arreglo elegible el 2026-11-16` | [49741918207](https://github.com/EduuMR73/Canario/actions/runs/49741918207) | [H] Aviso GHSA-rfgr-cjwv-66j6 (CVE-2026-137201, ReDoS de semver), publicado el 15/12/2026, el día antes de la fusión. El lock de la SPA trae semver 7.8.5 (solo para compilar), fijada exacta por @angular/build y @angular/cli 22.2.2. La 7.8.6, que lo arregla, ya cumple los 14 días. | Override `"semver": "7.8.6"` con la comprobación de que sigue haciendo falta para cada padre, su control positivo y sus mutantes (o Angular 22.3.x). [Issue #2](https://github.com/EduuMR73/Canario/issues/2) | 23/12/2026 |
+| `escaneos` (api) | `FALLA e) api: CVE-2026-150246 login.defs 1:4.17.4-2 -> 1:4.17.5-0+deb13u1` y la misma con `passwd` | [49750996562](https://github.com/EduuMR73/Canario/actions/runs/49750996562) | [H] CVE de shadow publicada el 15/12/2026, el día antes de la fusión. La arregla DSA-6714-1 (trixie-security, 1:4.17.5-0+deb13u1). | Subir login.defs y passwd con la excepción de 14 días para avisos de seguridad de Debian (como libc y openssl), por PR. [Issue #4](https://github.com/EduuMR73/Canario/issues/4) | 16/12/2026 |
+| `escaneos` (caddy) | `FALLA e) caddy: CVE-2026-97044 golang.org/x/net v0.60.0 -> 0.64.0`, la misma con CVE-2026-97047, y `FALLA e) caddy: CVE-2026-<id> stdlib v1.27.3 -> forma desconocida` con 97044, 97047, 97048, 97049 y 97053 | [49750996562](https://github.com/EduuMR73/Canario/actions/runs/49750996562) | [H] CVE de Go en la imagen de upstream de Caddy, que aparecieron en la base de Trivy el 16/12/2026. golang.org/x/net v0.64.0 se publicó el 08/12/2026 y no cumple los 14 días hasta el 22/12; la excepción solo cubre los avisos de la distribución. | Subir a la primera imagen de Caddy elegible con x/net 0.64.0 o posterior y un Go corregido. [Issue #3](https://github.com/EduuMR73/Canario/issues/3); la "forma desconocida" del filtro, en el [issue #5](https://github.com/EduuMR73/Canario/issues/5) | 23/12/2026 |
+| `escaneos` (mailpit) | Las mismas que caddy, con `golang.org/x/net v0.62.0` y `stdlib v1.27.4` | [49750996562](https://github.com/EduuMR73/Canario/actions/runs/49750996562) | [H] Lo mismo que en caddy, en la imagen de upstream de Mailpit (solo desarrollo). | Lo mismo que en caddy. [Issue #3](https://github.com/EduuMR73/Canario/issues/3) | 23/12/2026 |
+
+Las 19 líneas FALLA de escaneos del run 49750996562, copiadas literalmente del log (son las únicas admitidas):
+
+```text
+FALLA e) api: ninguna vulnerabilidad HIGH,CRITICAL con arreglo sin declarar en el VEX
+FALLA e) api: CVE-2026-150246 login.defs 1:4.17.4-2 -> 1:4.17.5-0+deb13u1
+FALLA e) api: CVE-2026-150246 passwd 1:4.17.4-2 -> 1:4.17.5-0+deb13u1
+FALLA e) caddy: ninguna vulnerabilidad HIGH,CRITICAL con arreglo sin declarar en el VEX
+FALLA e) caddy: CVE-2026-97044 golang.org/x/net v0.60.0 -> 0.64.0
+FALLA e) caddy: CVE-2026-97044 stdlib v1.27.3 -> forma desconocida
+FALLA e) caddy: CVE-2026-97047 golang.org/x/net v0.60.0 -> 0.64.0
+FALLA e) caddy: CVE-2026-97047 stdlib v1.27.3 -> forma desconocida
+FALLA e) caddy: CVE-2026-97048 stdlib v1.27.3 -> forma desconocida
+FALLA e) caddy: CVE-2026-97049 stdlib v1.27.3 -> forma desconocida
+FALLA e) caddy: CVE-2026-97053 stdlib v1.27.3 -> forma desconocida
+FALLA e) mailpit: ninguna vulnerabilidad HIGH,CRITICAL con arreglo sin declarar en el VEX
+FALLA e) mailpit: CVE-2026-97044 golang.org/x/net v0.62.0 -> 0.64.0
+FALLA e) mailpit: CVE-2026-97044 stdlib v1.27.4 -> forma desconocida
+FALLA e) mailpit: CVE-2026-97047 golang.org/x/net v0.62.0 -> 0.64.0
+FALLA e) mailpit: CVE-2026-97047 stdlib v1.27.4 -> forma desconocida
+FALLA e) mailpit: CVE-2026-97048 stdlib v1.27.4 -> forma desconocida
+FALLA e) mailpit: CVE-2026-97049 stdlib v1.27.4 -> forma desconocida
+FALLA e) mailpit: CVE-2026-97053 stdlib v1.27.4 -> forma desconocida
+```
 
 ## Límites aceptados
 
