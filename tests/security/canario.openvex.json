@@ -4,22 +4,12 @@
   "author": "Canario",
   "role": "Responsable del despliegue",
   "timestamp": "2026-10-12T22:00:00Z",
-  "last_updated": "2026-11-24T12:00:00Z",
-  "version": 13,
+  "last_updated": "2026-12-15T13:01:26Z",
+  "version": 15,
   "statements": [
     {
-      "vulnerability": {"name": "CVE-2026-86144"},
-      "timestamp": "2026-11-24T12:00:00Z",
-      "products": [
-        {"@id": "pkg:apk/alpine/libxml2@2.13.9-r2"}
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_in_execute_path",
-      "impact_statement": "En xinclude de libxml2 anterior a 2.15.4, xmlXIncludeProcess y xmlXIncludeProcessTree no propagan los parseFlags (por ejemplo XML_PARSE_NONET) al procesar una inclusión. Solo afecta al procesamiento de XInclude. En la imagen de PostgreSQL 18.7, libxml2 SÍ se alcanza con cualquier rol que pueda ejecutar SQL (xmlparse, xpath, XMLTABLE y similares), pero el código vulnerable no: src/backend/utils/adt/xml.c de REL_18_7 no contiene XInclude, XML_PARSE_XINCLUDE, xmlTextReader ni xmlReaderFor, e instala xmlPgEntityLoader como cargador de entidades externas, así que ninguna consulta llega a xmlXIncludeProcess. libxslt solo llega por la extensión xml2 (contrib), que no está creada en ninguna base y no es trusted, de modo que un rol sin privilegios no puede crearla. Comprobado en verificar_escaneos.py, f: el fichero fuente descargado de la etiqueta REL_18_7 con su sha de blob git literal (la cadena hasta el binario se cierra con el PG_SHA256 de la imagen), los ELF que enlazan libxml2 y que ningún fichero bajo /usr/local contiene xmlXInclude, xmlTextReader ni xmlReaderFor (control: la propia libxml2 sí los contiene); y en verificar_esquema.py (ex), que en las bases conectables solo existe la extensión plpgsql. Alpine ya publicó libxml2 2.13.9-r3 con el arreglo (security.alpinelinux.org). Se retira al adoptar una imagen oficial de postgres con libxml2 2.13.9-r3 o posterior, cumplidos los 14 días de su manifiesto amd64 (docs/threat-model.md, 6.17); mientras tanto, se renueva cada 30 días repitiendo las invariantes."
-    },
-    {
       "vulnerability": {"name": "CVE-2026-78661"},
-      "timestamp": "2026-11-20T15:30:00Z",
+      "timestamp": "2026-12-15T13:01:26Z",
       "products": [
         {
           "@id": "pkg:golang/caddy",
@@ -30,18 +20,22 @@
       ],
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
-      "impact_statement": "Complejidad cuadrática en html.Parse de golang.org/x/net/html (GO-2026-6860). En el binario oficial de Caddy 2.11.9, x/net/html solo lo importa smallstep/cli-utils/usage, y solo lo llama la acción 'help --html' de su CLI urfave/cli, que el enlazador conserva porque un init de cli-utils/command guarda el comando en una variable global. Caddy usa cobra y ningún paquete del binario ejecuta esos comandos (nadie llama a command.Retrieve), así que el parser nunca procesa una petición HTTP, sea cual sea la configuración. Comprobado con govulncheck v1.9.0 (base de datos de vuln.go.dev actualizada el 11 de noviembre de 2026) en modo fuente sobre caddy v2.11.9 para linux/amd64 con las etiquetas del release (nobadger, nomysql, nopgx), el 20 de noviembre de 2026: x/net/html aparece importado, pero sin ningún camino de llamada. GO-2026-6866 (html.Render) tiene el mismo camino muerto. Se retira al adoptar una imagen oficial de Caddy con x/net 0.62.0 o posterior, cumplidos los 14 días de su manifiesto amd64 (docs/threat-model.md, 6.17); mientras tanto, se renueva cada 30 días repitiendo el análisis."
+      "impact_statement": "Complejidad cuadrática en html.Parse de golang.org/x/net/html (GO-2026-6860). En el binario oficial de Caddy 2.11.9, x/net/html solo lo importa smallstep/cli-utils/usage, y solo lo llama la acción 'help --html' de su CLI urfave/cli, que el enlazador conserva porque un init de cli-utils/command guarda el comando en una variable global. Caddy usa cobra y ningún paquete del binario ejecuta esos comandos (nadie llama a command.Retrieve), así que el parser nunca procesa una petición HTTP, sea cual sea la configuración. Comprobado con govulncheck v1.9.0 (base de datos de vuln.go.dev actualizada el 11 de noviembre de 2026) en modo fuente sobre caddy v2.11.9 para linux/amd64 con las etiquetas del release (nobadger, nomysql, nopgx), el 20 de noviembre de 2026: x/net/html aparece importado, pero sin ningún camino de llamada. GO-2026-6866 (html.Render) tiene el mismo camino muerto. Renovada el 15 de diciembre de 2026 (ejecución terminada a las 13:01:26 UTC) con govulncheck v1.9.0 (base de datos de vuln.go.dev modificada el 11 de diciembre de 2026, Go 1.27.3, la cadena de herramientas del release) en modo fuente sobre caddy v2.11.9 para linux/amd64 con las mismas etiquetas: GO-2026-6860 y GO-2026-6866 solo salen a nivel de paquete (x/net/html importado) y sin ningún resultado de símbolo. Se retira al adoptar una imagen oficial de Caddy con x/net 0.62.0 o posterior, cumplidos los 14 días de su manifiesto amd64 (docs/threat-model.md, 6.17); mientras tanto, se renueva cada 30 días repitiendo el análisis."
     },
     {
-      "vulnerability": {"name": "CVE-2026-109518"},
-      "timestamp": "2026-11-06T12:00:00Z",
+      "vulnerability": {"name": "CVE-2026-116591"},
+      "timestamp": "2026-12-15T13:01:26Z",
       "products": [
-        {"@id": "pkg:deb/debian/apt@3.0.3"},
-        {"@id": "pkg:deb/debian/libapt-pkg7.0@3.0.3"}
+        {
+          "@id": "pkg:golang/caddy",
+          "subcomponents": [
+            {"@id": "pkg:golang/github.com/klauspost/compress@v1.20.1"}
+          ]
+        }
       ],
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
-      "impact_statement": "Un atacante en el camino entre apt y el archivo de paquetes consigue que apt instale un paquete sin verificar mientras se instalan paquetes con reintentos. Solo se alcanza ejecutando apt, y en la imagen de la API nadie lo hace: ninguna orden RUN del Dockerfile llama a apt, apt-get ni dpkg, la imagen declara un usuario sin privilegios (10001:10001) y los cuatro servicios que la usan (api, broker, cartero y gestion) arrancan con read_only y sin otro usuario, así que ni siquiera con ejecución de código dentro se podría instalar nada (comprobado en verificar_escaneos.py, f, con un Dockerfile que llama a apt-get, la imagen base, que no declara usuario, y un compose que pone user 0 y quita read_only como controles). Se retira al adoptar la imagen de python:3.12-slim del 5 de noviembre de 2026, con apt 3.0.4, cumplidos los 14 días (19 de noviembre de 2026; docs/threat-model.md, 6.17)."
+      "impact_statement": "Pánico con tramas de dos bloques en los paquetes fse y huff0 de github.com/klauspost/compress anteriores a 1.20.2 (denegación de servicio; alias de GO-2026-6865 y GHSA-fpmh-frq8-7rj8, OSV). En el modelo de govulncheck (v1.9.0, modo fuente sobre caddy v2.11.9 para linux/amd64 con las etiquetas del release: nobadger, nomysql, nopgx), el código vulnerable solo se alcanza por tres caminos, y no hay ningún camino de decodificación: (1) el manejador encode (sus codificadores gzip y zstd), que Canario no usa y que verificar_escaneos.py, f, prohíbe con control; (2) el log a fichero, que escribe github.com/DeRuina/timberjack con su zstd.Encoder de rotación, prohibido por la lista blanca de escritores de log de f) (cada escritor exactamente stderr, con control); (3) caddy file-server export-template, que el análisis por tipos de govulncheck une con el zstd.Encoder de timberjack a través de io.WriteString, sin una llamada real entre los dos: lo demuestra la medida de un main con los mismos módulos estándar sin encode, encode/gzip, encode/zstd ni modules/logging (sinencodesinlog), que no debe dar ningún resultado de símbolo; además, Canario nunca ejecuta ese comando. Errata del análisis del 20 de noviembre de 2026: estaba incompleto, porque su negativo suponía que solo encode crea un zstd.Encoder, y timberjack también lo crea. Ejecución del 15 de diciembre de 2026 (terminada a las 13:01:26 UTC; govulncheck v1.9.0, Go 1.27.3, base de vuln.go.dev modificada el 11 de diciembre de 2026, nivel de símbolo), con sus siete comprobaciones en PASA: los paquetes que importan zstd, huff0 o fse fuera de klauspost/compress son exactamente encode/zstd y timberjack en ./cmd/caddy, y solo timberjack sin encode; el objetivo sin encode no tiene encode/gzip ni encode/zstd entre sus dependencias; en ./cmd/caddy, las 5 pilas de GO-2026-6865 pasan por encode (huff0 y fse <- zstd.*Encoder.Write <- encode.*responseWriter.Write <- fmt.Fprintf <- fmt.Printf <- cmd.Main); sin encode quedan 5 por export-template (huff0 y fse <- zstd.*Encoder.Write <- io.WriteString <- fileserver.init#2$1$1 <- cobra <- cmd.Main); sin encode ni modules/logging (sin timberjack entre las dependencias) quedan 0. Las 10 pilas entran por zstd.*Encoder.Write; ninguna pasa por un decodificador (zstd.Decoder). Se retira al adoptar una imagen oficial de Caddy con klauspost/compress 1.20.2 o posterior, cumplidos los 14 días de su manifiesto amd64 (docs/threat-model.md, 6.17); mientras tanto, se renueva cada 30 días repitiendo el análisis."
     }
   ]
 }

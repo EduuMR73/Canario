@@ -5,7 +5,7 @@
 # republique la etiqueta. Python 3.12.15.
 
 # --- Etapa de construcción: crea el entorno virtual con las dependencias ---
-FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1 AS construccion
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS construccion
 
 ENV PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
@@ -22,7 +22,7 @@ RUN python -m venv --without-pip /opt/venv \
         --require-hashes --only-binary :all: -r /tmp/requirements.txt
 
 # --- Etapa final: solo el intérprete, el entorno virtual y el código ---
-FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 
 # Se quita el pip de la imagen base: en ejecución no se instala nada, y así un
 # atacante con ejecución de código no tiene un instalador a mano.
@@ -32,9 +32,31 @@ RUN python -m pip uninstall --yes --no-cache-dir pip \
  && useradd --system --uid 10001 --gid 10001 --no-create-home \
         --home-dir /nonexistent --shell /usr/sbin/nologin canario
 
+# Arreglos de seguridad de Debian que la imagen base todavía no trae (glibc,
+# OpenSSL y zstd, todos HIGH con arreglo en trixie-security; plan C4). Como
+# root y antes de USER, en una sola orden literal: la batería de escaneos (f)
+# exige que esta sea la ÚNICA orden con apt, apt-get o dpkg y que sea
+# exactamente ORDEN_APT_API. --only-upgrade: solo sube lo que ya está
+# instalado, nunca añade un paquete. Sin -t ni fuentes nuevas: lo que llega
+# es lo firmado por Debian en las fuentes de la imagen. La lista de apt se
+# borra en la misma capa. La versión exacta que queda instalada la comprueba
+# e) contra VERSIONES_EXACTAS (una revisión nueva se ve como FALLA).
+RUN apt-get update && apt-get install -y --no-install-recommends --only-upgrade libc6 libc-bin libssl3t64 openssl openssl-provider-legacy libzstd1 && rm -rf /var/lib/apt/lists/*
+
 COPY --from=construccion /opt/venv /opt/venv
 # El código pertenece a root: el usuario de la API puede leerlo, no modificarlo.
 COPY app/ /srv/app/
+RUN find /srv/app -type d -exec chmod 0755 {} + && find /srv/app -type f -exec chmod 0644 {} +
+# RUN chmod (C5), como root y antes de USER: ficheros 644 y directorios 755
+# sea cual sea el modo con que llegue el contexto (600 y 700 con la umask
+# 077 del CI, 755 desde Windows). Sin él, COPY conserva el modo del
+# anfitrión y el usuario 10001 no podría leer un fichero 600 de root. No se
+# usa COPY --chmod=a=r,u+w,a+X: en el run 2 del CI un fichero en 755 salió
+# 755, porque BuildKit da x con X si el fichero ya tenía alguna; aquí no hay
+# X, y find separa directorios de ficheros. Sin "# syntax=": traería el
+# frontend de Docker Hub. El COPY de requirements.txt (etapa de
+# construcción) no lo lleva: lo lee root. Lo comprueba el control de C5 en
+# el CI (tests/security/ejecutar_ci.py), sobre esta misma base.
 
 WORKDIR /srv
 

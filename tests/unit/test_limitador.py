@@ -465,7 +465,7 @@ class CausaDelError(unittest.TestCase):
 
 class EsperaDelFallo(unittest.TestCase):
     # Bordes literales: 0,25 y 0,5 pertenecen al tramo central.
-    BORDES = {0.249: "<0.25", 0.25: "0.25-0.5", 0.5: "0.25-0.5", 0.501: ">0.5"}
+    BORDES = types.MappingProxyType({0.249: "<0.25", 0.25: "0.25-0.5", 0.5: "0.25-0.5", 0.501: ">0.5"})
 
     def comprobar(self, lanzar):
         for borde, tramo in self.BORDES.items():
@@ -487,7 +487,7 @@ class EsperaDelFallo(unittest.TestCase):
 
 
 class CaminoRealDeLimitador(unittest.TestCase):
-    ERRORES = {
+    ERRORES = types.MappingProxyType({
         "ConnectionError": (ErrorConexion("caido"), "ConnectionError", "conexion"),
         "TimeoutError de redis": (errores_redis.TimeoutError("lento"), "TimeoutError", "plazo"),
         "BusyLoadingError": (errores_redis.BusyLoadingError("cargando"), "BusyLoadingError", "conexion"),
@@ -496,7 +496,7 @@ class CaminoRealDeLimitador(unittest.TestCase):
         "ResponseError": (errores_redis.ResponseError("OOM"), "ResponseError", "otra"),
         "OSError": (OSError("red"), "OSError", "conexion"),
         "pool agotado": (pool_agotado(), "ConnectionError", "pool_agotado"),
-    }
+    })
 
     def test_contar_varias_y_consumir_lanzan_no_disponible_completo(self):
         for nombre, (error, clase, causa) in self.ERRORES.items():
@@ -562,9 +562,8 @@ class EventoSinDatos(unittest.TestCase):
 
     def fallar_y_formatear(self, error):
         sustituto, _ = reloj(0.0, 0.1)
-        with mock.patch.object(limitador, "time", sustituto):
-            with self.assertRaises(limitador.NoDisponible) as capturada:
-                asyncio.run(limitador_que_falla(error)._contar_varias(("otras",), HUELLA, 100))
+        with mock.patch.object(limitador, "time", sustituto), self.assertRaises(limitador.NoDisponible) as capturada:
+            asyncio.run(limitador_que_falla(error)._contar_varias(("otras",), HUELLA, 100))
         return limitador.texto_evento(capturada.exception)
 
     def test_centinela_de_conexion(self):

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Batería de pruebas de seguridad de la identidad del personal (bloque 4a).
 
 Código probado: app/personal.py, app/rutas_personal.py, app/cripto.py (TOTP y
@@ -109,6 +108,16 @@ y 6.9). Qué prueba:
   empresa cambia a mitad, SIN
   CONCLUSION. Con esas filas, la auditoría desde lo más reciente pagina sin
   huecos y coincide fila a fila con la de desde el principio.
+* Mamparo global del login (n): con los 2 turnos ocupados por logins que
+  esperan un bloqueo de fila, cada uno la de su propia cuenta, un login sin
+  turno da 503 con Retry-After sin contar el intento (control: un 401 sí lo
+  cuenta), y el 503 es el mismo byte a byte con la empresa y el email
+  existentes o no. El orden del grupo lo fijan hechos vistos en pg_locks y
+  se comprueba en el reloj del cliente (si no se cumple, SIN CONCLUSION). En
+  el hecho 1, 2 sesiones de la API esperan la transacción y ninguna una
+  tupla (control: un detector con 2 logins sobre UNA fila ve 1 en la
+  tupla); una vigilancia continua no ve nunca más de 2 sesiones esperando,
+  y 3 y 4 heredan el turno de 1 y 2 (FIFO).
 * Regla acceso del limitador con los límites de producción, y 503 sin Redis
   sin contar ningún intento. Regla cuenta (segunda capa, por identidad): la
   misma cuenta desde dos IPs agota su límite, otra cuenta desde la misma IP
@@ -143,20 +152,47 @@ import base64
 import concurrent.futures
 import hashlib
 import hmac
+import importlib.util
+import itertools
 import json
+import math
+import os
 import pathlib
 import re
 import secrets
 import shutil
+import stat
 import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import uuid
 
 RAIZ = pathlib.Path.cwd()
+
+# C1: fija y comprueba con stat los modos de lo que se monta en los
+# contenedores (tests/security/modos_montaje.py). Se carga desde la ruta de
+# este mismo fichero, y no con un import normal, para que funcione también con
+# python -I (que no añade el directorio del script a sys.path) y no dependa del
+# directorio actual. Se enlaza por atributo, no por import. Si la ruta es un
+# enlace simbólico o no es un fichero normal, se para: se ejecutaría código de
+# otro sitio.
+_RUTA_MODOS = pathlib.Path(__file__).resolve().parent / "modos_montaje.py"
+try:
+    _MODO_RUTA_MODOS = os.lstat(_RUTA_MODOS).st_mode
+except OSError:
+    _MODO_RUTA_MODOS = 0
+if not stat.S_ISREG(_MODO_RUTA_MODOS):
+    # Aún no existe p(): SystemExit escribe el mensaje en stderr, que
+    # ejecutar_ci.py junta con stdout, y sale con 1 (K5c).
+    raise SystemExit("PARADA: modos_montaje.py no existe o no es un fichero normal")
+_espec = importlib.util.spec_from_file_location("modos_montaje", _RUTA_MODOS)
+_modulo = importlib.util.module_from_spec(_espec)
+_espec.loader.exec_module(_modulo)
+fijar_modos = _modulo.fijar_modos
 PROYECTO = "canario_personal"
 SALIDA = pathlib.Path(tempfile.gettempdir()) / "verificacion_personal.txt"
 BASE = ["docker", "compose", "-p", PROYECTO, "-f", "docker-compose.yml"]
@@ -191,6 +227,21 @@ LIMITE_CUENTA = (60, 60)
 TEXTO_EVENTO_CUENTA = "EVENTO limite_cuenta: "
 IP_CLIENTE_A = "10.88.1.3"
 IP_CLIENTE_B = "10.88.1.4"
+# CA del cartero (plan de la oleada 1b, §5.2, S1): el compose monta
+# secrets/correo_ca.pem en MONTAJE_CA_CARTERO, y ese fichero lo genera
+# scripts/generar_tls_desarrollo.py, no generar_secretos.py: no existe en el
+# CI ni en un clon limpio. La batería genera su propia CA con generar() de ese
+# guion, en la imagen de la API, sin red, de solo lectura y sin capacidades.
+# Del contenedor solo sale el certificado de la CA: el certificado y la clave
+# de Mailpit se quedan dentro y la clave de la CA no se guarda nunca. Un
+# override sustituye el montaje del repo (compose fusiona volumes por target):
+# nunca se recurre al almacén del sistema o de la imagen.
+MONTAJE_CA_CARTERO = "/usr/lib/ssl/cert.pem"
+GENERADOR_CA = r'''
+import runpy, sys
+generar = runpy.run_path(sys.argv[1])["generar"]
+print(generar()[0].decode("ascii"))
+'''
 
 PATRON_ALTA = re.compile(r"empresa creada: empresa_id=([0-9a-f-]{36}) identificador_publico=([0-9a-f]{32})")
 PATRON_INVITACION_GESTION = re.compile(r"invitacion creada: empresa_id=([0-9a-f-]{36}) usuario_id=([0-9a-f-]{36})\n"
@@ -575,8 +626,109 @@ class Parada(Exception):
 
 
 def p(texto=""):
+    # Un salto de línea o un retorno de carro dentro de texto no puede crear
+    # otra línea en el log: el filtro del CI publica línea a línea (K5c).
+    texto = texto.replace("\r", "\\r").replace("\n", "\\n")
     print(texto, flush=True)
     lineas_salida.append(texto)
+
+
+# Funciones MEDIDA (plan v3.1, §3.1, C2a): copia literal de las de
+# tests/security/ejecutar_ci.py, que las prueba su autoprueba. verificar_ci.py
+# exige que sean iguales por AST: esta batería corre con -I y no puede
+# importarlas.
+def publicar_medida(nombre, valores):
+    """Una línea MEDIDA (plan v3.1, §3.1, C2a) con los datos de tiempo que
+    solo iban en líneas sangradas. El filtro solo la publica con su forma
+    cerrada: nombre y cada clave de NOMBRES_MEDIDA y CLAVES_MEDIDA, y cada
+    valor un número (enteros tal cual, reales con 3 decimales). Un valor que
+    falta (None) o no es finito (inf, nan) se salta (S2 de seguridad): con él
+    la línea no casaría con la forma y el filtro taparía la batería entera.
+    La clave saltada se anota en una línea sangrada, que no se publica, para
+    que no pase en silencio. Sin ningún par no hay línea MEDIDA: la forma
+    exige al menos uno. No decide nada: ningún oráculo la lee."""
+    pares = []
+    for clave, valor in valores.items():
+        if valor is None:
+            p(f"   MEDIDA {nombre}: sin {clave} (sin valor)")
+        elif isinstance(valor, float) and not math.isfinite(valor):
+            p(f"   MEDIDA {nombre}: sin {clave} (valor no finito)")
+        elif isinstance(valor, int):
+            pares.append(f"{clave}={valor}")
+        else:
+            pares.append(f"{clave}={valor:.3f}")
+    if pares:
+        p(f"MEDIDA {nombre} " + " ".join(pares))
+
+
+def resumen_muestras(muestras):
+    """Mediana, rango intercuartílico y n de unas muestras en ms. Cuartiles
+    de statistics.quantiles con method="inclusive" y riq = Q3 - Q1. La
+    mediana necesita una muestra y el rango dos: sin ellas, el valor es None
+    y publicar_medida lo anota sin publicarlo."""
+    resumen = {"mediana": None, "riq": None, "n": len(muestras)}
+    if muestras:
+        resumen["mediana"] = statistics.median(muestras)
+    if len(muestras) >= 2:
+        cuartiles = statistics.quantiles(muestras, n=4, method="inclusive")
+        resumen["riq"] = cuartiles[2] - cuartiles[0]
+    return resumen
+
+
+def intervalo_mediana(muestras):
+    """Intervalo de confianza de la mediana, al 95 % o más, por estadísticos
+    de orden y sin supuesto de distribución (binomial): con las muestras
+    ordenadas x(1) <= ... <= x(n), es [x(k), x(n-k+1)] con el k mayor tal que
+    P(B <= k-1) <= 0,025, B ~ Binomial(n, 1/2). La cuenta es exacta, en
+    enteros: P(B <= i) <= 1/40 equivale a 40 * suma(comb(n, j), j <= i) <=
+    2**n. Con menos de 6 muestras no existe (P(B <= 0) = 1/2**n pasa de
+    0,025) y devuelve None. Supone muestras independientes."""
+    ordenadas = sorted(muestras)
+    n = len(ordenadas)
+    k = 0
+    acumulada = 0
+    for i in range(n + 1):
+        acumulada += math.comb(n, i)
+        if acumulada * 40 > 2 ** n:
+            break
+        k = i + 1
+    if k == 0:
+        return None
+    return ordenadas[k - 1], ordenadas[n - k]
+
+
+def resumen_pareado(diferencias):
+    """Resumen de unas diferencias pareadas (condición B de QA): el de
+    resumen_muestras y los dos extremos del intervalo de la mediana (None si
+    no hay muestras suficientes)."""
+    resumen = resumen_muestras(diferencias)
+    intervalo = intervalo_mediana(diferencias)
+    resumen["ic_inf"] = intervalo[0] if intervalo else None
+    resumen["ic_sup"] = intervalo[1] if intervalo else None
+    return resumen
+
+
+def diferencia(mediana, a, b):
+    """mediana[a] - mediana[b], o None si falta alguna (publicar_medida lo
+    anota en una línea sangrada)."""
+    if a in mediana and b in mediana:
+        return mediana[a] - mediana[b]
+    return None
+
+
+def pareadas(bloques, a, b):
+    """Las diferencias a - b de los bloques que tienen las dos medidas: cada
+    par sale del mismo bloque intercalado, así que comparten el estado del
+    entorno en ese momento."""
+    return [bloque[a] - bloque[b] for bloque in bloques if a in bloque and b in bloque]
+
+
+def ms_de(respuestas, indice):
+    """Los ms de la respuesta indice, o None si no hay respuesta o no tiene
+    medida (nunca un 0 que parecería un tiempo)."""
+    if indice < len(respuestas):
+        return respuestas[indice].get("ms")
+    return None
 
 
 def ejecutar(args, entrada=None, timeout=900):
@@ -606,7 +758,9 @@ def sup(sql):
 def valor(sql):
     r = sup(sql)
     if r.rc != 0:
-        raise Parada(f"consulta como superusuario fallida: {r.err.strip()[:300]}")
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:300]!r}")
+        raise Parada("consulta como superusuario fallida")
     return r.out.strip()
 
 
@@ -623,7 +777,12 @@ def sinc(texto):
 
 def negativo(nombre, cond, control_ok, detalle=""):
     if not control_ok:
-        sinc(f"{nombre}: el control positivo fallo {detalle}".rstrip())
+        # El detalle va en una línea sangrada aparte, como en pasa(): el
+        # filtro del CI publica la línea SIN CONCLUSION y el detalle puede
+        # arrastrar la salida de una orden (tests/security/ejecutar_ci.py).
+        sinc(f"{nombre}: el control positivo fallo")
+        if detalle:
+            p(f"   {detalle}")
         return
     pasa(cond, nombre)
     if not cond and detalle:
@@ -716,7 +875,9 @@ def http(peticiones, red="app", ip=None):
     try:
         respuestas = json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        raise Parada(f"el cliente HTTP no devolvio resultado: {r.err.strip()[-400:]!r}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        raise Parada("el cliente HTTP no devolvio resultado") from None
     for respuesta in respuestas:
         # Diagnóstico: una petición sin respuesta deja un control SIN
         # CONCLUSION; se imprime el tipo de error para que la causa sea
@@ -911,8 +1072,9 @@ def preparar_totp(metodo, ruta, token, nombre, datos=None):
     """preparar() para una operación de admin con código: si falla, PARADA."""
     respuesta = una_totp(metodo, ruta, token, datos)
     if respuesta.get("estado") not in (200, 201, 204):
-        raise Parada(f"preparacion fallida ({nombre}): {respuesta.get('estado')} "
-                     f"{respuesta.get('cuerpo', b'')[:200]!r}")
+        # El cuerpo va en una línea sangrada: la PARADA la publica el filtro (K5a).
+        p(f"   {respuesta.get('cuerpo', b'')[:200]!r}")
+        raise Parada(f"preparacion fallida ({nombre}): {respuesta.get('estado')}")
     return respuesta
 
 
@@ -1032,29 +1194,99 @@ EMPRESAS = {}
 CUENTAS = {}
 
 
+def preparar_ca_cartero():
+    """Construye la imagen de la API, genera con ella la CA de la batería (solo
+    su certificado) en TEMPORAL / "ca_cartero" y añade a BASE y a
+    BASE_PRODUCCION el override que la monta en el cartero."""
+    r = dc("build", "api")
+    p(f"build api -> codigo {r.rc}")
+    if r.rc != 0:
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.todo.strip()[-1500:]!r}")
+        raise Parada("no se construye la imagen de la API")
+    guion = RAIZ / "scripts" / "generar_tls_desarrollo.py"
+    # C1: modo del guion de scripts/ que el contenedor monta en solo lectura.
+    fijar_modos([guion])
+    r = ejecutar(["docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
+                  "--security-opt", "no-new-privileges:true", "--mount",
+                  f"type=bind,src={guion},dst=/prueba/generar_tls_desarrollo.py,readonly",
+                  "--entrypoint", "python", f"{PROYECTO}-api", "-I", "-c", GENERADOR_CA,
+                  "/prueba/generar_tls_desarrollo.py"])
+    ca = r.out.strip()
+    # Un solo bloque PEM y de certificado: nada de una clave sale del contenedor.
+    if not (r.rc == 0 and ca.startswith("-----BEGIN CERTIFICATE-----") and ca.endswith("-----END CERTIFICATE-----")
+            and ca.count("-----BEGIN") == 1):
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        raise Parada("no se genera la CA de la bateria para el cartero")
+    directorio = TEMPORAL / "ca_cartero"
+    directorio.mkdir()
+    (directorio / "correo_ca.pem").write_bytes((ca + "\n").encode("ascii"))
+    override = TEMPORAL / "ca_cartero.yml"
+    override.write_text("services:\n  cartero:\n    volumes:\n      - type: bind\n"
+                        f"        source: \"{(directorio / 'correo_ca.pem').as_posix()}\"\n"
+                        f"        target: {MONTAJE_CA_CARTERO}\n        read_only: true\n",
+                        encoding="utf-8", newline="\n")
+    BASE.extend(["-f", str(override)])
+    BASE_PRODUCCION.extend(["-f", str(override)])
+
+
+def montaje_ca_cartero():
+    """[(origen, escritura)] de lo montado en MONTAJE_CA_CARTERO del cartero,
+    según docker inspect."""
+    r = ejecutar(["docker", "inspect", "--format", "{{json .Mounts}}", contenedor("cartero")])
+    if r.rc != 0:
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[:200]!r}")
+        raise Parada("docker inspect del cartero fallo")
+    return [(m.get("Source", ""), m.get("RW")) for m in json.loads(r.out) if m.get("Destination") == MONTAJE_CA_CARTERO]
+
+
 def seccion_a():
     global IMAGEN_API
     p("=== a) arranque y empresas")
-    r = dc("up", "-d", "--build", "--wait")
-    p(f"up -d --build --wait -> codigo {r.rc}")
+    preparar_ca_cartero()
+    # C1: modos de db/, de los secretos falsos, de los secretos que monta
+    # compose (secrets/ solo se comprueba) y de la CA de la batería que el
+    # override monta en el cartero.
+    fijar_modos([RAIZ / "db", RAIZ / "secrets", TEMPORAL / "secretos_compose", TEMPORAL / "ca_cartero"],
+                excluir=("secrets",))
+    # Solo los servicios que usa la batería, con el cartero (kl4) y sin
+    # Mailpit (perfil desarrollo).
+    r = dc("up", "-d", "--build", "--wait", "postgres", "redis", "api", "caddy", "cartero")
+    p(f"up -d --build --wait postgres redis api caddy cartero -> codigo {r.rc}")
     if r.rc != 0:
-        p(r.todo.strip()[-2000:])
+        p(f"   {r.todo.strip()[-2000:]!r}")
         raise Parada("no arranca el proyecto")
     registro = "\n".join(lineas_log("api"))
     pasa(TEXTO_VERIFICADO in registro and TEXTO_BLOQUEADO not in registro, "a) la API arranca verificada")
     pasa(TEXTO_LIMITES_PRUEBA in registro, f"a) las secciones funcionales usan los limites de prueba ({TEXTO_LIMITES_PRUEBA!r})")
     IMAGEN_API = json.loads(ejecutar(["docker", "inspect", contenedor("api")]).out)[0]["Config"]["Image"]
+    # S1: un solo montaje en ese destino, con origen en el directorio temporal
+    # de esta ejecución (su nombre es aleatorio) y de solo lectura. La ruta va
+    # en la línea sangrada, no en la etiqueta.
+    montaje = montaje_ca_cartero()
+    p(f"   montaje del cartero en {MONTAJE_CA_CARTERO}: {montaje!r}")
+    origen = f"{TEMPORAL.name}/ca_cartero/correo_ca.pem"
+    pasa(len(montaje) == 1 and montaje[0][0].replace("\\", "/").endswith(origen) and montaje[0][1] is False,
+         "a) cartero: /usr/lib/ssl/cert.pem es la CA de la bateria, de solo lectura")
     for etiqueta, nombre in (("A", "Empresa Alfa S.L."), ("B", "Empresa Beta S.L.")):
         r = gestion("alta-empresa", "--nombre", nombre, "--zona", "Europe/Madrid")
         m = PATRON_ALTA.search(r.out)
         if r.rc != 0 or not m:
-            raise Parada(f"alta-empresa {etiqueta} fallo: {r.todo.strip()[-300:]!r}")
+            # Motivo y código de salida, nunca la salida de la orden: la PARADA la
+            # publica el filtro del CI (mismo patrón que tests/funcionales/lanzar.py:453-458).
+            # La salida va antes, en una línea sangrada que el filtro no publica.
+            p(f"   {r.todo.strip()[-300:]!r}")
+            raise Parada(f"alta-empresa {etiqueta} fallo (codigo {r.rc})")
         EMPRESAS[etiqueta] = (m.group(1), m.group(2))
     r = dc("exec", "-T", "api", "python", "-c", CRIPTO_DENTRO)
     try:
         res = json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        raise Parada(f"no se pudo ejecutar la prueba de cripto dentro de la API: {r.err.strip()[-400:]!r}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        raise Parada("no se pudo ejecutar la prueba de cripto dentro de la API") from None
     pasa(res["rfc6238"] == {str(t): c for t, c in RFC6238_VECTORES.items()},
          "a) cripto.codigo_totp coincide con los 6 vectores de RFC 6238 (apendice B)")
     pasa(all(totp(RFC6238_SECRETO, t // 30, 8) == c for t, c in RFC6238_VECTORES.items()),
@@ -1075,7 +1307,10 @@ def seccion_b():
     m1 = PATRON_INVITACION_GESTION.search(r1.out)
     pasa(r1.rc == 0 and m1 is not None, f"b) alta-admin emite la invitacion del primer admin (codigo {r1.rc})")
     if not m1:
-        raise Parada(f"alta-admin no devolvio la invitacion: {r1.todo.strip()[-300:]!r}")
+        # Motivo y código de salida, nunca la salida de la orden: la PARADA la
+        # publica el filtro del CI y esa salida lleva el token de la invitación
+        # (mismo patrón que tests/funcionales/lanzar.py:453-458).
+        raise Parada(f"alta-admin no devolvio la invitacion (codigo {r1.rc})")
     pasa(TEXTO_SEGUNDO_ADMIN in r1.out, "b) alta-admin recomienda un segundo admin al emitir la invitacion")
     # Repetirlo antes de activar sustituye la invitación: la anterior deja de valer.
     r2 = gestion("alta-admin", "--identificador", EMPRESAS["A"][1], "--email", admin.email)
@@ -1095,11 +1330,13 @@ def seccion_b():
     CUENTAS["admin_a"] = admin
     filas_antes = valor("select count(*) from canal.invitacion_personal;")
     r3 = gestion("alta-admin", "--identificador", EMPRESAS["A"][1], "--email", "intruso@alfa.test")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r3.todo.strip()[-300:]!r}")
     negativo("b) con un admin activado, alta-admin se niega, sale con 1 y no crea nada",
              r3.rc == 1 and TEXTO_YA_HAY_ADMIN in r3.err
              and valor("select count(*) from canal.invitacion_personal;") == filas_antes
              and valor("select count(*) from canal.usuario_personal where email = 'intruso@alfa.test';") == "0",
-             r1.rc == 0, f"salida: {r3.todo.strip()[-300:]!r}")
+             r1.rc == 0, "salida")
     filas = valor(f"select actor || '|' || accion || '|' || objeto_id from canal.registro_auditoria "
                   f"where empresa_id = '{EMPRESAS['A'][0]}' and actor = 'plataforma' order by secuencia;").split()
     pasa(filas == [f"plataforma|invitacion_admin_plataforma|{admin.usuario_id}"] * 2,
@@ -1159,7 +1396,12 @@ def seccion_c():
          "c) activar devuelve 200 con el secreto TOTP (160 bits en base32) y su URI")
     uri = (f"otpauth://totp/Canario:instructor@alfa.test?secret={instr.secreto}&issuer=Canario"
            f"&algorithm=SHA1&digits=6&period=30")
-    pasa(datos.get("uri_totp") == uri, f"c) la URI otpauth es la literal esperada ({datos.get('uri_totp')!r})")
+    # La URI lleva el secreto TOTP de la cuenta de prueba y el filtro del CI
+    # publica las líneas PASA: la línea solo dice su longitud. El oráculo no
+    # cambia, sigue comparando la URI entera.
+    recibida = datos.get("uri_totp")
+    forma = f"<secreto, {len(recibida)} caracteres>" if isinstance(recibida, str) else type(recibida).__name__
+    pasa(recibida == uri, f"c) la URI otpauth es la literal esperada ({forma})")
     pendiente = valor(f"select totp_activo || '|' || (hash_contrasena is null) from canal.usuario_personal "
                       f"where id = '{instr.usuario_id}';")
     # Un booleano concatenado con texto sale como true/false (no t/f).
@@ -1272,6 +1514,11 @@ def seccion_d():
     # real. Control de sensibilidad: un 422 (sin Argon2) se distingue.
     tiempos = cuenta_tiempos(token_admin)
     muestras = {"inexistente": [], "erronea": [], "en_espera": [], "sin_hash": []}
+    # Diagnóstico de C2a (condición B de QA), que no decide nada: los ms de
+    # cada bloque intercalado (los 3 de una misma vuelta e índice), para las
+    # diferencias pareadas. Se leen de las mismas respuestas; muestras no
+    # cambia.
+    bloques = []
     for _ in range(10):
         poner_sin_confianza(tiempos, 0)
         tanda = []
@@ -1283,6 +1530,9 @@ def seccion_d():
         for i, nombre in enumerate(["inexistente", "erronea", "sin_hash"] * 4):
             if "ms" in res[i]:
                 muestras[nombre].append(res[i]["ms"])
+        for b in range(4):
+            bloques.append({nombre: x["ms"] for nombre, x in zip(("inexistente", "erronea", "sin_hash"),
+                                                                res[b * 3:(b + 1) * 3]) if "ms" in x})
     poner_sin_confianza(tiempos, 10, "now() + interval '1 hour'")
     tanda = []
     for _ in range(40):
@@ -1290,9 +1540,36 @@ def seccion_d():
     res = http(tanda)
     en_espera_inexistente = [x["ms"] for x in res[0::2] if "ms" in x]
     muestras["en_espera"] = [x["ms"] for x in res[1::2] if "ms" in x]
+    # Los pares de la cuenta en espera: cada uno, del mismo par intercalado.
+    bloques_espera = [{nombre: x["ms"] for nombre, x in zip(("inexistente_2", "en_espera"), res[b * 2:(b + 1) * 2])
+                       if "ms" in x} for b in range(40)]
     mediana = {k: statistics.median(v) for k, v in muestras.items() if v}
     mediana["inexistente_2"] = statistics.median(en_espera_inexistente)
     p("   medianas en ms: " + ", ".join(f"{k}={v:.1f}" for k, v in mediana.items()))
+    # MEDIDA (plan v3.1, §3.1, C2a). Diagnóstico: ningún oráculo de abajo lo
+    # lee. Por camino, la mediana, el rango intercuartílico y n; después, las
+    # diferencias de medianas que comparan los oráculos, con su signo: la del
+    # control (inexistente - sin_hash, que tiene que llegar a 8 ms) y las dos
+    # que tienen que quedar por debajo de 3 ms en valor absoluto. Por último,
+    # las mismas tres comparaciones pareadas por bloque, con mediana, rango, n
+    # y el intervalo de la mediana al 95 % (condición B de QA). Datos para
+    # sellar los márgenes de §3.7. Nombres y claves literales: verificar_ci.py
+    # los comprueba por AST.
+    publicar_medida("personal_d_inexistente", resumen_muestras(muestras["inexistente"]))
+    publicar_medida("personal_d_erronea", resumen_muestras(muestras["erronea"]))
+    publicar_medida("personal_d_en_espera", resumen_muestras(muestras["en_espera"]))
+    publicar_medida("personal_d_sin_hash", resumen_muestras(muestras["sin_hash"]))
+    publicar_medida("personal_d_inexistente_2", resumen_muestras(en_espera_inexistente))
+    publicar_medida("personal_d_diferencias", {
+        "inexistente_sin_hash": diferencia(mediana, "inexistente", "sin_hash"),
+        "inexistente_erronea": diferencia(mediana, "inexistente", "erronea"),
+        "inexistente_2_en_espera": diferencia(mediana, "inexistente_2", "en_espera")})
+    publicar_medida("personal_d_par_inexistente_erronea",
+                    resumen_pareado(pareadas(bloques, "inexistente", "erronea")))
+    publicar_medida("personal_d_par_inexistente_sin_hash",
+                    resumen_pareado(pareadas(bloques, "inexistente", "sin_hash")))
+    publicar_medida("personal_d_par_inexistente_2_en_espera",
+                    resumen_pareado(pareadas(bloques_espera, "inexistente_2", "en_espera")))
     control = mediana["inexistente"] - mediana["sin_hash"] >= 8
     negativo("d) tiempos: email inexistente y contrasena erronea de una cuenta real difieren menos de 3 ms",
              abs(mediana["inexistente"] - mediana["erronea"]) < 3, control,
@@ -1784,7 +2061,10 @@ def seccion_j():
     for nombre, (ok, detalle) in rechazos.items():
         negativo(f"j) reinvitar-admin con {nombre} sale con 1, lo explica y no cambia nada", ok, control, detalle)
     if not m:
-        raise Parada(f"reinvitar-admin no devolvio la invitacion: {r.todo.strip()[-300:]!r}")
+        # Motivo y código de salida, nunca la salida de la orden: la PARADA la
+        # publica el filtro del CI y esa salida lleva el token de la invitación
+        # (mismo patrón que tests/funcionales/lanzar.py:453-458).
+        raise Parada(f"reinvitar-admin no devolvio la invitacion (codigo {r.rc})")
     tras = http([yo(token_b), pt("DELETE", f"/v1/personal/usuarios/{admin_b.usuario_id}/invitacion", token=token_b),
                  login(admin_b, codigo=codigo_libre(admin_b.secreto)[0])])
     negativo("j) en el acto: la sesion anterior da 401 (tampoco puede anular la recuperacion) "
@@ -1887,7 +2167,9 @@ def preparar(peticion, nombre):
     PARADA (no es un resultado, y seguir daría una cascada de FALLA)."""
     r = una(peticion)
     if r.get("estado") not in (200, 201, 204):
-        raise Parada(f"preparacion fallida ({nombre}): {r.get('estado')} {r.get('cuerpo', b'')[:200]!r}")
+        # El cuerpo va en una línea sangrada: la PARADA la publica el filtro (K5a).
+        p(f"   {r.get('cuerpo', b'')[:200]!r}")
+        raise Parada(f"preparacion fallida ({nombre}): {r.get('estado')}")
     return r
 
 
@@ -2072,7 +2354,9 @@ def seccion_k():
     try:
         b = json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        raise Parada(f"no se pudo ejecutar la prueba de bloqueos dentro de la API: {r.err.strip()[-400:]!r}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        raise Parada("no se pudo ejecutar la prueba de bloqueos dentro de la API") from None
     control_den = b["escritura_propia"] == [1, False] and b["lectura_propia"] == [1, False]
     pasa(control_den, f"k3) control: con la asignacion, la escritura y la lectura bloquean la denuncia ({b})")
     negativo("k3) sin la asignacion, ni la escritura ni la lectura bloquean la denuncia (cero filas y libre)",
@@ -2423,7 +2707,9 @@ def seccion_k_no_veraz():
     esperado = [f"suprimidas: empresa_id={EMPRESAS['A'][0]} articulo=art32_3 denuncias=5", "total suprimidas: 5",
                 "solicitudes de registro podadas: 0"]
     control_sup = r.rc == 0 and r.out.strip().splitlines() == esperado
-    pasa(control_sup, f"k10f) gestion suprimir-caducadas suprime las 5 por art32_3 y sale con 0 ({r.out.strip()!r})")
+    # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+    p(f"   {r.out.strip()!r}")
+    pasa(control_sup, "k10f) gestion suprimir-caducadas suprime las 5 por art32_3 y sale con 0")
     restos = valor(f"select (select count(*) from canal.denuncia where id in ({lista_sql})) || '|' || "
                    f"(select count(*) from canal.mensaje where denuncia_id in ({lista_sql})) || '|' || "
                    f"(select count(*) from canal.busqueda_seguimiento where denuncia_id in ({lista_sql})) || '|' || "
@@ -3059,7 +3345,9 @@ def seccion_l():
     try:
         res = json.loads(r.out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        raise Parada(f"no se pudo ejecutar la prueba de gestion: {r.err.strip()[-400:]!r}") from None
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-400:]!r}")
+        raise Parada("no se pudo ejecutar la prueba de gestion") from None
     # Control: las transacciones de escritura de las mismas órdenes dan otro
     # modo, así que la consulta distingue uno de otro. Y las dos órdenes
     # llegaron hasta su final esperado sin escribir nada.
@@ -3073,13 +3361,874 @@ def seccion_l():
              res.get("resolver") == [MODO_SOLO_LECTURA], control, f"{res.get('resolver')}")
 
 
+# n) del mamparo por hechos (plan diez v3.3, §4; v3.4, §4; v3.5, §1; v3.6,
+# §2 y §3). El orden del grupo ya no depende de dos relojes (una hora común
+# y unos retrasos fijos del cliente): cada tanda sale cuando se ha visto un
+# hecho, y el orden se comprueba después con las marcas reales del cliente.
+# Sesiones de la API: el rol y el application_name con los que conecta
+# (app/bd.py), escritos aquí como literales y no importados.
+FILTRO_SESIONES_API = "a.usename = 'aplicacion' and a.application_name = 'canario-api'"
+# Literales sellados (verificar_ci.py los compara con los suyos, escritos a
+# mano). PLAZO_HECHO_1_MS acota pre (lo que tarda un ocupante desde el turno
+# hasta esperar su fila) y queda por debajo de los 2000 ms en que 1 y 2
+# sueltan el turno. VENTANA_34_REL_MS es el techo de 3 y 4 medido desde el 503
+# de 1 y 2 (v3.4, §4.3): el mismo literal que la ventana de 1 y 2 y de las
+# pruebas, y supone que pre de 3 y 4 no pasa de unos 500 ms. SUELO_34_MS: dos
+# lock_timeout seguidos desde el primer envío. PLAZO_VIGILANCIA_MS cubre
+# desde antes de la tanda 1 hasta el 503 de 3 y 4 (unos 4700 ms con pre de
+# 350 ms) con holgura, y HUECO_MAXIMO_US es el hueco máximo entre dos muestras
+# de la vigilancia: con más, el vigilante pudo no ver un pico.
+PLAZO_HECHO_1_MS = 500
+PLAZO_HECHO_34_MS = 500
+VENTANA_34_REL_MS = 2500
+SUELO_34_MS = 4000
+PLAZO_VIGILANCIA_MS = 7000
+HUECO_MAXIMO_US = 50000
+# Orden del grupo (v3.3, §4.2): 3 y 4 salen RETRASO_34_S después del hecho 1
+# (reloj del orquestador) y las pruebas INTERVALO_PRUEBAS_S después de que
+# acabe el envío de 3 y 4 (reloj del cliente). Los márgenes de los tres
+# hechos del orden y el plazo de turno del producto (ESPERA_HASH de
+# app/personal.py, 2 s, escrito aquí a mano) los usa clasificar_orden_n.
+RETRASO_34_S = 0.5
+INTERVALO_PRUEBAS_S = 0.5
+M_ORDEN_MS = 100
+M_TARDIO_MS = 100
+M_TEMPRANO_MS = 100
+ESPERA_TURNO_MS = 2000
+# Lo que se espera, en el reloj del orquestador, a que la tubería entregue
+# algo más allá del plazo del propio hecho; el arranque del cliente; y las
+# respuestas del grupo (3 y 4 responden hacia los 4,7 s).
+PLAZO_TUBERIA_S = 5
+PLAZO_ARRANQUE_S = 60
+PLAZO_GRUPO_S = 15
+# Condiciones de los hechos, sobre $1 (las sesiones de la API que esperan un
+# bloqueo no concedido, de pg_temp.esperas) y $2 (un query_start en µs). La
+# del hecho 1 es más débil que su oráculo a propósito (cualquier tipo de
+# bloqueo, no solo transactionid): si fueran iguales, el oráculo se
+# comprobaría a sí mismo. El detector se dispara con 2 sesiones, no con 1:
+# con 1 todavía no hay ninguna en tuple. "3 y 4 con turno" exige un
+# query_start posterior al de las sesiones del hecho 1, porque las conexiones
+# del pool se reutilizan y el pid no distingue a 3 y 4 de 1 y 2.
+CONDICION_HECHO_1 = "json_array_length($1) >= 2"
+CONDICION_DETECTOR = "json_array_length($1) >= 2"
+CONDICION_HECHO_34 = ("(select count(*) from json_array_elements($1) s "
+                      "where (s->>'tx')::boolean and (s->>'qs')::bigint > $2) = 2")
+# Funciones de n) en el esquema temporal de cada sesión de psql. esperas()
+# lista las sesiones de la API con algún bloqueo no concedido y, de cada una,
+# si espera un transactionid o una tupla y los ctid de sus bloqueos de tupla
+# concedidos en canal.usuario_personal de esta base (v3.6, §2): quien espera
+# la transacción que retiene una fila tiene concedida la tupla de esa fila.
+# pg_stat_clear_snapshot en cada vuelta: pg_stat_activity se lee una vez por
+# transacción y se guarda hasta su final, así que sin él todo el bucle vería
+# la primera foto (query_start incluido). Los resultados salen por RAISE
+# NOTICE: el servidor los manda en el acto y psql los escribe en su salida de
+# error, sin el búfer de la salida estándar.
+SQL_FUNCIONES_N = f"""
+create function pg_temp.esperas() returns json language sql as $f$
+  select coalesce(json_agg(json_build_object('pid', e.pid, 'qs', e.qs, 'tx', e.tx, 'tupla', e.tupla,
+                                             'tuplas', e.tuplas)), '[]'::json)
+  from (select a.pid, (extract(epoch from a.query_start) * 1000000)::bigint as qs,
+               bool_or(l.locktype = 'transactionid' and not l.granted) as tx,
+               bool_or(l.locktype = 'tuple' and not l.granted) as tupla,
+               coalesce(array_agg('(' || l.page || ',' || l.tuple || ')') filter (
+                   where l.locktype = 'tuple' and l.granted and l.relation = 'canal.usuario_personal'::regclass
+                   and l.database = (select oid from pg_database where datname = current_database())),
+                 '{{}}') as tuplas
+        from pg_locks l join pg_stat_activity a on a.pid = l.pid
+        where {FILTRO_SESIONES_API}
+        group by a.pid, a.query_start
+        having bool_or(not l.granted)) e
+$f$;
+create function pg_temp.esperar_hecho(condicion text, plazo_ms int, desde bigint) returns void
+language plpgsql as $f$
+declare
+  inicio timestamptz := clock_timestamp();
+  foto json;
+  cumple boolean;
+begin
+  loop
+    perform pg_stat_clear_snapshot();
+    foto := pg_temp.esperas();
+    execute 'select ' || condicion into cumple using foto, desde;
+    if cumple or clock_timestamp() - inicio >= plazo_ms * interval '1 millisecond' then
+      raise notice 'canario_n hecho %', json_build_object('ok', coalesce(cumple, false),
+        'ms', round((extract(epoch from clock_timestamp() - inicio) * 1000)::numeric, 1), 'sesiones', foto);
+      return;
+    end if;
+    perform pg_sleep(0.01);
+  end loop;
+end
+$f$;
+create function pg_temp.vigilar_cola(plazo_ms int) returns void language plpgsql as $f$
+declare
+  inicio timestamptz := clock_timestamp();
+  muestras json[] := '{{}}';
+begin
+  raise notice 'canario_n vigilancia iniciada';
+  while clock_timestamp() - inicio < plazo_ms * interval '1 millisecond' loop
+    perform pg_stat_clear_snapshot();
+    muestras := muestras || json_build_object('t', (extract(epoch from clock_timestamp()) * 1000000)::bigint,
+                                              'e', pg_temp.esperas());
+    perform pg_sleep(0.01);
+  end loop;
+  raise notice 'canario_n vigilancia %', array_to_json(muestras);
+end
+$f$;
+do $f$ begin raise notice 'canario_n lista'; end $f$;
+"""
+# Cliente HTTP persistente de n) (v3.2, §4.2): arrancar un docker run en cada
+# tanda costaría cerca de 1 s. Lee las tandas en la primera línea y después
+# órdenes: "tanda <n>" lanza la tanda a la vez, "tanda <n> <previa>
+# <intervalo>" la lanza intervalo segundos después de que acabe el envío de
+# la previa (reloj del cliente), y cualquier otra cosa termina. Cada
+# respuesta sale en su línea en cuanto llega, con sus marcas monotonic en ms:
+# inicio del envío, fin del sendall y respuesta.
+CLIENTE_N = r'''
+import base64, http.client, json, sys, threading, time
+
+cerrojo = threading.Lock()
+
+
+def emitir(objeto):
+    with cerrojo:
+        sys.stdout.write(json.dumps(objeto) + "\n")
+        sys.stdout.flush()
+
+
+def una(tanda, indice, pt, enviada, marcas):
+    conexion = None
+    try:
+        conexion = http.client.HTTPConnection(pt["host"], pt["puerto"], timeout=30)
+        conexion.connect()
+        cuerpo = base64.b64decode(pt["cuerpo"]) if pt.get("cuerpo") is not None else None
+        marcas["inicio"] = time.monotonic() * 1000
+        conexion.request(pt["metodo"], pt["ruta"], body=cuerpo, headers=pt.get("cabeceras", {}))
+        marcas["fin_envio"] = time.monotonic() * 1000
+        enviada.set()
+        respuesta = conexion.getresponse()
+        datos = respuesta.read()
+        marcas["respuesta"] = time.monotonic() * 1000
+        emitir({"tanda": tanda, "indice": indice, "estado": respuesta.status,
+                "cuerpo": base64.b64encode(datos).decode("ascii"),
+                "cabeceras": {k.lower(): v for k, v in respuesta.getheaders()},
+                "ms": marcas["respuesta"] - marcas["inicio"], **marcas})
+    except Exception as error:
+        # Solo el tipo: el mensaje de algunas excepciones de http.client
+        # puede llevar parte de la respuesta.
+        emitir({"tanda": tanda, "indice": indice, "error": type(error).__name__, **marcas})
+    finally:
+        enviada.set()
+        if conexion is not None:
+            conexion.close()
+
+
+tandas = json.loads(sys.stdin.readline())
+lanzadas, hilos = {}, []
+emitir({"listo": True})
+while True:
+    partes = sys.stdin.readline().split()
+    if len(partes) < 2 or partes[0] != "tanda":
+        break
+    if len(partes) == 4:
+        previas = lanzadas.get(partes[2], [])
+        for evento, _ in previas:
+            evento.wait(30)
+        fines = [marcas.get("fin_envio") for _, marcas in previas]
+        if previas and None not in fines:
+            time.sleep(max(0.0, (max(fines) / 1000 + float(partes[3])) - time.monotonic()))
+    lanzadas[partes[1]] = []
+    for indice, pt in enumerate(tandas[partes[1]]):
+        evento, marcas = threading.Event(), {}
+        lanzadas[partes[1]].append((evento, marcas))
+        hilo = threading.Thread(target=una, args=(partes[1], indice, pt, evento, marcas))
+        hilo.start()
+        hilos.append(hilo)
+for hilo in hilos:
+    hilo.join()
+emitir({"fin": True})
+'''
+
+
+class Proceso:
+    """Un proceso persistente con sus tres tuberías capturadas: se le
+    escriben órdenes por la entrada y dos hilos leen su salida y su salida de
+    error línea a línea, cada línea con su hora en el reloj del orquestador
+    (time.monotonic de esta batería). Nada suyo llega al log sin pasar por
+    p()."""
+
+    def __init__(self, args):
+        self.proceso = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE)
+        self.lineas = {"salida": [], "error": []}
+        self.aviso = threading.Condition()
+        self.hilos = [threading.Thread(target=self._leer, args=("salida", self.proceso.stdout), daemon=True),
+                      threading.Thread(target=self._leer, args=("error", self.proceso.stderr), daemon=True)]
+        for hilo in self.hilos:
+            hilo.start()
+
+    def _leer(self, nombre, tubo):
+        for crudo in iter(tubo.readline, b""):
+            with self.aviso:
+                self.lineas[nombre].append((time.monotonic(), crudo.decode("utf-8", "replace").rstrip("\r\n")))
+                self.aviso.notify_all()
+        # None marca el cierre de la tubería: quien espera deja de esperar.
+        with self.aviso:
+            self.lineas[nombre].append((time.monotonic(), None))
+            self.aviso.notify_all()
+
+    def cuantas(self, nombre):
+        with self.aviso:
+            return len(self.lineas[nombre])
+
+    def orden(self, texto, hasta=None):
+        """Escribe una línea, si hace falta después de esperar a la hora
+        hasta del reloj del orquestador. Devuelve la hora a la que la
+        escribió, o None si el proceso ya no la acepta."""
+        if hasta is not None:
+            time.sleep(max(0.0, hasta - time.monotonic()))
+        try:
+            self.proceso.stdin.write((texto + "\n").encode("utf-8"))
+            self.proceso.stdin.flush()
+        except OSError:
+            return None
+        return time.monotonic()
+
+    def esperar(self, nombre, desde, condicion, plazo_s):
+        """La primera línea de nombre, desde el índice desde, que cumple
+        condicion: (hora, texto), o None si vence el plazo o se cierra la
+        tubería."""
+        limite = time.monotonic() + plazo_s
+        with self.aviso:
+            while True:
+                lineas = self.lineas[nombre]
+                for hora, texto in lineas[desde:]:
+                    if texto is None:
+                        return None
+                    if condicion(texto):
+                        return hora, texto
+                desde = len(lineas)
+                restante = limite - time.monotonic()
+                if restante <= 0:
+                    return None
+                self.aviso.wait(restante)
+
+    def cerrar(self):
+        try:
+            self.proceso.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.proceso.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            self.proceso.kill()
+            self.proceso.wait()
+        for hilo in self.hilos:
+            hilo.join(timeout=5)
+
+    def ultimas(self, nombre, cuantas=3):
+        """Las últimas líneas de nombre, para un diagnóstico sangrado."""
+        with self.aviso:
+            return [texto for _, texto in self.lineas[nombre][-cuantas:] if texto is not None]
+
+
+def abrir_psql():
+    """Una sesión persistente de psql como superusuario por el socket del
+    contenedor de postgres (como sup()), con las funciones de n) creadas en
+    su esquema temporal. Corre dentro del contenedor de postgres y no usa el
+    pool de la API: el sondeo no compite por las conexiones que mide.
+    Devuelve (sesión, lista)."""
+    sesion = Proceso([*BASE, "exec", "-T", "postgres", "psql", "-U", "postgres", "-d", "canario", "-X", "-q", "-A",
+                      "-t", "-v", "ON_ERROR_STOP=1", "-f", "-"])
+    sesion.orden(SQL_FUNCIONES_N)
+    lista = sesion.esperar("error", 0, lambda texto: texto.endswith("canario_n lista"), PLAZO_ARRANQUE_S)
+    return sesion, lista is not None
+
+
+def esperar_hecho(sesion, condicion, plazo_ms, desde=0):
+    """pg_temp.esperar_hecho en la sesión de sondeo: espera, con pg_sleep de
+    10 ms y plazo_ms de plazo, a que se cumpla condicion. Devuelve ok, los ms
+    que tardó en PostgreSQL, las sesiones de la muestra, marca (la hora del
+    orquestador a la que llegó el resultado) y latencia_ms (lo que tardó la
+    tubería además de la espera), y enviado, la hora del orquestador a la
+    que se escribió la orden. Sin resultado, ok es False."""
+    indice = sesion.cuantas("error")
+    enviado = sesion.orden(f"select pg_temp.esperar_hecho($c${condicion}$c$, {int(plazo_ms)}, {int(desde)});")
+    llegada = sesion.esperar("error", indice, lambda texto: "canario_n hecho " in texto,
+                             plazo_ms / 1000 + PLAZO_TUBERIA_S)
+    sin_hecho = {"ok": False, "ms": None, "sesiones": [], "marca": time.monotonic(), "enviado": enviado,
+                 "latencia_ms": None}
+    if enviado is None or llegada is None:
+        return sin_hecho
+    marca, texto = llegada
+    try:
+        hecho = json.loads(texto.split("canario_n hecho ", 1)[1])
+    except ValueError:
+        return {**sin_hecho, "marca": marca}
+    ms = hecho.get("ms")
+    if not isinstance(ms, (int, float)):
+        return {**sin_hecho, "marca": marca}
+    return {"ok": hecho.get("ok") is True, "ms": ms, "sesiones": hecho.get("sesiones") or [], "marca": marca,
+            "enviado": enviado, "latencia_ms": (marca - enviado) * 1000 - ms}
+
+
+def vigilar(sesion, plazo_ms):
+    """Lanza pg_temp.vigilar_cola en la sesión de vigilancia (una segunda
+    sesión, solo para vigilar: con la del sondeo habría huecos sin mirar) y
+    espera su nota de inicio. Devuelve (índice desde el que buscar el
+    resultado, hora de la nota o None)."""
+    indice = sesion.cuantas("error")
+    sesion.orden(f"select pg_temp.vigilar_cola({int(plazo_ms)});")
+    nota = sesion.esperar("error", indice, lambda texto: texto.endswith("canario_n vigilancia iniciada"),
+                          PLAZO_TUBERIA_S)
+    return indice, (nota[0] if nota else None)
+
+
+def resultado_vigilancia(sesion, indice, plazo_s):
+    """El resultado de vigilar_cola: (hora a la que llegó, muestras), o
+    (None, []) si no llegó o no se puede leer."""
+    llegada = sesion.esperar("error", indice, lambda texto: "canario_n vigilancia [" in texto, plazo_s)
+    if llegada is None:
+        return None, []
+    try:
+        muestras = json.loads(llegada[1].split("canario_n vigilancia ", 1)[1])
+    except ValueError:
+        return None, []
+    return llegada[0], muestras if isinstance(muestras, list) else []
+
+
+def abrir_cliente_n(tandas):
+    """El cliente de n), persistente, con las tandas ya cargadas. Devuelve
+    (cliente, listo)."""
+    cliente = Proceso(["docker", "run", "--rm", "-i", "--network", f"{PROYECTO}_app", "--read-only", "--cap-drop",
+                       "ALL", "--security-opt", "no-new-privileges:true", "--entrypoint", "python", IMAGEN_API, "-u",
+                       "-c", CLIENTE_N])
+    cliente.orden(json.dumps(tandas))
+    listo = cliente.esperar("salida", 0, lambda texto: texto == '{"listo": true}', PLAZO_ARRANQUE_S)
+    return cliente, listo is not None
+
+
+def respuestas_n(cliente):
+    """Las respuestas que dio el cliente de n): {(tanda, índice): (hora del
+    orquestador a la que llegó, respuesta)}, con el cuerpo ya decodificado."""
+    respuestas = {}
+    with cliente.aviso:
+        lineas = list(cliente.lineas["salida"])
+    for hora, texto in lineas:
+        try:
+            respuesta = json.loads(texto) if texto else None
+        except ValueError:
+            continue
+        if not isinstance(respuesta, dict) or "tanda" not in respuesta:
+            continue
+        if "error" in respuesta:
+            # Diagnóstico, como en http(): el tipo de error de una petición
+            # sin respuesta.
+            p(f"  [cliente HTTP] {respuesta['error']} en la tanda {respuesta['tanda']}")
+        if "cuerpo" in respuesta:
+            respuesta["cuerpo"] = base64.b64decode(respuesta["cuerpo"])
+        respuestas[(respuesta["tanda"], respuesta["indice"])] = (hora, respuesta)
+    return respuestas
+
+
+def mapa_ctid(cuentas):
+    """{ctid: fila} de las filas de cuentas (fila 1 la primera), leído con un
+    select simple, sin for update: lo que vigilar_cola cruza con los
+    bloqueos de tupla. Se lee después de que la sesión que retiene las filas
+    las tenga, porque un update anterior (poner_sin_confianza) crea otra
+    versión de la fila y cambia su ctid.
+
+    En la misma consulta, cuántas de esas filas tienen como xmax el
+    backend_xid de la sesión k_bloqueo (control de retención, árbitro D2 =
+    A). Depende de la semántica de xmax con FOR UPDATE de un solo bloqueador
+    (README.tuplock de PostgreSQL): la fila guarda en xmax el xid de quien la
+    bloquea. Un multixact (otro bloqueador más) o cualquier fallo dan menos
+    de 4, y un backend_xid NULL (la sesión sin xid) da 0: SIN CONCLUSION en
+    quien use el recuento. Dos sesiones k_bloqueo hacen fallar la subconsulta
+    escalar y valor() para con PARADA, visible y NO OK. El mapa se devuelve
+    aunque el recuento no llegue a 4, para que el motivo se vea. Devuelve
+    (mapa, retenidas)."""
+    ids = ", ".join(f"'{c.usuario_id}'" for c in cuentas)
+    filas = valor("select u.id || '|' || u.ctid || '|' || count(*) filter (where u.xmax = (select a.backend_xid "
+                  "from pg_stat_activity a where a.application_name = 'k_bloqueo')) over () "
+                  f"from canal.usuario_personal u where u.id in ({ids});").splitlines()
+    numero = {c.usuario_id: i for i, c in enumerate(cuentas, start=1)}
+    partes = [fila.split("|") for fila in filas]
+    mapa = {ctid: numero[usuario] for usuario, ctid, _ in partes}
+    retenidas = int(partes[0][2]) if partes else 0
+    return mapa, retenidas
+
+
+def resta(a, b):
+    """a - b, o None si falta alguno (nunca un 0 que parecería un tiempo)."""
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a - b
+    return None
+
+
+def redondeo(valor_ms):
+    return None if valor_ms is None else round(valor_ms)
+
+
+# Copias literales de las de tests/security/ejecutar_ci.py, que las prueba su
+# autoprueba. verificar_ci.py exige que sean iguales por AST.
+def clasificar_orden_n(marcas, espera_ms, m_orden, m_tardio, m_temprano):
+    """El orden del grupo de n), comprobado en el reloj del cliente.
+    marcas tiene "ocupantes_12", "ocupantes_34" y "pruebas": por petición,
+    en ms, el inicio del envío, el fin del sendall y la respuesta. Tres
+    hechos, cada uno con su margen:
+    * orden: las pruebas salen después de que acabe el envío de 3 y 4, así
+      que hacen cola detrás de ellos;
+    * tardío: las pruebas acaban de enviarse antes de la primera respuesta
+      de 1 y 2, así que estaban en la cola antes de que se soltaran los
+      turnos;
+    * temprano: el plazo de turno de 3 y 4 (espera_ms desde su envío) no
+      vence antes de la última respuesta de 1 y 2, así que pueden heredar.
+    Devuelve (veredicto, márgenes en ms): "valido" si se cumplen los tres;
+    si no, o si falta una marca, "SIN CONCLUSION" (un orden roto es un
+    defecto del test, nunca un FALLA ni un PASA del producto)."""
+    try:
+        orden = (min(m["inicio"] for m in marcas["pruebas"])
+                 - max(m["fin_envio"] for m in marcas["ocupantes_34"]))
+        tardio = (min(m["respuesta"] for m in marcas["ocupantes_12"])
+                  - max(m["fin_envio"] for m in marcas["pruebas"]))
+        temprano = (min(m["inicio"] for m in marcas["ocupantes_34"]) + espera_ms
+                    - max(m["respuesta"] for m in marcas["ocupantes_12"]))
+    except (KeyError, TypeError, ValueError):
+        return "SIN CONCLUSION", {"orden": None, "tardio": None, "temprano": None}
+    margenes = {"orden": orden, "tardio": tardio, "temprano": temprano}
+    if orden < m_orden:
+        return "SIN CONCLUSION", margenes
+    if tardio < m_tardio:
+        return "SIN CONCLUSION", margenes
+    if temprano < m_temprano:
+        return "SIN CONCLUSION", margenes
+    return "valido", margenes
+
+
+def evaluar_vigilancia(muestras, mapa, mapa_final, cobertura, hueco_maximo_us):
+    """El oráculo "nunca más de 2 sesiones esperando" de n), con sus
+    precondiciones. muestras: las de vigilar_cola, cada una {"t": µs,
+    "e": sesiones de la API que esperan un bloqueo no concedido}, y cada
+    sesión con "tx" (espera un transactionid) y "tuplas" (los ctid de sus
+    bloqueos de tupla concedidos en canal.usuario_personal). mapa: {ctid:
+    fila}, con las filas 1 a 4 de los ocupantes, leído tras retenerlas;
+    mapa_final, el mismo leído al acabar. cobertura: los hechos del reloj del
+    orquestador y la retención de las 4 filas (la nota de inicio antes de
+    enviar 3 y 4, sus respuestas antes del resultado y las 4 filas con el
+    xmax de la sesión que retiene).
+
+    Primero el oráculo: FALLA si alguna muestra bien formada tiene 3 o más
+    sesiones esperando (el mamparo deja pasar a más de 2). Ver 3 a la vez ya
+    es la prueba, así que las precondiciones solo frenan un PASA, nunca una
+    FALLA.
+
+    Una fila se ve cuando una sesión espera el transactionid con su tupla
+    concedida (el mismo pid). La frontera de las fases es la última muestra
+    con la fila 1 o la 2 vista: antes esperan 1 y 2, después 3 y 4.
+
+    SIN CONCLUSION (el vigilante no vio lo que tenía que ver): una muestra
+    sin su lista de sesiones o sin su hora, mapa cambiado, cobertura
+    incompleta, hueco entre muestras de hueco_maximo_us o más, una sesión
+    con más de una tupla o con una fuera del mapa, menos de 4 filas vistas,
+    o una fase con menos de 2 sesiones. Si no, PASA. Devuelve (veredicto,
+    datos)."""
+    datos = {"maximo": None, "muestras": len(muestras), "hueco_us": None, "filas": None, "fase_antes": None,
+             "fase_despues": None, "motivo": ""}
+    sesiones_por_muestra = [m.get("e") if isinstance(m, dict) and isinstance(m.get("e"), list) else None
+                            for m in muestras]
+    recuentos = [len(sesiones) for sesiones in sesiones_por_muestra if sesiones is not None]
+    datos["maximo"] = max(recuentos, default=None)
+    if datos["maximo"] is not None and datos["maximo"] >= 3:
+        return "FALLA", datos
+    if None in sesiones_por_muestra or any(not isinstance(m.get("t"), int) for m in muestras):
+        return "SIN CONCLUSION", {**datos, "motivo": "muestra mal formada"}
+    if mapa_final != mapa:
+        return "SIN CONCLUSION", {**datos, "motivo": "ctid distinto al final"}
+    if len(mapa) != 4 or sorted(mapa.values()) != [1, 2, 3, 4] or not cobertura or not all(cobertura):
+        return "SIN CONCLUSION", {**datos, "motivo": "mapa o cobertura"}
+    if len(muestras) < 2:
+        return "SIN CONCLUSION", {**datos, "motivo": "sin muestras"}
+    tiempos = [muestra["t"] for muestra in muestras]
+    datos["hueco_us"] = max(b - a for a, b in itertools.pairwise(tiempos))
+    if datos["hueco_us"] >= hueco_maximo_us:
+        return "SIN CONCLUSION", {**datos, "motivo": "hueco"}
+    vistas_por_muestra = []
+    for sesiones in sesiones_por_muestra:
+        vistas = set()
+        for sesion in sesiones:
+            tuplas = sesion.get("tuplas") if isinstance(sesion, dict) else None
+            if not isinstance(tuplas, list):
+                return "SIN CONCLUSION", {**datos, "motivo": "muestra mal formada"}
+            if len(tuplas) > 1 or any(t not in mapa for t in tuplas):
+                return "SIN CONCLUSION", {**datos, "motivo": "tupla fuera del mapa o mas de una por sesion"}
+            if tuplas and sesion.get("tx") is True:
+                vistas.add(mapa.get(tuplas[0]))
+        vistas_por_muestra.append(vistas)
+    datos["filas"] = len(set().union(*vistas_por_muestra))
+    if datos["filas"] < 4:
+        return "SIN CONCLUSION", {**datos, "motivo": "filas"}
+    frontera = max(i for i, vistas in enumerate(vistas_por_muestra) if vistas & {1, 2})
+    datos["fase_antes"] = max(recuentos[:frontera + 1])
+    datos["fase_despues"] = max(recuentos[frontera + 1:], default=0)
+    if min(datos["fase_antes"], datos["fase_despues"]) < 2:
+        return "SIN CONCLUSION", {**datos, "motivo": "fase"}
+    return "PASA", datos
+
+
+def seccion_n():
+    """Mamparo global del login (app/personal.py, en_mamparo). Los 2 turnos
+    se ocupan con logins de 4 cuentas propias de la sección, cada ocupante
+    con la suya, y una sola sesión retiene las 4 filas (un único for update):
+    la reserva de cada ocupante espera el lock_timeout de 2 s (app/bd.py) con
+    el turno tomado, y dan el 503 de SATURACION.
+
+    Por qué una fila por ocupante: si comparten una, el segundo hace cola
+    detrás del primero en el bloqueo de la tupla y, cuando el primero agota
+    su lock_timeout, hereda la tupla y empieza otro lock_timeout de 2 s sobre
+    la transacción que la retiene. Su 503 llega a los 2 o a los 4 s según
+    quién gane la carrera (D1 del 10/12/2026, plan-falla-n-v3.md), y n)
+    mediría esa carrera y no el mamparo. Las 4 cuentas cumplen el WHERE de la
+    reserva sin confianza (activa, con TOTP, intentos por debajo del tope y
+    sin espera vigente, cada una con su email): si una no lo cumpliera, su
+    update no esperaría el bloqueo y n) mediría otra cosa.
+
+    El orden lo fijan hechos, no relojes (plan diez v3.3, §4.2): el cliente
+    es un proceso persistente que recibe órdenes y dos sesiones de psql en el
+    contenedor de postgres miran pg_locks (una sondea los hechos y otra
+    vigila la cola sin huecos).
+    * Tanda 1: los ocupantes 1 y 2 toman los 2 turnos. Hecho 1: el sondeo ve
+      2 sesiones de la API esperando un bloqueo en menos de 500 ms.
+    * Tanda 2: los ocupantes 3 y 4, 0,5 s después del hecho 1, esperan turno
+      y lo heredan cuando 1 y 2 lo sueltan tras su lock_timeout.
+    * Tanda 3: las 4 pruebas, 0,5 s después de que acabe el envío de 3 y 4,
+      esperan turno detrás de ellos y agotan sus 2 s sin él (503 entre 2,0 y
+      2,5 s). Ninguna usa una fila retenida, así que su 503 solo puede ser el
+      de la admisión.
+    El orden se comprueba después en el reloj del cliente (clasificar_orden_n:
+    orden, lado tardío y lado temprano, con 100 ms de margen); si no se
+    cumple, las líneas que dependen de él son SIN CONCLUSION, nunca PASA ni
+    FALLA. La vigilancia (evaluar_vigilancia) exige que nunca haya más de 2
+    sesiones de la API esperando: con el mamparo roto, 3 y 4 irían directos
+    a sus filas y serían 4 (FALLA). Las pruebas ya no dependen de la cola del
+    mamparo: con el mamparo roto y el orden válido entrarían en personal y
+    darían 401, así que su oráculo da FALLA y no SIN CONCLUSION.
+
+    Control del recuento de pg_locks: un detector con 2 logins contra UNA
+    fila retenida, disparado con 2 sesiones esperando, tiene que ver 1 sesión
+    de la API en tuple no concedido; si no la ve, n) es SIN CONCLUSION."""
+    p("=== n) mamparo global del login: 503 sin contar el intento y uniforme")
+    victima = CUENTAS["victima"]
+    # Cuatro cuentas propias, con emails que no usa ninguna otra sección. El
+    # dispositivo de admin2 vuelve a 0 intentos porque m) prueba códigos
+    # malos con su sesión y fija sus intentos a mano: un dispositivo en espera
+    # pararía la sección por la preparación y no por lo que prueba. Cada invitación gasta un paso TOTP
+    # de admin2: hasta unos 2 minutos de espera, el precio de cuentas propias.
+    admin = CUENTAS["admin2"]
+    poner_dispositivo(admin, 0)
+    token_admin = sesion_de(admin)
+    propias = []
+    for numero in range(1, 5):
+        cuenta, _ = invitar(token_admin, f"mamparo_{numero}", f"mamparo.{numero}@alfa.test")
+        preparar_cuenta(cuenta)
+        propias.append(cuenta)
+
+    # Las dos sesiones de psql se abren antes de los grupos: abrirlas dentro
+    # gastaría tiempo de la retención.
+    sondeo, sondeo_listo = abrir_psql()
+    vigia, vigia_listo = abrir_psql()
+    try:
+        if not (sondeo_listo and vigia_listo):
+            # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+            p(f"   psql de n): {sondeo.ultimas('error')!r} {vigia.ultimas('error')!r}")
+
+        # Detector, con su control positivo: los 2 logins van contra la fila
+        # de la primera cuenta, retenida sola. El primero espera el
+        # transactionid y el segundo hace cola detrás de él en la tupla. 15 s
+        # de retención cubren los 2 + 2 s del segundo login.
+        unica = propias[0]
+        dos = [login(unica, contrasena="detector-" + secrets.token_hex(4), dispositivo=None)] * 2
+        cliente_detector, listo_detector = abrir_cliente_n({"1": dos})
+
+        def accion_detector():
+            cliente_detector.orden("tanda 1")
+            hecho = esperar_hecho(sondeo, CONDICION_DETECTOR, PLAZO_HECHO_1_MS)
+            cliente_detector.orden("fin")
+            cliente_detector.esperar("salida", 0, lambda texto: texto == '{"fin": true}', PLAZO_GRUPO_S)
+            return hecho
+
+        try:
+            hecho_detector, visto_detector = mientras_se_bloquea(
+                f"select 1 from canal.usuario_personal where id = '{unica.usuario_id}' for update;", accion_detector,
+                segundos=15)
+        finally:
+            cliente_detector.cerrar()
+        for (_, indice), (_, r) in sorted(respuestas_n(cliente_detector).items()):
+            p(f"   detector {indice + 1}: {r.get('estado')} ms={redondeo(r.get('ms'))}"
+              + (f" error={r['error']}" if "error" in r else ""))
+        sesiones_detector = (hecho_detector or {}).get("sesiones") or []
+        # Diagnóstico del cruce de v3.6, §2 (no cambia ningún oráculo): por
+        # sesión, su pid, si espera el transactionid o la tupla y los ctid de
+        # sus tuplas concedidas. Con el detector sano, un pid tiene la tupla
+        # de la fila y espera la transacción, y el otro espera esa tupla.
+        p(f"   detector: sesiones "
+          f"{[(s.get('pid'), s.get('tx'), s.get('tupla'), s.get('tuplas')) for s in sesiones_detector]!r}")
+        en_tuple_detector = sum(1 for s in sesiones_detector if s.get("tupla"))
+        en_transaccion_detector = sum(1 for s in sesiones_detector if s.get("tx"))
+        hecho_detector_ok = bool(listo_detector and visto_detector and (hecho_detector or {}).get("ok"))
+        detector_ok = hecho_detector_ok and en_tuple_detector == 1
+        texto_detector = ("n) control: el detector ve la cola de 2 logins sobre UNA fila retenida al ver 2 sesiones "
+                          f"esperando (tuple no concedido: {en_tuple_detector}, se espera 1; transactionid no "
+                          f"concedido: {en_transaccion_detector}; bloqueo visto: {visto_detector}; hecho: "
+                          f"{hecho_detector_ok})")
+        if detector_ok:
+            pasa(True, texto_detector)
+        else:
+            sinc(texto_detector + ": n) queda SIN CONCLUSION")
+
+        # Las 4 cuentas cumplen el WHERE de la reserva sin confianza
+        # (app/personal.py, SQL_RESERVAR_CUENTA), comprobado en la base y no
+        # supuesto: 0 intentos, sin espera y cada id con su email.
+        for cuenta in propias:
+            poner_sin_confianza(cuenta, 0)
+        pares = ", ".join(f"('{c.usuario_id}'::uuid, '{c.email}')" for c in propias)
+        cumplen = valor(f"select count(*) from canal.usuario_personal u join (values {pares}) as v(id, email) "
+                        f"on u.id = v.id and u.email = v.email where u.empresa_id = '{EMPRESAS['A'][0]}' "
+                        f"and u.activo and u.totp_activo and u.intentos_fallidos < {TOPE_SIN_CONFIANZA} "
+                        "and (u.bloqueado_hasta is null or u.bloqueado_hasta <= now());")
+        requisitos = cumplen == "4"
+        pasa(requisitos, "n) control: las 4 cuentas propias cumplen el WHERE de la reserva sin confianza (activas, "
+                         f"con TOTP, 0 intentos, sin espera y con su email): {cumplen} de 4")
+
+        poner_sin_confianza(victima, 0)
+        antes = contadores(victima)[0]
+        marcas_antes = sum("EVENTO hashes_saturados etapa=admision" in l for l in lineas_log("api"))
+        ocupan = [login(cuenta, contrasena="ocupa-turno-" + secrets.token_hex(4), dispositivo=None)
+                  for cuenta in propias]
+        # Empresa y email existentes o no, todos sin dispositivo y con la
+        # contraseña mal: si alguno llegara a personal, contaría o daría 401.
+        inexistente = "0123456789abcdef0123456789abcdef"
+        otro_email = "nadie-mamparo@alfa.test"
+        pruebas = {"empresa y email existentes": login(victima, contrasena="mamparo-equivocada", dispositivo=None),
+                   "empresa inexistente": login(victima, contrasena="mamparo-equivocada", dispositivo=None,
+                                                empresa=inexistente),
+                   "email inexistente": login(victima, contrasena="mamparo-equivocada", dispositivo=None,
+                                              email=otro_email),
+                   "empresa y email inexistentes": login(victima, contrasena="mamparo-equivocada",
+                                                         dispositivo=None, empresa=inexistente, email=otro_email)}
+        cliente, listo = abrir_cliente_n({"1": ocupan[:2], "2": ocupan[2:], "3": list(pruebas.values())})
+
+        def accion():
+            # El mapa de ctid, con las filas ya retenidas (v3.6, §2), y en la
+            # misma consulta cuántas retiene la sesión k_bloqueo.
+            mapa, retenidas = mapa_ctid(propias)
+            # La vigilancia empieza antes de la tanda 1, en su propia sesión,
+            # y su nota se lee antes de enviar 3 y 4 (cobertura, v3.4, §4.2).
+            indice_vigilancia, nota = vigilar(vigia, PLAZO_VIGILANCIA_MS)
+            cliente.orden("tanda 1")
+            hecho_1 = esperar_hecho(sondeo, CONDICION_HECHO_1, PLAZO_HECHO_1_MS)
+            # 3 y 4 salen RETRASO_34_S después de ver el hecho 1, y las
+            # pruebas INTERVALO_PRUEBAS_S después de que acabe su envío.
+            tanda_2 = cliente.orden("tanda 2", hecho_1["marca"] + RETRASO_34_S)
+            cliente.orden(f"tanda 3 2 {INTERVALO_PRUEBAS_S}")
+            cliente.orden("fin")
+            # "3 y 4 con turno": tras la primera respuesta de 1 o 2, 2
+            # sesiones en transactionid con un query_start posterior al de
+            # las del hecho 1.
+            cliente.esperar("salida", 0, lambda texto: texto.startswith('{"tanda": "1"'), PLAZO_GRUPO_S)
+            inicio_hecho_1 = max((s["qs"] for s in hecho_1["sesiones"] if isinstance(s.get("qs"), int)), default=0)
+            hecho_34 = esperar_hecho(sondeo, CONDICION_HECHO_34, PLAZO_HECHO_34_MS, inicio_hecho_1)
+            cliente.esperar("salida", 0, lambda texto: texto == '{"fin": true}', PLAZO_GRUPO_S)
+            llegada_vigilancia, muestras = resultado_vigilancia(vigia, indice_vigilancia,
+                                                                PLAZO_VIGILANCIA_MS / 1000 + PLAZO_TUBERIA_S)
+            # El mapa se vuelve a leer al final: tiene que ser idéntico.
+            mapa_final, retenidas_final = mapa_ctid(propias)
+            return {"mapa": mapa, "mapa_final": mapa_final, "retenidas": retenidas,
+                    "retenidas_final": retenidas_final, "nota": nota, "tanda_2": tanda_2, "hecho_1": hecho_1,
+                    "hecho_34": hecho_34, "llegada_vigilancia": llegada_vigilancia, "muestras": muestras}
+
+        # 20 s de retención: el mapa de ctid, los 7 s de la vigilancia (que
+        # cubren los unos 4,7 s hasta el 503 de 3 y 4) y el mapa final, con
+        # holgura. Si la retención acabara antes, 3 y 4 llegarían a personal.
+        ids = ", ".join(f"'{c.usuario_id}'" for c in propias)
+        try:
+            medida, visto = mientras_se_bloquea(
+                f"select 1 from canal.usuario_personal where id in ({ids}) for update;", accion, segundos=20)
+        finally:
+            cliente.cerrar()
+    finally:
+        sondeo.cerrar()
+        vigia.cerrar()
+    visto = bool(visto and listo and sondeo_listo and vigia_listo)
+    medida = medida or {}
+    sin_hecho = {"ok": False, "ms": None, "sesiones": [], "marca": None, "enviado": None, "latencia_ms": None}
+    hecho_1, hecho_34 = medida.get("hecho_1") or sin_hecho, medida.get("hecho_34") or sin_hecho
+    respuestas = respuestas_n(cliente)
+    de_ocupan = [respuestas.get(clave, (None, {}))[1] for clave in (("1", 0), ("1", 1), ("2", 0), ("2", 1))]
+    horas_34 = [respuestas.get(clave, (None, {}))[0] for clave in (("2", 0), ("2", 1))]
+    de_pruebas = dict(zip(pruebas, (respuestas.get(("3", i), (None, {}))[1] for i in range(4))))
+    tras_503 = contadores(victima)[0]
+    # Diagnóstico: estado, Retry-After y tiempo de cada una. No cambia ningún
+    # oráculo.
+    for nombre, r in [*(("ocupa turno", r) for r in de_ocupan), *de_pruebas.items()]:
+        p(f"   {nombre}: {r.get('estado')} retry-after={(r.get('cabeceras') or {}).get('retry-after')!r} "
+          f"ms={redondeo(r.get('ms'))}" + (f" error={r['error']}" if "error" in r else ""))
+
+    hecho_1_ok = visto and hecho_1["ok"]
+    texto_hecho_1 = ("n) control: el sondeo ve a los ocupantes 1 y 2 esperando un bloqueo en menos de 500 ms "
+                     f"(hecho 1: {hecho_1['ms']} ms)")
+    if hecho_1_ok:
+        pasa(True, texto_hecho_1)
+    else:
+        sinc(texto_hecho_1 + ": n) queda SIN CONCLUSION")
+    # Control de retención (árbitro D2 = A): la sesión k_bloqueo tiene las 4
+    # filas propias, leído en la misma consulta que el mapa de ctid antes de
+    # la tanda 1 (ver mapa_ctid). El 4 es un literal, no len(propias): con 3
+    # filas retenidas el ocupante 4 daría 401 enseguida, una prueba heredaría
+    # su turno y el FIFO y las pruebas darían una FALLA falsa. Frena las
+    # líneas que dependen de las 4 filas; en la vigilancia solo frena un PASA.
+    retenidas = medida.get("retenidas")
+    retencion_ok = visto and retenidas == 4
+    texto_retencion = ("n) control: la sesion que retiene tiene las 4 filas propias (xmax = su xid) antes de la "
+                       f"tanda 1: {retenidas} de 4 (al final: {medida.get('retenidas_final')})")
+    if retencion_ok:
+        pasa(True, texto_retencion)
+    else:
+        sinc(texto_retencion + ": n) queda SIN CONCLUSION")
+    # El oráculo de siempre (cada ocupante espera solo su fila), con la misma
+    # muestra del hecho 1 en vez de la de "a 1,0 s del primer envio".
+    en_transaccion = sum(1 for s in hecho_1["sesiones"] if s.get("tx"))
+    en_tuple = sum(1 for s in hecho_1["sesiones"] if s.get("tupla"))
+    negativo("n) en el hecho 1 cada ocupante espera solo su fila: 2 sesiones de la API en transactionid "
+             f"no concedido y 0 en tuple no concedido (transactionid no concedido: {en_transaccion}, "
+             f"tuple no concedido: {en_tuple})",
+             en_transaccion == 2 and en_tuple == 0,
+             visto and detector_ok and requisitos and hecho_1_ok and retencion_ok)
+
+    # El orden del grupo, en el reloj del cliente.
+    marcas = {"ocupantes_12": de_ocupan[:2], "ocupantes_34": de_ocupan[2:], "pruebas": list(de_pruebas.values())}
+    veredicto_orden, margenes = clasificar_orden_n(marcas, ESPERA_TURNO_MS, M_ORDEN_MS, M_TARDIO_MS,
+                                                   M_TEMPRANO_MS)
+    orden_valido = veredicto_orden == "valido"
+    texto_orden = (f"n) control: orden del grupo comprobado en el reloj del cliente (orden "
+                   f"{redondeo(margenes['orden'])} ms, tardio {redondeo(margenes['tardio'])} ms, temprano "
+                   f"{redondeo(margenes['temprano'])} ms, margen 100 ms)")
+    if orden_valido:
+        pasa(True, texto_orden)
+    else:
+        sinc(texto_orden + ": n) queda SIN CONCLUSION")
+    publicar_medida("personal_n_orden", {
+        "hecho_1_ms": hecho_1["ms"], "orden_ms": margenes["orden"], "tardio_ms": margenes["tardio"],
+        "temprano_ms": margenes["temprano"], "latencia_ms": hecho_1["latencia_ms"]})
+
+    # La vigilancia continua: nunca más de 2 sesiones esperando.
+    llegada_vigilancia = medida.get("llegada_vigilancia")
+    cobertura = [medida.get("nota") is not None and medida.get("tanda_2") is not None
+                 and medida["nota"] < medida["tanda_2"],
+                 None not in horas_34 and llegada_vigilancia is not None and max(horas_34) < llegada_vigilancia,
+                 retencion_ok]
+    veredicto_vigilancia, datos_vigilancia = evaluar_vigilancia(medida.get("muestras") or [], medida.get("mapa") or {},
+                                                                medida.get("mapa_final"), cobertura, HUECO_MAXIMO_US)
+    negativo(f"n) nunca hay mas de 2 sesiones de la API esperando las filas retenidas (maximo visto: "
+             f"{datos_vigilancia['maximo']})",
+             veredicto_vigilancia == "PASA", veredicto_vigilancia != "SIN CONCLUSION")
+    # Diagnóstico de la vigilancia: no cambia ningún oráculo.
+    p(f"   vigilancia: {veredicto_vigilancia} filas={datos_vigilancia['filas']} "
+      f"fases={datos_vigilancia['fase_antes']}/{datos_vigilancia['fase_despues']} "
+      f"hueco_us={datos_vigilancia['hueco_us']} cobertura={cobertura} motivo={datos_vigilancia['motivo']!r}")
+    # Las sesiones de la muestra con más esperas (pid, transactionid, tupla y
+    # ctid de las tuplas concedidas): solo pids y ctid, sin datos de nadie.
+    validas = [m for m in medida.get("muestras") or [] if isinstance(m, dict) and isinstance(m.get("e"), list)]
+    maxima = max(validas, key=lambda m: len(m["e"]), default={"e": []})
+    p(f"   vigilancia: sesiones de la muestra maxima "
+      f"{[(s.get('pid'), s.get('tx'), s.get('tupla'), s.get('tuplas')) for s in maxima['e'] if isinstance(s, dict)]!r}")
+    publicar_medida("personal_n_vigilancia", {
+        "maximo": datos_vigilancia["maximo"], "muestras": datos_vigilancia["muestras"],
+        "hueco_us": datos_vigilancia["hueco_us"]})
+
+    # El mamparo es FIFO: 1 y 2 en su ventana, y 3 y 4 heredan el turno. El
+    # suelo de 3 y 4 se mide desde el primer envío (t0) y el techo desde el
+    # 503 de 1 y 2 (v3.4, §4.3). Depende del orden válido (v3.5, §1.1): con
+    # 3 y 4 enviados demasiado pronto no heredarían y sería una FALLA falsa.
+    inicios_12 = [r.get("inicio") for r in de_ocupan[:2]]
+    t0 = None if None in inicios_12 else min(inicios_12)
+    respuestas_12 = [r.get("respuesta") for r in de_ocupan[:2]]
+    ultima_12 = None if None in respuestas_12 else max(respuestas_12)
+    desde_t0 = [resta(r.get("respuesta"), t0) for r in de_ocupan]
+    distancias = [resta(r.get("respuesta"), ultima_12) for r in de_ocupan[2:]]
+    ms_ocupan = [r.get("ms") for r in de_ocupan]
+    # "3 y 4 con turno" sin cumplirse solo es FALLA si su resultado llegó al
+    # orquestador antes que las respuestas de 3 y 4 (todavía esperaban); si
+    # no, la tubería del sondeo pudo llegar tarde y es SIN CONCLUSION. Residuo
+    # declarado: las horas de 3 y 4 llegan con el retraso de la tubería del
+    # cliente.
+    hecho_34_concluyente = hecho_34["ok"] or (hecho_34["enviado"] is not None and None not in horas_34
+                                              and hecho_34["marca"] < min(horas_34))
+    fifo = (hecho_34["ok"]
+            and all(r.get("estado") == 503 and r.get("cuerpo") == CUERPO_503_OCUPADO for r in de_ocupan)
+            and all(ms is not None and 2000 <= ms <= 2500 for ms in ms_ocupan[:2])
+            and all(ms is not None and ms >= SUELO_34_MS for ms in desde_t0[2:])
+            and all(ms is not None and ms <= VENTANA_34_REL_MS for ms in distancias))
+    negativo("n) el mamparo es FIFO: 1 y 2 dan 503 en [2000, 2500] ms; 3 y 4, con turno heredado, a 4000 ms o mas "
+             f"del primer envio y a 2500 ms o menos del 503 de 1 y 2 ({[redondeo(ms) for ms in ms_ocupan[:2]]} ms; "
+             f"3 y 4: {[redondeo(ms) for ms in desde_t0[2:]]} ms desde el primer envio, "
+             f"{[redondeo(ms) for ms in distancias]} ms del 503)",
+             fifo, orden_valido and visto and requisitos and hecho_1_ok and retencion_ok and hecho_34_concluyente,
+             f"3 y 4 con turno en el sondeo: {hecho_34['ok']} ({hecho_34['ms']} ms)")
+    # MEDIDA (plan v3.1, §3.1, C2a; v3.4, §4.4; v3.5, §1.3): los ms de cada
+    # ocupante desde su envío y desde el primero, y la distancia de 3 y 4 al
+    # 503 de 1 y 2, para sellar los márgenes. Solo los que tienen medida, con
+    # n: un 0 en lugar de una medida que falta sería un dato falso.
+    publicar_medida("personal_n_ocupantes", {
+        "ocupante_1": ms_de(de_ocupan, 0), "ocupante_2": ms_de(de_ocupan, 1),
+        "ocupante_3": ms_de(de_ocupan, 2), "ocupante_4": ms_de(de_ocupan, 3),
+        "desde_t0_1": desde_t0[0], "desde_t0_2": desde_t0[1], "desde_t0_3": desde_t0[2], "desde_t0_4": desde_t0[3],
+        "distancia_3": distancias[0], "distancia_4": distancias[1],
+        "n": sum(ms_de(de_ocupan, i) is not None for i in range(4))})
+    lista_pruebas = list(de_pruebas.values())
+    publicar_medida("personal_n_pruebas", {
+        "prueba_1": ms_de(lista_pruebas, 0), "prueba_2": ms_de(lista_pruebas, 1),
+        "prueba_3": ms_de(lista_pruebas, 2), "prueba_4": ms_de(lista_pruebas, 3),
+        "n": sum(ms_de(lista_pruebas, i) is not None for i in range(4))})
+    marcas_log = sum("EVENTO hashes_saturados etapa=admision" in l for l in lineas_log("api")) - marcas_antes
+    p(f"   lineas nuevas EVENTO hashes_saturados etapa=admision: {marcas_log}")
+
+    control_401 = es_401(una(login(victima, contrasena="mamparo-equivocada", dispositivo=None)))
+    tras_401 = contadores(victima)[0]
+    control_cuenta = control_401 and tras_401 == tras_503 + 1
+    pasa(control_cuenta, f"n) control: un 401 sin dispositivo cuenta el intento (+1: {tras_503} -> {tras_401})")
+    sin_fecha = [(r.get("estado"), r.get("cuerpo"), {k: v for k, v in (r.get("cabeceras") or {}).items()
+                                                      if k != "date"})
+                 for r in de_pruebas.values()]
+    # Las pruebas no dependen de la cola del mamparo (v3.3, §4.2): su control
+    # es todo lo que no es el mamparo. Con el mamparo roto y el orden válido,
+    # entran en personal, dan 401 y cuentan: FALLA, no SIN CONCLUSION.
+    control_pruebas = (visto and detector_ok and requisitos and hecho_1_ok and retencion_ok and orden_valido
+                       and control_cuenta)
+    control_bytes = visto and detector_ok and requisitos and hecho_1_ok and retencion_ok and orden_valido
+    # El 503 llega tras los 2 s de espera del turno, no antes ni después de la
+    # holgura de 0,5 s.
+    ms_pruebas = [r.get("ms") for r in de_pruebas.values()]
+    negativo("n) sin turno en 2 s, el login da 503 con Retry-After 5 en [2000, 2500] ms y no cuenta el intento (+0)",
+             all(e == 503 and c == CUERPO_503_OCUPADO and h.get("retry-after") == REINTENTAR_TRAS
+                 for e, c, h in sin_fecha) and tras_503 == antes
+             and all(ms is not None and 2000 <= ms <= 2500 for ms in ms_pruebas),
+             control_pruebas, f"intentos {antes} -> {tras_503}, ms {[redondeo(ms) for ms in ms_pruebas]}")
+    negativo("n) el 503 sin turno es igual byte a byte con la empresa y el email existentes o no",
+             all(x == sin_fecha[0] for x in sin_fecha) and sin_fecha[0][0] == 503,
+             control_bytes, f"{[(n, x[0]) for n, x in zip(pruebas, sin_fecha)]}")
+
+
 def seccion_h():
     p("=== h) regla acceso del limitador (limites de produccion)")
     # Antes de recrear la API: después su log anterior ya no existe.
     guardar_log_api_anterior()
     r = dc_produccion("up", "-d", "--wait", "api")
     if r.rc != 0:
-        raise Parada(f"no arranca la API con los limites de produccion: {r.todo.strip()[-500:]}")
+        # Motivo y código de salida, nunca la salida de la orden: la PARADA la
+        # publica el filtro del CI (mismo patrón que tests/funcionales/lanzar.py:453-458).
+        # La salida va antes, en una línea sangrada que el filtro no publica.
+        p(f"   {r.todo.strip()[-500:]!r}")
+        raise Parada(f"no arranca la API con los limites de produccion (codigo {r.rc})")
     pasa(TEXTO_LIMITES_PRODUCCION in "\n".join(lineas_log("api")),
          f"h) la API arranca con los limites de produccion ({TEXTO_LIMITES_PRODUCCION!r})")
     maximo, ventana = LIMITE_ACCESO
@@ -3330,7 +4479,7 @@ def main():
     try:
         for seccion in (seccion_a, seccion_b, seccion_c, seccion_d, seccion_e, seccion_f, seccion_g, seccion_j,
                         seccion_k, seccion_k_no_veraz, seccion_k_redaccion, seccion_k_auditor, seccion_k_lecturas,
-                        seccion_m, seccion_l, seccion_i,
+                        seccion_m, seccion_l, seccion_n, seccion_i,
                         seccion_h):
             seccion()
     except Parada as e:
@@ -3338,7 +4487,10 @@ def main():
         p(f"PARADA: {parada}")
     except Exception:  # noqa: BLE001 - error inesperado del propio test: se informa y se limpia
         parada = "error inesperado en el test"
-        p("ERROR INESPERADO:\n" + traceback.format_exc())
+        # La cabecera sola, para que el filtro la publique; la traza, con !r
+        # y sangrada en otra línea que no se publica (K5c).
+        p("ERROR INESPERADO:")
+        p(f"   {traceback.format_exc()!r}")
     finally:
         dc("start", "redis")
         if estado["falla"] or parada is not None:

@@ -1,0 +1,129 @@
+=== commit: 40e1b8869adb5cd9971abd3e85224dea38daf9e3
+   git status --porcelain vacio al arrancar; sin ignorados en app/ ni ficheros ocultos a git status
+=== CPU: nucleos de la VM: [[0, 1], [2, 3], [4, 5], [6, 7], [8, 9], [10, 11], [12, 13], [14, 15]]; Canario en [2, 4] (nucleos [[2, 3], [4, 5]]); k6 en [6, 8, 10, 12]
+   PostgreSQL con log_checkpoints=on y log_autovacuum_min_duration=0 (solo en el override de estres): cambia el logging del sistema medido; sus lineas entran en la tabla por ventana
+=== l3: tasas {'inundacion': 153.06, 'login_pico': 102.04, 'login_base': 10.2}; tiempo estimado (peor caso) 12.8 min la repeticion 1 y 21.8 min las siguientes, 1.0 h en total
+   commit del repo: 40e1b8869adb5cd9971abd3e85224dea38daf9e3
+   el override de Caddy coincide con compose.produccion.yaml (command y networks.edge.internal)
+=== arranque de la pila (api, caddy)
+up -d --build --wait api caddy -> codigo 0
+PASA  la API usa los limites esperados y el log lo dice con la linea entera ('INFO canario.arranque: LIMITES (por defecto): acceso=10/300 cuenta=60/60 denuncia=10/3600 destinatario=3/900 destinatario_dia=10/86400 mensajes=30/3600 otras=60/60 registro=10/3600 seguimiento=60/60')
+PASA  la API recien arrancada tiene RestartCount 0 (vale '0')
+PASA  todos los contenedores de Canario estan en el cpuset 2,4 ({'api': '2,4', 'caddy': '2,4', 'postgres': '2,4', 'redis': '2,4'})
+   repeticion 1: imagenes de referencia, api sha256:ed905432ae1c3ed3ae17d097de43a093d1697710ee0ed8ae0d3d792fd33113f6 y caddy sha256:b7f8d84d5036bdb0196d0c29fd8c7b21a29dc77ece48f0bac8841db07084cdc1
+PASA  PostgreSQL arranca con log_checkpoints=on log_autovacuum_min_duration=0 (docker inspect, Args)
+=== control positivo inicial
+   PASA  limites del cgroup del control {'memory.max': '67108864', 'memory.swap.max': '67108864'}, esperados ('67108864', '67108864')
+   PASA  9 muestras crecientes en la primera encarnacion (minimo 5)
+   PASA  swap.current maximo 62631936 B (debe ser mayor que 0)
+   PASA  2 die con codigo 137 (esperados 2)
+   PASA  2 start (esperados 2: el inicial y el reinicio)
+   PASA  2 encarnaciones de cgroup (minimo 2)
+   PASA  la segunda encarnacion tiene inode nuevo y los contadores a 0
+   PASA  el contador oom del cgroup padre sube 3 veces durante el control (minimo 2). Informacion, no oraculo: oom_kill del hijo visto por encarnacion [False, False]; 2 eventos oom de Docker
+   2 escenarios, memoria estimada de k6 3077 MiB de 4096 MiB
+   lector canario_estres_lector_2: cgroups {'api': ['/sys/fs/cgroup/docker/f7ed00ce7b035140121601ffc971f998b40eb6f1d00aa5e2302949883be28717'], 'caddy': ['/sys/fs/cgroup/docker/9674a3d744d1245c2b8ebe6b67336a50eb9c79fb0097cb191509dadb535c960a'], 'postgres': ['/sys/fs/cgroup/docker/d79627fd2ba6016758928cee49b7f6bb530cd787ac6ec6bb891432e8af137bfa'], 'redis': ['/sys/fs/cgroup/docker/38533a7e3d1dc3d8ed920eba145be23843012b8f6fe22502ec3d44064b0abccd']}; limites de la API {'memory.max': '268435456', 'memory.swap.max': '268435456'}
+   memoria base de la API: 52.9 MiB (anon + swap - swapcached)
+=== controles de configuracion, repeticion 1
+   PASA           sin 421: el Host de produccion llega a la API (405)
+   PASA           403 desde 10.88.1.3: 403 con el cuerpo literal de handle_errors
+   espera de 7 s a la ventana siguiente (60 s)
+   PASA           trusted_proxies_strict: 60 aceptadas, 10 429 para 198.19.255.254 y la 71.a cuenta para la otra IP: strict lee de derecha a izquierda
+   la carga empieza en la frontera 13:00:00 UTC (reloj de la VM, dentro de 178 s)
+=== analisis de la repeticion 1 (l3)
+   CPU por contenedor (media/maxima, % de una CPU): api 60/106, caddy 20/43, k6 29/55, postgres 14/26, redis 4/7
+   control positivo (J2): PASA []
+   alineacion con la frontera: la carga empieza 0.01 s despues de lo programado
+   oraculo por IP y ventana (1000 pares, 29923 respuestas 429, 0 Retry-After no validos): SIN CONCLUSION: 1 pares solo pasan de 60 contando peticiones ambiguas
+   informacion: caudal aceptado 200.0/s de media sobre 300/s ofrecidos; 100% cae en los primeros 40 s de cada minuto (ventana fija alineada con el reloj UTC)
+   informacion: seguimiento: n=90001 p50/p95/p99 3/14/277 ms errores=30001 estados={404: 60000, 429: 29923, 503: 78}
+   informacion (defecto de la ventana fija, l.695): maximo aceptado por una IP en un tramo deslizante de 60 s = 62 (se espera como mucho 120; IP 198.18.0.10)
+   informacion (H-R): senales del log: limitador_no_disponible=78 {'ConnectionError': 78}
+   informacion (H14, uno a uno): 78 respuestas 503 (k6 78) y 78 lineas uno a uno en el log de la API: 78 emparejadas con rutas sin hash, 0 con rutas de hash (k), 0 503 sin linea, 0 lineas sin 503 (u)
+   informacion (H14, hash): sin rutas de hash en esta prueba; n 0
+   informacion (contencion del GIL): p95 de sonda_salud en tramos de 10 s con 503 52 ms, sin 503 3 ms
+   repeticion 1, l3: SIN CONCLUSION (los oraculos no concluyen)
+=== J5, repeticion 2: sandwich alrededor de recrear la API (regla acceso)
+recrear_api: 8.0 s (plazo 120 s, espera de salud 90 s)
+up -d --force-recreate --no-deps --no-build --wait --wait-timeout 90 api -> codigo 0
+PASA  repeticion 2, J5: la API recreada tiene la imagen de la repeticion 1 (sha256:ed905432ae1c3ed3ae17d097de43a093d1697710ee0ed8ae0d3d792fd33113f6)
+PASA  la API usa los limites esperados y el log lo dice con la linea entera ('INFO canario.arranque: LIMITES (por defecto): acceso=10/300 cuenta=60/60 denuncia=10/3600 destinatario=3/900 destinatario_dia=10/86400 mensajes=30/3600 otras=60/60 registro=10/3600 seguimiento=60/60')
+PASA  la API recien arrancada tiene RestartCount 0 (vale '0')
+   PASA           J5: 429 antes de recrear y 401 despues, en la misma ventana
+   el sandwich de J5 de la repeticion 2 ha tardado 12 s
+   2 escenarios, memoria estimada de k6 3077 MiB de 4096 MiB
+   lector canario_estres_lector_3: cgroups {'api': ['/sys/fs/cgroup/docker/96b70809ad3224d9b39d4bd7faeccf0d4f2969ee5098659efefdda86336202e0'], 'caddy': ['/sys/fs/cgroup/docker/9674a3d744d1245c2b8ebe6b67336a50eb9c79fb0097cb191509dadb535c960a'], 'postgres': ['/sys/fs/cgroup/docker/d79627fd2ba6016758928cee49b7f6bb530cd787ac6ec6bb891432e8af137bfa'], 'redis': ['/sys/fs/cgroup/docker/38533a7e3d1dc3d8ed920eba145be23843012b8f6fe22502ec3d44064b0abccd']}; limites de la API {'memory.max': '268435456', 'memory.swap.max': '268435456'}
+   memoria base de la API: 72.1 MiB (anon + swap - swapcached)
+=== controles de configuracion, repeticion 2
+   PASA           sin 421: el Host de produccion llega a la API (405)
+   PASA           403 desde 10.88.1.3: 403 con el cuerpo literal de handle_errors
+   espera de 1 s a la ventana siguiente (60 s)
+   PASA           trusted_proxies_strict: 60 aceptadas, 10 429 para 198.19.255.254 y la 71.a cuenta para la otra IP: strict lee de derecha a izquierda
+   la carga empieza en la frontera 13:09:00 UTC (reloj de la VM, dentro de 177 s)
+=== analisis de la repeticion 2 (l3)
+   CPU por contenedor (media/maxima, % de una CPU): api 61/99, caddy 19/28, k6 28/50, postgres 14/26, redis 3/7
+   control positivo (J2): PASA []
+   alineacion con la frontera: la carga empieza 0.01 s despues de lo programado
+   oraculo por IP y ventana (1000 pares, 30000 respuestas 429, 0 Retry-After no validos): SIN CONCLUSION: 2 pares solo pasan de 60 contando peticiones ambiguas
+   informacion: caudal aceptado 200.0/s de media sobre 300/s ofrecidos; 100% cae en los primeros 40 s de cada minuto (ventana fija alineada con el reloj UTC)
+   informacion: seguimiento: n=90000 p50/p95/p99 3/7/41 ms errores=30000 estados={404: 60000, 429: 30000}
+   informacion (defecto de la ventana fija, l.695): maximo aceptado por una IP en un tramo deslizante de 60 s = 61 (se espera como mucho 120; IP 198.18.16.97)
+   informacion (H-R): senales del log: ninguna
+   informacion (H14, uno a uno): 0 respuestas 503 (k6 0) y 0 lineas uno a uno en el log de la API: 0 emparejadas con rutas sin hash, 0 con rutas de hash (k), 0 503 sin linea, 0 lineas sin 503 (u)
+   informacion (H14, hash): sin rutas de hash en esta prueba; n 0
+   informacion (contencion del GIL): p95 de sonda_salud en tramos de 10 s con 503 - ms, sin 503 3 ms
+   repeticion 2, l3: SIN CONCLUSION (los oraculos no concluyen)
+=== J5, repeticion 3: sandwich alrededor de recrear la API (regla acceso)
+   espera de 15 s a la ventana siguiente (300 s)
+recrear_api: 7.8 s (plazo 120 s, espera de salud 90 s)
+up -d --force-recreate --no-deps --no-build --wait --wait-timeout 90 api -> codigo 0
+PASA  repeticion 3, J5: la API recreada tiene la imagen de la repeticion 1 (sha256:ed905432ae1c3ed3ae17d097de43a093d1697710ee0ed8ae0d3d792fd33113f6)
+PASA  la API usa los limites esperados y el log lo dice con la linea entera ('INFO canario.arranque: LIMITES (por defecto): acceso=10/300 cuenta=60/60 denuncia=10/3600 destinatario=3/900 destinatario_dia=10/86400 mensajes=30/3600 otras=60/60 registro=10/3600 seguimiento=60/60')
+PASA  la API recien arrancada tiene RestartCount 0 (vale '0')
+   PASA           J5: 429 antes de recrear y 401 despues, en la misma ventana
+   el sandwich de J5 de la repeticion 3 ha tardado 27 s
+   2 escenarios, memoria estimada de k6 3077 MiB de 4096 MiB
+   lector canario_estres_lector_4: cgroups {'api': ['/sys/fs/cgroup/docker/b5dbf05ec4130c682ff6507b2e96fd80cd19b6705700ccbed9709340321f83cb'], 'caddy': ['/sys/fs/cgroup/docker/9674a3d744d1245c2b8ebe6b67336a50eb9c79fb0097cb191509dadb535c960a'], 'postgres': ['/sys/fs/cgroup/docker/d79627fd2ba6016758928cee49b7f6bb530cd787ac6ec6bb891432e8af137bfa'], 'redis': ['/sys/fs/cgroup/docker/38533a7e3d1dc3d8ed920eba145be23843012b8f6fe22502ec3d44064b0abccd']}; limites de la API {'memory.max': '268435456', 'memory.swap.max': '268435456'}
+   memoria base de la API: 72.1 MiB (anon + swap - swapcached)
+=== controles de configuracion, repeticion 3
+   PASA           sin 421: el Host de produccion llega a la API (405)
+   PASA           403 desde 10.88.1.3: 403 con el cuerpo literal de handle_errors
+   espera de 46 s a la ventana siguiente (60 s)
+   PASA           trusted_proxies_strict: 60 aceptadas, 10 429 para 198.19.255.254 y la 71.a cuenta para la otra IP: strict lee de derecha a izquierda
+   la carga empieza en la frontera 13:19:00 UTC (reloj de la VM, dentro de 178 s)
+=== analisis de la repeticion 3 (l3)
+   CPU por contenedor (media/maxima, % de una CPU): api 62/107, caddy 20/46, k6 29/68, postgres 14/27, redis 3/7
+   control positivo (J2): PASA []
+   alineacion con la frontera: la carga empieza 0.01 s despues de lo programado
+   oraculo por IP y ventana (1000 pares, 29338 respuestas 429, 0 Retry-After no validos): PASA: ningun par IP-ventana pasa de 60 aceptadas (1000 pares con peticiones)
+   informacion: caudal aceptado 200.0/s de media sobre 300/s ofrecidos; 99% cae en los primeros 40 s de cada minuto (ventana fija alineada con el reloj UTC)
+   informacion: seguimiento: n=90001 p50/p95/p99 3/104/657 ms errores=30001 estados={404: 60000, 429: 29338, 503: 663}
+   informacion (defecto de la ventana fija, l.695): maximo aceptado por una IP en un tramo deslizante de 60 s = 68 (se espera como mucho 120; IP 198.18.32.76)
+   informacion (H-R): senales del log: limitador_no_disponible=663 {'ConnectionError': 663}
+   informacion (H14, uno a uno): 663 respuestas 503 (k6 663) y 663 lineas uno a uno en el log de la API: 663 emparejadas con rutas sin hash, 0 con rutas de hash (k), 0 503 sin linea, 0 lineas sin 503 (u)
+   informacion (H14, hash): sin rutas de hash en esta prueba; n 0
+   informacion (contencion del GIL): p95 de sonda_salud en tramos de 10 s con 503 124 ms, sin 503 3 ms
+   repeticion 3, l3: PASA
+=== control positivo final
+   PASA  limites del cgroup del control {'memory.max': '67108864', 'memory.swap.max': '67108864'}, esperados ('67108864', '67108864')
+   PASA  12 muestras crecientes en la primera encarnacion (minimo 5)
+   PASA  swap.current maximo 66560000 B (debe ser mayor que 0)
+   PASA  2 die con codigo 137 (esperados 2)
+   PASA  2 start (esperados 2: el inicial y el reinicio)
+   PASA  2 encarnaciones de cgroup (minimo 2)
+   PASA  la segunda encarnacion tiene inode nuevo y los contadores a 0
+   PASA  el contador oom del cgroup padre sube 2 veces durante el control (minimo 2). Informacion, no oraculo: oom_kill del hijo visto por encarnacion [False, False]; 2 eventos oom de Docker
+   anti-fuga: PASA: ningun valor sembrado en los ficheros guardados
+=== veredicto de l3 (3 repeticiones validas, A1)
+   repeticion 1, l3: SIN CONCLUSION (los oraculos no concluyen)
+   repeticion 2, l3: SIN CONCLUSION (los oraculos no concluyen)
+   repeticion 3, l3: PASA
+SIN CONCLUSION l3: SIN CONCLUSION (los oraculos no concluyen)
+   resultados: C:\Users\ASUS\AppData\Local\Temp\canario_estres_salida_rnfc0g4k\resultados.json
+=== limpieza
+down -v --rmi local -> codigo 0
+PASA  ningun contenedor, red, volumen ni imagen con prefijo canario_estres
+PASA  la prueba no ha modificado el repo (git status igual al del arranque)
+PASA  el commit no cambia durante la prueba (40e1b8869adb5cd9971abd3e85224dea38daf9e3)
+Salida (CSV y panel de k6, logs, docker stats, resultados): C:\Users\ASUS\AppData\Local\Temp\canario_estres_salida_rnfc0g4k
+RESULTADO GLOBAL: NO OK (hay FALLA o SIN CONCLUSION)

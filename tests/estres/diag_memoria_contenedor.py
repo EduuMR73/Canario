@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Programa del banco D1 (diagnóstico de memoria) que corre DENTRO del
 contenedor de la imagen canario_diag_api. Lo lanza
 tests/estres/diagnosticar_memoria.py, montado de solo lectura, con

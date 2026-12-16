@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """TLS del correo de DESARROLLO: una CA local y el certificado de Mailpit.
 
 El cartero (app/cartero.py) solo entrega por TLS con el certificado

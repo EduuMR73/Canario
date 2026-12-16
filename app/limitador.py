@@ -290,7 +290,7 @@ def _causa(error):
         if isinstance(error, (ErrorConexion, OSError)):
             return "conexion"
     except Exception:  # noqa: BLE001 - nunca lanza: ver la cabecera de la función
-        pass
+        return "otra"
     return "otra"
 
 

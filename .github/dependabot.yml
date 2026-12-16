@@ -1,0 +1,12 @@
+# Dependabot solo para las acciones de GitHub, con una espera de 14 días desde
+# la publicación (cooldown, S6 sin verificar). Cada PR sale rojo en workflows a
+# propósito: el SHA de checkout es un literal de verificar_ci.py, que Eduardo
+# cambia en el mismo PR después de comprobar el tag y la fecha de la release.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14

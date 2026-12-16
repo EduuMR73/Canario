@@ -1,0 +1,68 @@
+# Control de C1 de la v3 (§5.6): el token del workflow no puede escribir en el
+# repositorio. Solo se lanza a mano y solo desde la rama por defecto. La única
+# expresión permitida en este fichero es la línea de GH_TOKEN.
+name: control-token
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  control-token:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: ImageOS e ImageVersion
+        run: |
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          test -n "$ImageVersion"
+      - name: escritura con el token del workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -u
+          # Literal del 403 (S11): se fija con el run de lectura. Hasta entonces
+          # un 403 da SIN CONCLUSION, nunca PASA.
+          MENSAJE_403=""
+          fichero="$RUNNER_TEMP/respuesta.txt"
+          # Control positivo: el mismo token sí puede leer. Si el GET no da 200,
+          # un 403 en el POST no probaría nada (SIN CONCLUSION).
+          lectura="$RUNNER_TEMP/lectura.txt"
+          # Dentro de un if: el run va con bash -e y un fallo cortaría el paso
+          # sin decir por qué.
+          if gh api --include --method GET "repos/$GITHUB_REPOSITORY/contents/README.md" > "$lectura" 2>&1; then
+            :
+          fi
+          estado_lectura="$(head -n 1 "$lectura")"
+          echo "   lectura: $estado_lectura"
+          case "$estado_lectura" in
+            *" 200"*) ;;
+            *)
+              echo "SIN CONCLUSION control-token: el GET de control no da 200"
+              exit 1
+              ;;
+          esac
+          if gh api --include --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state=success -f context=control-token > "$fichero" 2>&1; then
+            echo "FALLA control-token: el token del workflow pudo escribir un estado"
+            exit 1
+          fi
+          primera="$(head -n 1 "$fichero")"
+          mensaje="$(grep -o '"message":"[^"]*"' "$fichero" | head -n 1)"
+          echo "   respuesta: $primera"
+          echo "   mensaje: $mensaje"
+          case "$primera" in
+            *" 403"*)
+              if [ -n "$MENSAJE_403" ] && [ "$mensaje" = "$MENSAJE_403" ]; then
+                echo "PASA  control-token: 403 con el mensaje literal"
+                exit 0
+              fi
+              echo "SIN CONCLUSION control-token: 403 sin el mensaje literal (S11)"
+              ;;
+            *)
+              echo "SIN CONCLUSION control-token: respuesta distinta de 403"
+              ;;
+          esac
+          exit 1

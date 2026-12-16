@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Banco D1: diagnóstico de la memoria de la API bajo login (plan D1 v3).
 Se ejecuta en el host, desde la raíz del repo:
 
@@ -61,11 +60,11 @@ de D1.
 No modifica nada del repo ni toca secrets/. Solo biblioteca estándar.
 """
 import collections
+import itertools
 import json
 import math
 import pathlib
 import re
-import shutil
 import statistics
 import subprocess
 import sys
@@ -219,18 +218,18 @@ DIFERENCIAS_L1 = (
     "sin HTTP, uvicorn ni Caddy: la carga llama a _hueco_hash y _verificar_hash desde hilos de AnyIO",
     "sin base de datos, Redis ni secretos, y --network none",
     "sin healthcheck ni politica de reinicio: un OOM mata al hijo y el supervisor (PID 1) lo registra",
-    "los mismos limites que el servicio api: 256 MiB sin memswap, pids 64, read_only, cap_drop ALL, "
-    "no-new-privileges, usuario de la imagen y el cpuset de 2 CPU de L1",
+    ("los mismos limites que el servicio api: 256 MiB sin memswap, pids 64, read_only, cap_drop ALL, "
+     "no-new-privileges, usuario de la imagen y el cpuset de 2 CPU de L1"),
 )
 
 # Argon2id y semáforo de app/personal.py, como literales sobre el texto: las
 # predicciones (19 MiB por hash, 2 hashes simultáneos) dependen de ellos.
 LITERALES_API = (
-    re.compile(r"^MEMORIA_ARGON2_KIB = 19456$", re.M),
-    re.compile(r"^ITERACIONES_ARGON2 = 2$", re.M),
-    re.compile(r"^PARALELISMO_ARGON2 = 1$", re.M),
-    re.compile(r"^HASHES_SIMULTANEOS = 2$", re.M),
-    re.compile(r"^ESPERA_HASH = 2\.0$", re.M),
+    re.compile(r"^MEMORIA_ARGON2_KIB = 19456$", re.MULTILINE),
+    re.compile(r"^ITERACIONES_ARGON2 = 2$", re.MULTILINE),
+    re.compile(r"^PARALELISMO_ARGON2 = 1$", re.MULTILINE),
+    re.compile(r"^HASHES_SIMULTANEOS = 2$", re.MULTILINE),
+    re.compile(r"^ESPERA_HASH = 2\.0$", re.MULTILINE),
     re.compile(r"PasswordHasher\(time_cost=ITERACIONES_ARGON2, memory_cost=MEMORIA_ARGON2_KIB,\s*"
                r"parallelism=PARALELISMO_ARGON2, hash_len=32, salt_len=16, type=Type\.ID\)"),
 )
@@ -277,17 +276,17 @@ NOMBRES_HILOS_ARGON2 = ("argon2_0", "argon2_1")
 # Lo que el arreglo debe tener en app/personal.py, sobre el texto: si no, la
 # imagen no es la del arreglo y el modo se detiene.
 LITERALES_ARREGLO = (
-    re.compile(r'^PREFIJO_HILOS_HASH = "argon2"$', re.M),
+    re.compile(r'^PREFIJO_HILOS_HASH = "argon2"$', re.MULTILINE),
     re.compile(r"ThreadPoolExecutor\(max_workers=HASHES_SIMULTANEOS, thread_name_prefix=PREFIJO_HILOS_HASH\)"),
 )
 DIFERENCIAS_REGRESION = (
-    "sin HTTP, uvicorn ni Caddy: D y V llaman al camino viejo reconstruido (semaforo real y "
-    "personal._hasher.verify en el hilo de AnyIO) y R a personal._verificar_en_ejecutor, desde hilos de AnyIO",
+    ("sin HTTP, uvicorn ni Caddy: D y V llaman al camino viejo reconstruido (semaforo real y "
+     "personal._hasher.verify en el hilo de AnyIO) y R a personal._verificar_en_ejecutor, desde hilos de AnyIO"),
     *DIFERENCIAS_L1[1:],
 )
 
-PATRON_REDIS = re.compile(r"^\s*image:\s*(redis:\S+@sha256:[0-9a-f]{64})\s*$", re.M)
-PATRON_HERMANAS = re.compile(r"^/sys/devices/system/cpu/cpu(\d+)/topology/thread_siblings_list (\S+)$", re.M)
+PATRON_REDIS = re.compile(r"^\s*image:\s*(redis:\S+@sha256:[0-9a-f]{64})\s*$", re.MULTILINE)
+PATRON_HERMANAS = re.compile(r"^/sys/devices/system/cpu/cpu(\d+)/topology/thread_siblings_list (\S+)$", re.MULTILINE)
 ORDEN_TOPOLOGIA = ("for f in /sys/devices/system/cpu/cpu[0-9]*/topology/thread_siblings_list; "
                    "do echo $f $(cat $f); done")
 
@@ -932,7 +931,7 @@ def evaluar_p(res):
     usos = c["usos_vivos"]
     if len(usos) < MUESTRAS_MINIMAS_P:
         motivos.append(f"solo {len(usos)} muestras con el hijo vivo")
-    elif any(b < a - BAJADA_TOLERADA_P for a, b in zip(usos, usos[1:])) or usos[-1] <= c["memoria_max"]:
+    elif any(b < a - BAJADA_TOLERADA_P for a, b in itertools.pairwise(usos)) or usos[-1] <= c["memoria_max"]:
         motivos.append(f"las muestras no suben hasta el kill (ultima {mib(usos[-1])} MiB, memory.max "
                        f"{mib(c['memoria_max'])} MiB)")
     return not motivos, motivos
@@ -1269,10 +1268,10 @@ def veredictos_regresion(resultados):
     salida["control_v"] = control_v
     filas_r = [r for r in resultados if r["variante"] == "R"]
     for oraculo, agregar, texto in (
-            ("memoria", acordar_memoria, f"sin oom_kill, a <= {ARENAS_MAXIMAS_R}, cada arena de hilo <= 1,3 x 19 MiB y "
-                                         f"retenido <= {mib(RETENIDO_MAXIMO_R)} MiB en cada fin y maximo de fase"),
-            ("tiempos", acordar, "p50 y p95 de verify() en el hilo argon2 <= 1,25 x V de la ronda y <= 1,25 x A2 "
-                                 "de D1")):
+            ("memoria", acordar_memoria, (f"sin oom_kill, a <= {ARENAS_MAXIMAS_R}, cada arena de hilo <= 1,3 x 19 MiB y "
+                                          f"retenido <= {mib(RETENIDO_MAXIMO_R)} MiB en cada fin y maximo de fase")),
+            ("tiempos", acordar, ("p50 y p95 de verify() en el hilo argon2 <= 1,25 x V de la ronda y <= 1,25 x A2 "
+                                  "de D1"))):
         valor = agregar([r["veredicto"][oraculo][0] if r["veredicto"] else None for r in filas_r])
         motivos = [f"r{r['ronda']}: {m}" for r in filas_r if r["veredicto"] for m in r["veredicto"][oraculo][1]]
         if not controles:

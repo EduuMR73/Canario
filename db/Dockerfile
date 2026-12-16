@@ -23,6 +23,17 @@ FROM postgres:18.7-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c7
 # de ficheros del contenedor, que es lo que se ejecuta y lo que escanea Trivy.
 RUN rm /usr/local/bin/gosu
 
+# Arreglos de seguridad de Alpine que la imagen oficial todavía no trae
+# (busybox, OpenSSL y libxml2, HIGH con arreglo; plan C4). Se sube con apk en
+# vez de cambiar a la imagen oficial del 8 de diciembre, que no cumple aún los
+# 14 días y de la que no se sabe si trae estos arreglos; con la siguiente
+# imagen oficial que los traiga se cambia el FROM y se recorta esta lista. Las
+# reglas de la orden son las de proxy/Dockerfile: versión mínima con >=, sin
+# apk upgrade, sin otros repositorios y sin --allow-untrusted. libxml2 2.13.9-r5
+# arregla también CVE-2026-86144, cuya declaración del VEX se retira con este
+# cambio. La versión exacta la comprueba la batería de escaneos (e).
+RUN apk add --no-cache 'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32' 'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0' 'libxml2>=2.13.9-r5'
+
 # Usuario sin privilegios por defecto en la propia imagen (70 es postgres en la
 # imagen alpine), no solo en docker-compose.yml: quien la arranque sin el user
 # del compose tampoco obtiene root. La imagen oficial no declara USER porque

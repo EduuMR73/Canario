@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Generador de secretos de Canario.
 
 Crea, si faltan, los secretos del directorio secrets/ y comprueba que todo
