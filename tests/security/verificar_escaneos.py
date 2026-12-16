@@ -413,7 +413,7 @@ DOCKERFILE_API = RAIZ / "Dockerfile"
 # instalado; sin -t ni fuentes nuevas, lo que entra es lo firmado por Debian
 # en las fuentes de la imagen. Literal escrito a mano; verificar_ci.py guarda
 # otra copia y la compara con esta y con la línea del Dockerfile.
-ORDEN_APT_API = ("apt-get update && apt-get install -y --no-install-recommends --only-upgrade libc6 libc-bin "
+ORDEN_APT_API = ("apt-get update && apt-get install -y --no-install-recommends --only-upgrade libc6 libc-bin login.defs passwd "
                  "libssl3t64 openssl openssl-provider-legacy libzstd1 && rm -rf /var/lib/apt/lists/*")
 # Controles de f): uno con otra orden de apt (tiene que fallar), otro con el
 # literal y una fuente de apt nueva (tiene que fallar) y otro con exactamente
@@ -649,8 +649,12 @@ CONTROLES_EOSL = {
 # UTC, que es lo prudente). Con menos de 14 días y sin excepción, FALLA; con
 # la excepción de seguridad, PASA y su motivo literal sale en la línea. Los
 # subpaquetes (busybox-binsh, ssl_client, libcrypto3 y libssl3) salen de la
-# misma compilación que su origen (busybox u openssl). Leído el 15 de
-# diciembre de 2026: cada versión es la última de su rama ese día. Literal,
+# misma compilación que su origen (busybox u openssl), y login.defs y passwd
+# de la de shadow. Leído el 15 de diciembre de 2026: cada versión es la
+# última de su rama ese día (shadow, DSA-6714-1, leído el 16 de diciembre en
+# data/DSA/list; entra con la excepción de seguridad). Las filas de shadow
+# van en una sola línea cada una: los mutantes 410 y 411 de verificar_ci.py
+# las anclan por línea. Literal,
 # solo con literales (verificar_ci.py lo lee con ast.literal_eval y exige que
 # sus paquetes sean exactamente los de cada Dockerfile).
 VERSIONES_EXACTAS = {
@@ -660,6 +664,9 @@ VERSIONES_EXACTAS = {
                   "DSA-6693-1 arregla CVE-2026-136270 (HIGH): excepcion de seguridad"),
         "libc-bin": ("2.41-12+deb13u6", "2026-12-08T23:59:59Z",
                      "DSA-6693-1 arregla CVE-2026-136270 (HIGH): excepcion de seguridad"),
+        # shadow (login.defs y passwd): DSA-6714-1, 15 de diciembre de 2026.
+        "login.defs": ("1:4.17.5-0+deb13u1", "2026-12-15T23:59:59Z", "DSA-6714-1 arregla CVE-2026-150246 (HIGH): excepcion de seguridad"),
+        "passwd": ("1:4.17.5-0+deb13u1", "2026-12-15T23:59:59Z", "DSA-6714-1 arregla CVE-2026-150246 (HIGH): excepcion de seguridad"),
         # openssl: DSA-6682-1, 4 de diciembre de 2026.
         "libssl3t64": ("3.5.10-1~deb13u1", "2026-12-04T23:59:59Z",
                        "DSA-6682-1 arregla CVE-2026-107494 y CVE-2026-124709 (HIGH): excepcion de seguridad"),
@@ -725,7 +732,8 @@ BASE_CONTROL = {
 }
 INSTALADAS_BASE = {
     "api": {"libc6": "2.41-12+deb13u5", "libc-bin": "2.41-12+deb13u5", "libssl3t64": "3.5.9-1~deb13u1",
-            "openssl": "3.5.9-1~deb13u1", "openssl-provider-legacy": "3.5.9-1~deb13u1", "libzstd1": "1.5.7+dfsg-1"},
+            "openssl": "3.5.9-1~deb13u1", "openssl-provider-legacy": "3.5.9-1~deb13u1", "libzstd1": "1.5.7+dfsg-1",
+            "login.defs": "1:4.17.4-2", "passwd": "1:4.17.4-2"},
     "caddy": {"busybox": "1.37.0-r31", "busybox-binsh": "1.37.0-r31", "ssl_client": "1.37.0-r31",
               "libcrypto3": "3.5.9-r0", "libssl3": "3.5.9-r0"},
     "postgres": {"busybox": "1.37.0-r31", "busybox-binsh": "1.37.0-r31", "ssl_client": "1.37.0-r31",

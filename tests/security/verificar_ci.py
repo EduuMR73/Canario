@@ -20,7 +20,7 @@ y apt de los Dockerfiles contra VERSIONES_EXACTAS de verificar_escaneos.py, la
 orden de apt como doble literal, redis en producción, las formas cerradas de e)
 y los pares de su comparador), y B: los overrides de spa/package.json con la
 copia literal de su criterio en verificar_escaneos.py, comparada por AST.
-Después aplica 407 mutantes, cada
+Después aplica 411 mutantes, cada
 uno sobre una copia en memoria, y exige que salga
 su motivo literal entre los motivos (o entre los SIN CONCLUSION, en los
 mutantes de la firma y de los prefijos) (plan del CI, v3 §5.1 a v9, y oleada 1). Los de ejecución (MUTANTES_EJECUCION) se miden con
@@ -110,7 +110,11 @@ CONCLUSION. Son package.json sin el override de semver (398), los dos
 padres arreglados (399), dos copias de semver en el lock (400), un padre en
 rango y un padre sin semver (401 y 406), la copia del criterio cambiada en
 la batería (402 a 404), el override sin regenerar el lock (405) y una
-entrada de OVERRIDES_MOTIVO sin su override (407).
+entrada de OVERRIDES_MOTIVO sin su override (407). 408 a 411, los de shadow
+en la imagen de la API (plan api shadow v1.1, §4, DSA-6714-1), estáticos y
+de _reglas_c4: el Dockerfile sin passwd en la orden de apt (408), la fila de
+passwd renombrada (409), la excepción de login.defs sin motivo (410) y la
+fila de passwd sin fecha (411).
 Además, 6 casos de YAML fuera del subconjunto que se admite tienen que dar SIN
 CONCLUSION.
 
@@ -2817,7 +2821,7 @@ DOCKERFILES_C4 = {"Dockerfile": "api", "proxy/Dockerfile": "caddy", "db/Dockerfi
                   "redis_imagen/Dockerfile": "redis", "mailpit/Dockerfile": "mailpit"}
 # - la orden de apt de la API, doble literal: tiene que ser igual a
 #   ORDEN_APT_API de la batería y a la única línea RUN con apt del Dockerfile;
-ORDEN_APT_API_C4 = ("apt-get update && apt-get install -y --no-install-recommends --only-upgrade libc6 libc-bin "
+ORDEN_APT_API_C4 = ("apt-get update && apt-get install -y --no-install-recommends --only-upgrade libc6 libc-bin login.defs passwd "
                     "libssl3t64 openssl openssl-provider-legacy libzstd1 && rm -rf /var/lib/apt/lists/*")
 # - apk add solo con --no-cache y cada paquete como 'nombre>=versión' (>=: ni
 #   sin versión, ni > ni =); sin apk upgrade, sin otros repositorios y sin
@@ -4679,6 +4683,20 @@ MUTANTES = [
     (407, en_fichero(ESCANEOS, 'OVERRIDES_MOTIVO = {"vite": ',
                      'OVERRIDES_MOTIVO = {"esbuild": (("@angular/build",), (0, 0, 0), "0.0.0"), "vite": '),
      "overrides: claves de OVERRIDES_SPA y OVERRIDES_MOTIVO distintas"),
+    # 408 a 411 (plan api shadow v1.1, §4), los de shadow en la imagen de la
+    # API (DSA-6714-1), estáticos y de _reglas_c4: el Dockerfile sin passwd en
+    # la orden de apt (408; la copia de la batería ya la cubre el 372; login.defs
+    # y passwd van tras libc-bin para no mover las anclas de 363 y 372), la fila
+    # de passwd renombrada (409), la excepción de login.defs sin motivo (410)
+    # y la fila de passwd sin fecha (411).
+    (408, en_fichero(DOCKERFILE, " login.defs passwd libssl3t64", " login.defs libssl3t64"),
+     "C4 apt fuera de ORDEN_APT_API: Dockerfile"),
+    (409, en_fichero(ESCANEOS, '"passwd": ("1:4.17.5-0+deb13u1"', '"passwd_x": ("1:4.17.5-0+deb13u1"'),
+     "C4 paquete del Dockerfile sin fila en VERSIONES_EXACTAS: Dockerfile"),
+    (410, en_fichero(ESCANEOS, '"login.defs": ("1:4.17.5-0+deb13u1", "2026-12-15T23:59:59Z", "DSA-6714-1 arregla CVE-2026-150246 (HIGH): excepcion de seguridad"),', '"login.defs": ("1:4.17.5-0+deb13u1", "2026-12-15T23:59:59Z", ""),'),
+     "C4 fila de VERSIONES_EXACTAS con excepcion sin motivo literal: api login.defs"),
+    (411, en_fichero(ESCANEOS, '"passwd": ("1:4.17.5-0+deb13u1", "2026-12-15T23:59:59Z",', '"passwd": ("1:4.17.5-0+deb13u1", None,'),
+     "C4 fila de VERSIONES_EXACTAS sin fecha literal: api passwd"),
 ]
 # Los mutantes cuyo motivo esperado sale como SIN CONCLUSION, no como motivo.
 MUTANTES_SIN_CONCLUSION = {93, 264, 265}
@@ -4999,8 +5017,8 @@ def bateria(arbol):
         for motivo in sin_conclusion:
             p(f"SIN CONCLUSION control: {motivo}")
     numeros = [n for n, _, _ in MUTANTES]
-    if numeros != list(range(1, 408)):
-        p(f"FALLA la lista de mutantes no es 1-407: {numeros}")
+    if numeros != list(range(1, 412)):
+        p(f"FALLA la lista de mutantes no es 1-411: {numeros}")
         mal = True
     control_k5 = control_k5_estatico(arbol) and control_k5_ejecucion(arbol)
     if not control_k5:
