@@ -182,6 +182,14 @@ Errores reconocidos que no se han corregido antes de la entrega:
 - **La redacción no tiene pantalla.** Tachar una parte de una denuncia (art. 32.2) solo se puede hacer por la API.
 - **L2 falla con el mamparo del login (A2).** En la prueba de estrés L2 del 04/12/2026, las medianas de los p95 de las víctimas (293, 263 y 249 ms) quedan por debajo de sus SLO, pero la prueba da FALLA por el criterio de degradación B1 y porque denuncia y `web_seguimiento` tienen la mediana de errores en 1,00 %, que no es "menos del 1 %". La amenaza "Agotar los hilos de la API con logins" sigue ABIERTA, con severidad ALTA. Detalle en el [informe de pruebas, sección 8](docs/informe-pruebas.md#8-resultados-del-bloque-1-del-04-al-07122026).
 
+### Rojos abiertos del CI
+
+El CI no se debilita para dejarlos pasar: `veredicto` sigue en rojo mientras haya uno. Cada uno tiene su causa y su arreglo previsto.
+
+| Job | Línea literal del log | Run | Causa | Arreglo previsto | Fecha límite |
+|---|---|---|---|---|---|
+| `npm_audit` | `FALLA c) spa/package-lock.json: 1 avisos de npm audit: moderate x1 arreglo elegible el 2026-11-16` | [49741918207](https://github.com/EduuMR73/Canario/actions/runs/49741918207) | [H] Aviso GHSA-rfgr-cjwv-66j6 (CVE-2026-137201, ReDoS de semver), publicado el 15/12/2026, el día antes de la fusión. El lock de la SPA trae semver 7.8.5 (solo para compilar), fijada exacta por @angular/build y @angular/cli 22.2.2. La 7.8.6, que lo arregla, ya cumple los 14 días. | Override `"semver": "7.8.6"` con la comprobación de que sigue haciendo falta para cada padre, su control positivo y sus mutantes (o Angular 22.3.x). [Issue #2](https://github.com/EduuMR73/Canario/issues/2) | 23/12/2026 |
+
 ## Límites aceptados
 
 Decisiones tomadas a sabiendas, con su motivo en la [sección 8 del modelo de amenazas](docs/threat-model.md):
