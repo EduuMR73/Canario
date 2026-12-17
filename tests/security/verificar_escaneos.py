@@ -250,22 +250,51 @@ LOCK_CONTROL = _literales.LOCK_CONTROL
 # vulnerable, primera versión arreglada, versión que declararía un padre ya
 # arreglado, para el control en rango). Es una tupla porque una dependencia
 # puede estar fijada por varios padres, y el override hace falta mientras
-# alguno de ellos declare una versión anterior a la arreglada. vite
-# (CVE-2026-112942, arreglada en la 8.3.3): @angular/build 22.2.x fija vite
-# 8.3.0 exacta; se fuerza la 8.3.4, la que ya usa @angular/build 22.3.0-next,
-# con más de 14 días al fijarla. zod (CVE-2023-54404, arreglada en la 4.6.6):
+# alguno de ellos declare una versión anterior a la arreglada. vite:
+# @angular/build 22.2.x fija vite 8.3.0 exacta, con dos avisos:
+# CVE-2026-112942, arreglada en la 8.3.3, y GHSA-p4f5-76q4-ffq7
+# (CVE-2026-140097, CRITICAL y en el catálogo KEV de CISA; afectadas
+# [8.3.0, 8.3.7)). La arreglada es el máximo de las dos, la 8.3.7. Se fuerza
+# la 8.3.8, con más de 14 días al fijarla (lock regenerado con
+# --before=2026-12-03T00:00:00Z). En vite 8 el código vulnerable del segundo
+# aviso está en el plugin de resolución de vite, que va dentro de rolldown:
+# por eso no basta con la versión de vite y j) comprueba también la rolldown
+# que carga vite (ROLLDOWN_ARREGLADA y siguientes). zod (CVE-2023-54404, arreglada en la 4.6.6):
 # @angular/cli 22.2.x fija zod 4.6.5 exacta; la 4.6.6 se publicó el 11 de
 # octubre de 2026. semver (GHSA-rfgr-cjwv-66j6, CVE-2026-137201, ReDoS,
 # arreglada en la 7.8.6): @angular/build y @angular/cli 22.2.2 fijan semver
-# 7.8.5 exacta; la 7.8.6 se publicó el 2 de noviembre de 2026. Las cuatro
-# definiciones (OVERRIDES_SPA, OVERRIDES_MOTIVO, version y
-# override_necesario) tienen una copia literal en verificar_ci.py, que las
+# 7.8.5 exacta; la 7.8.6 se publicó el 2 de noviembre de 2026. Estas
+# definiciones (OVERRIDES_SPA, OVERRIDES_MOTIVO, version,
+# override_necesario y las de la rolldown de vite, de ROLLDOWN_ARREGLADA a
+# comprobar_tripwire) tienen una copia literal en verificar_ci.py, que las
 # compara por AST y evalúa el lock con su copia: un cambio aquí sin cambiar
 # allí es un rojo visible, no un criterio distinto en cada batería.
-OVERRIDES_SPA = {"vite": "8.3.4", "zod": "4.6.6", "semver": "7.8.6"}
-OVERRIDES_MOTIVO = {"vite": (("@angular/build",), (8, 3, 3), "8.3.4"),
+OVERRIDES_SPA = {"vite": "8.3.8", "zod": "4.6.6", "semver": "7.8.6"}
+OVERRIDES_MOTIVO = {"vite": (("@angular/build",), (8, 3, 7), "8.3.8"),
                     "zod": (("@angular/cli",), (4, 6, 6), "4.6.6"),
                     "semver": (("@angular/build", "@angular/cli"), (7, 8, 6), "7.8.6")}
+# La rolldown que carga vite (GHSA-p4f5-76q4-ffq7). vite 8.3.7 y 8.3.8 piden
+# rolldown ~1.2.18, la primera arreglada que se puede instalar desde npm.
+# Cuenta la rolldown que carga vite: la anidada en node_modules/vite y, solo
+# si no existe, la de nivel superior (como resuelve Node). El código nativo
+# va en los @rolldown/binding-*, así que cada binding tiene que llevar
+# exactamente la versión de esa rolldown: uno de otra versión ejecutaría el
+# código viejo. Solo los binding-linux-*, porque la imagen de compilación es
+# Linux (node:24.20.0-alpine3.23, musl): el lock tiene en el nivel superior
+# @rolldown/binding-wasm32-wasi 1.2.19 junto a la rolldown 1.2.8, y mirar
+# todos los binding-* daría un FALLA falso. BINDING_MUSL es el binario de esa
+# imagen en x86_64 (la arquitectura del runner del CI es un supuesto): se
+# exige que esté, para que el que se ejecuta pase por la comprobación.
+ROLLDOWN_ARREGLADA = (1, 2, 18)
+BINDING_MUSL = "@rolldown/binding-linux-x64-musl"
+# Tripwire: la rolldown 1.2.8 de nivel superior, que fija @angular/build
+# 22.2.2, lleva el código vulnerable, pero Angular no lo alcanza según la
+# lectura de su código (solo llama a rolldown({input, plugins}) en
+# chunk-optimizer.js:243-244, sin rolldown/experimental ni viteResolvePlugin;
+# no es una prueba ejecutada). Ese análisis vale solo para esa versión y con
+# vite exacta: si @angular/build declara otra rolldown o un rango de vite, j)
+# falla para que se repita.
+ROLLDOWN_BUILD = "1.2.8"
 # Regla de los 14 días (docs/threat-model.md, 6.17) sobre lo que cambia en el
 # lock. Control: vite 8.3.4 (publicada el 8 de octubre) evaluada como si
 # hoy fuera el 9 de octubre tiene menos de 14 días.
@@ -2950,11 +2979,92 @@ def override_necesario(lock, nombre):
     return any(d < arreglada for d in declaradas)
 
 
+def rolldown_de_vite(lock):
+    """(prefijo, versión) de la rolldown que carga vite: exactamente
+    node_modules/vite/node_modules/rolldown y, solo si esa entrada no existe,
+    node_modules/rolldown. prefijo es el node_modules donde están sus
+    bindings. (None, None) si no hay ninguna: no se decide."""
+    paquetes = lock.get("packages") or {}
+    for prefijo in ("node_modules/vite/node_modules/", "node_modules/"):
+        if f"{prefijo}rolldown" in paquetes:
+            return prefijo, (paquetes[f"{prefijo}rolldown"] or {}).get("version")
+    return None, None
+
+
+def comprobar_rolldown(lock):
+    """(bien, texto) de la rolldown que carga vite: bien si es la
+    ROLLDOWN_ARREGLADA o posterior. Sin rolldown, o sin versión exacta
+    X.Y.Z, no se decide y es False, nunca True."""
+    prefijo, numero = rolldown_de_vite(lock)
+    texto_arreglada = ".".join(map(str, ROLLDOWN_ARREGLADA))
+    if prefijo is None:
+        return False, ("j) la rolldown que carga vite: el lock no permite decidirlo (sin rolldown anidada en vite "
+                       "ni de nivel superior)")
+    if version(numero) is None:
+        return False, (f"j) la rolldown que carga vite: el lock no permite decidirlo (sin version exacta X.Y.Z: "
+                       f"{numero})")
+    if version(numero) < ROLLDOWN_ARREGLADA:
+        return False, f"j) la rolldown que carga vite es anterior a la {texto_arreglada} ({numero})"
+    return True, f"j) la rolldown que carga vite es la {texto_arreglada} o posterior ({numero})"
+
+
+def comprobar_bindings(lock):
+    """[(bien, texto)]: una línea por cada @rolldown/binding-linux-* del
+    node_modules de la rolldown que carga vite, bien si tiene exactamente su
+    versión, y una más que exige BINDING_MUSL entre ellos. Sin rolldown o
+    sin ningún binding-linux-*, no se decide y es False."""
+    prefijo, numero = rolldown_de_vite(lock)
+    if prefijo is None:
+        return [(False, "j) los bindings de la rolldown que carga vite: el lock no permite decidirlo (sin rolldown)")]
+    patron = re.escape(prefijo) + r"@rolldown/binding-linux-[^/]+"
+    bindings = {ruta[len(prefijo):]: (datos or {}).get("version")
+                for ruta, datos in (lock.get("packages") or {}).items() if re.fullmatch(patron, ruta)}
+    if not bindings:
+        return [(False, f"j) ningun @rolldown/binding-linux-* junto a la rolldown que carga vite ({numero}): "
+                        "el lock no permite decidirlo")]
+    lineas = []
+    for nombre, declarada in sorted(bindings.items()):
+        relacion = "coincide" if declarada == numero else "no coincide"
+        lineas.append((declarada == numero,
+                       f"j) {nombre} {declarada} {relacion} con la rolldown que carga vite ({numero})"))
+    lineas.append((BINDING_MUSL in bindings, f"j) el lock tiene {BINDING_MUSL} junto a la rolldown que carga vite"))
+    return lineas
+
+
+def comprobar_tripwire(lock):
+    """[(bien, texto)]: @angular/build declara rolldown exactamente
+    ROLLDOWN_BUILD y vite como versión exacta X.Y.Z, lo que supone el
+    análisis de alcance de la rolldown de nivel superior."""
+    dependencias = ((lock.get("packages") or {}).get("node_modules/@angular/build") or {}).get("dependencies") or {}
+    rolldown, vite = dependencias.get("rolldown"), dependencias.get("vite")
+    if rolldown == ROLLDOWN_BUILD:
+        texto_rolldown = (f"j) @angular/build declara rolldown {rolldown}, la del analisis de alcance "
+                          "(chunk-optimizer.js:243)")
+    else:
+        texto_rolldown = (f"j) @angular/build declara rolldown {rolldown}, no la {ROLLDOWN_BUILD} del analisis "
+                          "de alcance (chunk-optimizer.js:243)")
+    exacta = version(vite) is not None
+    texto_vite = f"j) @angular/build declara vite {'con' if exacta else 'sin'} version exacta X.Y.Z ({vite})"
+    return [(rolldown == ROLLDOWN_BUILD, texto_rolldown), (exacta, texto_vite)]
+
+
 def lock_sintetico(nombre, declaradas):
     """Un lock mínimo para los controles de j): cada padre de declaradas con
     la versión (o el rango) de nombre que declara."""
     return {"packages": {f"node_modules/{padre}": {"dependencies": {nombre: declarada}}
                          for padre, declarada in declaradas.items()}}
+
+
+def lock_rolldown_sintetico(rolldown, bindings):
+    """Un lock mínimo para los controles de la rolldown de vite: vite, la
+    rolldown anidada en vite con esa versión (None: sin ella, y tampoco de
+    nivel superior) y sus bindings anidados, {nombre: versión}."""
+    paquetes = {"node_modules/vite": {"version": "8.3.8"}}
+    if rolldown is not None:
+        paquetes["node_modules/vite/node_modules/rolldown"] = {"version": rolldown}
+    for nombre, numero in bindings.items():
+        paquetes[f"node_modules/vite/node_modules/{nombre}"] = {"version": numero}
+    return {"packages": paquetes}
 
 
 def entradas_cambiadas(lock, lock_antes):
@@ -3097,6 +3207,43 @@ def seccion_j():
             texto = (f"j) el override de {nombre}: el lock no permite decidir si hace falta (algun padre de {lista} "
                      "sin version exacta X.Y.Z)")
         negativo(texto, necesario is True, all(controles))
+
+    # La rolldown que carga vite (GHSA-p4f5-76q4-ffq7): su versión, sus
+    # bindings linux y el tripwire de @angular/build, cada uno en su línea.
+    # Controles con locks sintéticos y versiones literales, uno por línea:
+    # cubren el FALLA y el PASA de cada comprobación y el caso sin rolldown,
+    # que no se decide y nunca puede pasar. En el PASA de los bindings va un
+    # binding-wasm32-wasi de otra versión, que no se mira. Si falla
+    # cualquiera, las negativas son SIN CONCLUSION.
+    bindings_ok = {"@rolldown/binding-linux-arm64-musl": "1.2.19", "@rolldown/binding-linux-x64-gnu": "1.2.19"}
+    angular_build = "node_modules/@angular/build"
+    controles_rolldown = [
+        (comprobar_rolldown(lock_rolldown_sintetico("1.2.13", {}))[0] is False,
+         "con la rolldown anidada en vite en la 1.2.13 la linea de la rolldown da FALLA"),
+        (comprobar_rolldown(lock_rolldown_sintetico("1.2.18", {}))[0] is True,
+         "con la rolldown anidada en vite en la 1.2.18 la linea de la rolldown da PASA"),
+        (rolldown_de_vite(lock_rolldown_sintetico(None, {})) == (None, None)
+         and comprobar_rolldown(lock_rolldown_sintetico(None, {}))[0] is False,
+         "sin rolldown anidada ni de nivel superior no se decide y la linea de la rolldown da FALLA"),
+        ([b for b, _ in comprobar_tripwire(
+            {"packages": {angular_build: {"dependencies": {"rolldown": "1.2.9", "vite": "8.3.0"}}}})] == [False, True],
+         "con @angular/build declarando rolldown 1.2.9 sale el motivo del tripwire"),
+        ([b for b, _ in comprobar_tripwire(
+            {"packages": {angular_build: {"dependencies": {"rolldown": "1.2.8", "vite": "8.3.0"}}}})] == [True, True],
+         "con @angular/build declarando rolldown 1.2.8 y vite 8.3.0 no sale ningun motivo del tripwire"),
+        (not all(b for b, _ in comprobar_bindings(lock_rolldown_sintetico(
+            "1.2.19", {**bindings_ok, "@rolldown/binding-linux-x64-musl": "1.2.13"}))),
+         "con la rolldown anidada en la 1.2.19 y su binding-linux-x64-musl en la 1.2.13 los bindings dan FALLA"),
+        (all(b for b, _ in comprobar_bindings(lock_rolldown_sintetico(
+            "1.2.19", {**bindings_ok, "@rolldown/binding-linux-x64-musl": "1.2.19",
+                       "@rolldown/binding-wasm32-wasi": "1.2.13"}))),
+         "con la rolldown anidada en la 1.2.19 y todos sus binding-linux-* en la 1.2.19 los bindings dan PASA"),
+    ]
+    for cumple, texto in controles_rolldown:
+        pasa(cumple, f"j) control: {texto}")
+    control_rolldown = all(cumple for cumple, _ in controles_rolldown)
+    for bien, texto in [comprobar_rolldown(lock), *comprobar_bindings(lock), *comprobar_tripwire(lock)]:
+        negativo(texto, bien, control_rolldown)
 
     # Lo que cambia en el lock respecto a HEAD, con su fecha, para revisarlo
     # en el commit, y la regla de los 14 días. Control: vite 8.3.4 evaluada

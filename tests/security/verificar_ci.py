@@ -20,7 +20,7 @@ y apt de los Dockerfiles contra VERSIONES_EXACTAS de verificar_escaneos.py, la
 orden de apt como doble literal, redis en producción, las formas cerradas de e)
 y los pares de su comparador), y B: los overrides de spa/package.json con la
 copia literal de su criterio en verificar_escaneos.py, comparada por AST.
-Después aplica 411 mutantes, cada
+Después aplica 419 mutantes, cada
 uno sobre una copia en memoria, y exige que salga
 su motivo literal entre los motivos (o entre los SIN CONCLUSION, en los
 mutantes de la firma y de los prefijos) (plan del CI, v3 §5.1 a v9, y oleada 1). Los de ejecución (MUTANTES_EJECUCION) se miden con
@@ -114,7 +114,16 @@ entrada de OVERRIDES_MOTIVO sin su override (407). 408 a 411, los de shadow
 en la imagen de la API (plan api shadow v1.1, §4, DSA-6714-1), estáticos y
 de _reglas_c4: el Dockerfile sin passwd en la orden de apt (408), la fila de
 passwd renombrada (409), la excepción de login.defs sin motivo (410) y la
-fila de passwd sin fecha (411).
+fila de passwd sin fecha (411). 412 a 419, los de QV (plan QV v2.1, §4,
+GHSA-p4f5-76q4-ffq7), estáticos y de _reglas_overrides: el lock con vite
+8.3.4 (412), la arreglada de vite bajada a la 8.3.3 en la batería (413),
+@angular/build declarando ya vite 8.3.7 (414, con su control de frontera:
+con la 8.3.6 no sale ningún motivo; si falla, es SIN CONCLUSION), la
+rolldown anidada en vite en la 1.2.13 (415), sin ella, con lo que vite cae
+en la rolldown 1.2.8 de nivel superior (416), @angular/build declarando
+rolldown 1.2.9 (417), el umbral ROLLDOWN_ARREGLADA bajado a la 1.2.13 en la
+batería (418) y @rolldown/binding-linux-x64-musl anidado en la 1.2.13 con
+la rolldown en la 1.2.19 (419).
 Además, 6 casos de YAML fuera del subconjunto que se admite tienen que dar SIN
 CONCLUSION.
 
@@ -3001,19 +3010,28 @@ def _reglas_c4(arbol, motivos):
 # B (plan semver B v1.2, §2 y §3): los overrides de spa/package.json. El
 # criterio (qué override hace falta, cuál sobra y cuándo no se puede decidir)
 # tiene una sola implementación, la de j) en verificar_escaneos.py. Aquí va
-# una copia literal de sus cuatro definiciones, escrita a mano y comparada
-# por AST (como las formas cerradas de C4): si la batería cambia el criterio
-# sin cambiar la copia, sale un motivo. Con esa copia, y nunca con código del
+# una copia literal de sus definiciones, escrita a mano y comparada por AST
+# (como las formas cerradas de C4): si la batería cambia el criterio sin
+# cambiar la copia, sale un motivo. Con esa copia, y nunca con código del
 # árbol, se evalúan el package.json y el lock reales, así que un lock que
 # deja de necesitar un override (o que no permite decidirlo) da rojo aquí,
-# sin Docker ni red, y no solo en escaneos.
+# sin Docker ni red, y no solo en escaneos. QV (plan QV v2.1, §3): la copia
+# lleva también las definiciones de la rolldown que carga vite
+# (GHSA-p4f5-76q4-ffq7): el umbral, el binding de musl, la rolldown que
+# declara @angular/build, la función que localiza la rolldown de vite y las
+# tres comprobaciones, que devuelven sus líneas con el texto de j).
 PAQUETE_SPA = "spa/package.json"
 LOCK_SPA = "spa/package-lock.json"
-NOMBRES_OVERRIDES = ("OVERRIDES_SPA", "OVERRIDES_MOTIVO", "version", "override_necesario")
-FORMAS_OVERRIDES = r'''OVERRIDES_SPA = {"vite": "8.3.4", "zod": "4.6.6", "semver": "7.8.6"}
-OVERRIDES_MOTIVO = {"vite": (("@angular/build",), (8, 3, 3), "8.3.4"),
+NOMBRES_OVERRIDES = ("OVERRIDES_SPA", "OVERRIDES_MOTIVO", "ROLLDOWN_ARREGLADA", "BINDING_MUSL", "ROLLDOWN_BUILD",
+                     "version", "override_necesario", "rolldown_de_vite", "comprobar_rolldown",
+                     "comprobar_bindings", "comprobar_tripwire")
+FORMAS_OVERRIDES = r'''OVERRIDES_SPA = {"vite": "8.3.8", "zod": "4.6.6", "semver": "7.8.6"}
+OVERRIDES_MOTIVO = {"vite": (("@angular/build",), (8, 3, 7), "8.3.8"),
                     "zod": (("@angular/cli",), (4, 6, 6), "4.6.6"),
                     "semver": (("@angular/build", "@angular/cli"), (7, 8, 6), "7.8.6")}
+ROLLDOWN_ARREGLADA = (1, 2, 18)
+BINDING_MUSL = "@rolldown/binding-linux-x64-musl"
+ROLLDOWN_BUILD = "1.2.8"
 
 
 def version(texto):
@@ -3035,6 +3053,75 @@ def override_necesario(lock, nombre):
     if None in declaradas:
         return None
     return any(d < arreglada for d in declaradas)
+
+
+def rolldown_de_vite(lock):
+    """(prefijo, versión) de la rolldown que carga vite: exactamente
+    node_modules/vite/node_modules/rolldown y, solo si esa entrada no existe,
+    node_modules/rolldown. prefijo es el node_modules donde están sus
+    bindings. (None, None) si no hay ninguna: no se decide."""
+    paquetes = lock.get("packages") or {}
+    for prefijo in ("node_modules/vite/node_modules/", "node_modules/"):
+        if f"{prefijo}rolldown" in paquetes:
+            return prefijo, (paquetes[f"{prefijo}rolldown"] or {}).get("version")
+    return None, None
+
+
+def comprobar_rolldown(lock):
+    """(bien, texto) de la rolldown que carga vite: bien si es la
+    ROLLDOWN_ARREGLADA o posterior. Sin rolldown, o sin versión exacta
+    X.Y.Z, no se decide y es False, nunca True."""
+    prefijo, numero = rolldown_de_vite(lock)
+    texto_arreglada = ".".join(map(str, ROLLDOWN_ARREGLADA))
+    if prefijo is None:
+        return False, ("j) la rolldown que carga vite: el lock no permite decidirlo (sin rolldown anidada en vite "
+                       "ni de nivel superior)")
+    if version(numero) is None:
+        return False, (f"j) la rolldown que carga vite: el lock no permite decidirlo (sin version exacta X.Y.Z: "
+                       f"{numero})")
+    if version(numero) < ROLLDOWN_ARREGLADA:
+        return False, f"j) la rolldown que carga vite es anterior a la {texto_arreglada} ({numero})"
+    return True, f"j) la rolldown que carga vite es la {texto_arreglada} o posterior ({numero})"
+
+
+def comprobar_bindings(lock):
+    """[(bien, texto)]: una línea por cada @rolldown/binding-linux-* del
+    node_modules de la rolldown que carga vite, bien si tiene exactamente su
+    versión, y una más que exige BINDING_MUSL entre ellos. Sin rolldown o
+    sin ningún binding-linux-*, no se decide y es False."""
+    prefijo, numero = rolldown_de_vite(lock)
+    if prefijo is None:
+        return [(False, "j) los bindings de la rolldown que carga vite: el lock no permite decidirlo (sin rolldown)")]
+    patron = re.escape(prefijo) + r"@rolldown/binding-linux-[^/]+"
+    bindings = {ruta[len(prefijo):]: (datos or {}).get("version")
+                for ruta, datos in (lock.get("packages") or {}).items() if re.fullmatch(patron, ruta)}
+    if not bindings:
+        return [(False, f"j) ningun @rolldown/binding-linux-* junto a la rolldown que carga vite ({numero}): "
+                        "el lock no permite decidirlo")]
+    lineas = []
+    for nombre, declarada in sorted(bindings.items()):
+        relacion = "coincide" if declarada == numero else "no coincide"
+        lineas.append((declarada == numero,
+                       f"j) {nombre} {declarada} {relacion} con la rolldown que carga vite ({numero})"))
+    lineas.append((BINDING_MUSL in bindings, f"j) el lock tiene {BINDING_MUSL} junto a la rolldown que carga vite"))
+    return lineas
+
+
+def comprobar_tripwire(lock):
+    """[(bien, texto)]: @angular/build declara rolldown exactamente
+    ROLLDOWN_BUILD y vite como versión exacta X.Y.Z, lo que supone el
+    análisis de alcance de la rolldown de nivel superior."""
+    dependencias = ((lock.get("packages") or {}).get("node_modules/@angular/build") or {}).get("dependencies") or {}
+    rolldown, vite = dependencias.get("rolldown"), dependencias.get("vite")
+    if rolldown == ROLLDOWN_BUILD:
+        texto_rolldown = (f"j) @angular/build declara rolldown {rolldown}, la del analisis de alcance "
+                          "(chunk-optimizer.js:243)")
+    else:
+        texto_rolldown = (f"j) @angular/build declara rolldown {rolldown}, no la {ROLLDOWN_BUILD} del analisis "
+                          "de alcance (chunk-optimizer.js:243)")
+    exacta = version(vite) is not None
+    texto_vite = f"j) @angular/build declara vite {'con' if exacta else 'sin'} version exacta X.Y.Z ({vite})"
+    return [(rolldown == ROLLDOWN_BUILD, texto_rolldown), (exacta, texto_vite)]
 '''
 # Anclas de los mutantes y del control (b) en el lock (8 espacios de
 # sangría). "semver": "7.8.5" aparece dos veces, una por padre, así que cada
@@ -3043,6 +3130,49 @@ def override_necesario(lock, nombre):
 # en el de @angular/cli.
 ANCLA_BUILD_SPA = '        "sass-embedded": "1.104.1",\n        "semver": "7.8.5",'
 ANCLA_CLI_SPA = '        "parse5-html-rewriting-stream": "8.0.1",\n        "semver": "7.8.5",'
+# QV: la vite que declara @angular/build (la única "vite": "8.3.0" del lock),
+# para el mutante 414 y su control de frontera.
+ANCLA_VITE_BUILD_SPA = '        "vite": "8.3.0",'
+# QV: el bloque entero de la rolldown anidada en vite, tal como está en el
+# lock, para el mutante 416 (sin él, vite cae en la rolldown 1.2.8 de nivel
+# superior). Una línea del lock por elemento.
+BLOQUE_ROLLDOWN_VITE_SPA = "".join((
+    '    "node_modules/vite/node_modules/rolldown": {\n',
+    '      "version": "1.2.19",\n',
+    '      "resolved": "https://registry.npmjs.org/rolldown/-/rolldown-1.2.19.tgz",\n',
+    '      "integrity": "sha512-QIiV1J9d0pzN4jeeTH4sjPy0AZ6cAy2cG0ExeoE1+U8Rvj+hR3gYkokx0YbeUNGlZqiQJJ2utcETe0oKXwzsuA==",\n',
+    '      "dev": true,\n',
+    '      "license": "MIT",\n',
+    '      "dependencies": {\n',
+    '        "@oxc-project/types": "=0.156.0",\n',
+    '        "@rolldown/pluginutils": "^1.0.0"\n',
+    '      },\n',
+    '      "bin": {\n',
+    '        "rolldown": "bin/cli.mjs"\n',
+    '      },\n',
+    '      "engines": {\n',
+    '        "node": "^20.19.0 || >=22.12.0"\n',
+    '      },\n',
+    '      "optionalDependencies": {\n',
+    '        "@rolldown/binding-android-arm-eabi": "1.2.19",\n',
+    '        "@rolldown/binding-android-arm64": "1.2.19",\n',
+    '        "@rolldown/binding-darwin-arm64": "1.2.19",\n',
+    '        "@rolldown/binding-darwin-x64": "1.2.19",\n',
+    '        "@rolldown/binding-freebsd-x64": "1.2.19",\n',
+    '        "@rolldown/binding-linux-arm-gnueabihf": "1.2.19",\n',
+    '        "@rolldown/binding-linux-arm64-gnu": "1.2.19",\n',
+    '        "@rolldown/binding-linux-arm64-musl": "1.2.19",\n',
+    '        "@rolldown/binding-linux-ppc64-gnu": "1.2.19",\n',
+    '        "@rolldown/binding-linux-s390x-gnu": "1.2.19",\n',
+    '        "@rolldown/binding-linux-x64-gnu": "1.2.19",\n',
+    '        "@rolldown/binding-linux-x64-musl": "1.2.19",\n',
+    '        "@rolldown/binding-openharmony-arm64": "1.2.19",\n',
+    '        "@rolldown/binding-wasm32-wasi": "1.2.19",\n',
+    '        "@rolldown/binding-win32-arm64-msvc": "1.2.19",\n',
+    '        "@rolldown/binding-win32-x64-msvc": "1.2.19"\n',
+    '      }\n',
+    '    },\n',
+))
 
 
 def _json_del_arbol(arbol, ruta):
@@ -3058,9 +3188,9 @@ def _json_del_arbol(arbol, ruta):
 def _reglas_overrides(arbol, motivos):
     """B: la copia de FORMAS_OVERRIDES igual por AST a la de la batería, las
     mismas claves en OVERRIDES_SPA y OVERRIDES_MOTIVO, y, con la copia, los
-    overrides de spa/package.json, una sola copia instalada en el lock y que
-    cada override siga haciendo falta. Los motivos de j) son las líneas de
-    escaneos sin el prefijo. None (el lock no permite decidir) es motivo,
+    overrides de spa/package.json, una sola copia instalada en el lock, que
+    cada override siga haciendo falta y la rolldown que carga vite (QV). Los
+    motivos de j) son las líneas de escaneos sin el prefijo. None (el lock no permite decidir) es motivo,
     como en escaneos: no decidir no puede pasar por "hace falta"."""
     escaneos = _modulo(arbol, ESCANEOS)
     copia = _definiciones(ast.parse(FORMAS_OVERRIDES), set(NOMBRES_OVERRIDES))
@@ -3099,6 +3229,13 @@ def _reglas_overrides(arbol, motivos):
         elif necesario is not True:
             motivos.append(f"j) el override de {nombre}: el lock no permite decidir si hace falta (algun padre de "
                            f"{lista} sin version exacta X.Y.Z)")
+    # QV: la rolldown que carga vite, sus bindings linux y el tripwire de
+    # @angular/build, con la copia. Cada línea que en escaneos daría FALLA es
+    # un motivo con su mismo texto; no decidir también lo es.
+    for bien, texto in [espacio["comprobar_rolldown"](lock), *espacio["comprobar_bindings"](lock),
+                        *espacio["comprobar_tripwire"](lock)]:
+        if not bien:
+            motivos.append(texto)
 
 
 def revisar(arbol):
@@ -4653,7 +4790,7 @@ MUTANTES = [
     # el lock; 406, @angular/cli sin semver (no se decide, por ausencia); 407,
     # una entrada de OVERRIDES_MOTIVO sin su override.
     (398, en_fichero(PAQUETE_SPA, ',\n    "semver": "7.8.6"', ""),
-     "j) spa/package.json: overrides exactamente {'vite': '8.3.4', 'zod': '4.6.6', 'semver': '7.8.6'}"),
+     "j) spa/package.json: overrides exactamente {'vite': '8.3.8', 'zod': '4.6.6', 'semver': '7.8.6'}"),
     (399, en_fichero_varios(LOCK_SPA, [
         (ANCLA_BUILD_SPA, '        "sass-embedded": "1.104.1",\n        "semver": "7.8.6",'),
         (ANCLA_CLI_SPA, '        "parse5-html-rewriting-stream": "8.0.1",\n        "semver": "7.8.6",')]),
@@ -4671,8 +4808,8 @@ MUTANTES = [
     (403, en_fichero(ESCANEOS, '"semver": (("@angular/build", "@angular/cli"), (7, 8, 6), "7.8.6")',
                      '"semver": (("@angular/build",), (7, 8, 6), "7.8.6")'),
      "overrides: OVERRIDES_MOTIVO distinta de la copia: tests/security/verificar_escaneos.py"),
-    (404, en_fichero(ESCANEOS, 'OVERRIDES_SPA = {"vite": "8.3.4", "zod": "4.6.6", "semver": "7.8.6"}',
-                     'OVERRIDES_SPA = {"vite": "8.3.4", "zod": "4.6.6"}'),
+    (404, en_fichero(ESCANEOS, 'OVERRIDES_SPA = {"vite": "8.3.8", "zod": "4.6.6", "semver": "7.8.6"}',
+                     'OVERRIDES_SPA = {"vite": "8.3.8", "zod": "4.6.6"}'),
      "overrides: OVERRIDES_SPA distinta de la copia: tests/security/verificar_escaneos.py"),
     (405, en_fichero(LOCK_SPA, '    "node_modules/semver": {\n      "version": "7.8.6",\n',
                      '    "node_modules/semver": {\n      "version": "7.8.5",\n'),
@@ -4697,6 +4834,38 @@ MUTANTES = [
      "C4 fila de VERSIONES_EXACTAS con excepcion sin motivo literal: api login.defs"),
     (411, en_fichero(ESCANEOS, '"passwd": ("1:4.17.5-0+deb13u1", "2026-12-15T23:59:59Z",', '"passwd": ("1:4.17.5-0+deb13u1", None,'),
      "C4 fila de VERSIONES_EXACTAS sin fecha literal: api passwd"),
+    # 412 a 419 (plan QV v2.1, §4), los del override de vite 8.3.8 y la
+    # rolldown que carga vite (GHSA-p4f5-76q4-ffq7), estáticos y de
+    # _reglas_overrides: el lock con la vite de antes (412), la arreglada de
+    # la batería bajada a la 8.3.3 (413), @angular/build ya en la 8.3.7, con
+    # su control de frontera en la 8.3.6 (414), la rolldown anidada en la
+    # 1.2.13 (415), sin la rolldown anidada, que cae en la 1.2.8 de nivel
+    # superior (416), @angular/build declarando otra rolldown (417), el umbral
+    # de la batería bajado a la 1.2.13 (418) y el binding de musl anidado en
+    # otra versión que su rolldown (419).
+    (412, en_fichero(LOCK_SPA, '    "node_modules/vite": {\n      "version": "8.3.8",\n',
+                     '    "node_modules/vite": {\n      "version": "8.3.4",\n'),
+     "j) el lock instala solo el vite del override (['8.3.4'])"),
+    (413, en_fichero(ESCANEOS, '"vite": (("@angular/build",), (8, 3, 7), "8.3.8")',
+                     '"vite": (("@angular/build",), (8, 3, 3), "8.3.8")'),
+     "overrides: OVERRIDES_MOTIVO distinta de la copia: tests/security/verificar_escaneos.py"),
+    (414, en_fichero(LOCK_SPA, ANCLA_VITE_BUILD_SPA, '        "vite": "8.3.7",'),
+     ("j) el override de vite sobra: ['@angular/build'] declaran la 8.3.7 o posterior; "
+      "retirar el override de vite de spa/package.json")),
+    (415, en_fichero(LOCK_SPA, '    "node_modules/vite/node_modules/rolldown": {\n      "version": "1.2.19",\n',
+                     '    "node_modules/vite/node_modules/rolldown": {\n      "version": "1.2.13",\n'),
+     "j) la rolldown que carga vite es anterior a la 1.2.18 (1.2.13)"),
+    (416, en_fichero(LOCK_SPA, BLOQUE_ROLLDOWN_VITE_SPA, ""),
+     "j) la rolldown que carga vite es anterior a la 1.2.18 (1.2.8)"),
+    (417, en_fichero(LOCK_SPA, '        "rolldown": "1.2.8",\n', '        "rolldown": "1.2.9",\n'),
+     "j) @angular/build declara rolldown 1.2.9, no la 1.2.8 del analisis de alcance (chunk-optimizer.js:243)"),
+    (418, en_fichero(ESCANEOS, "ROLLDOWN_ARREGLADA = (1, 2, 18)", "ROLLDOWN_ARREGLADA = (1, 2, 13)"),
+     "overrides: ROLLDOWN_ARREGLADA distinta de la copia: tests/security/verificar_escaneos.py"),
+    (419, en_fichero(LOCK_SPA, '    "node_modules/vite/node_modules/@rolldown/binding-linux-x64-musl": {\n'
+                               '      "version": "1.2.19",\n',
+                     '    "node_modules/vite/node_modules/@rolldown/binding-linux-x64-musl": {\n'
+                     '      "version": "1.2.13",\n'),
+     "j) @rolldown/binding-linux-x64-musl 1.2.13 no coincide con la rolldown que carga vite (1.2.19)"),
 ]
 # Los mutantes cuyo motivo esperado sale como SIN CONCLUSION, no como motivo.
 MUTANTES_SIN_CONCLUSION = {93, 264, 265}
@@ -4722,6 +4891,10 @@ MUTANTES_AUDITORIA = {234, 235, *range(239, 247)}
 # Los de los overrides de la SPA (plan semver B v1.2, §3); dependen del
 # control (b) de los overrides.
 MUTANTES_OVERRIDES = set(range(398, 408))
+# QV (plan QV v2.1, §3): el 414 (@angular/build ya en la vite 8.3.7) depende
+# del control de frontera: con la 8.3.6, justo antes de la arreglada, no sale
+# ningún motivo.
+MUTANTES_FRONTERA = {414}
 # Control de la auditoría: su autoprueba real tiene que dar OK y contener
 # estas líneas, las de los casos que rompen los mutantes 234, 235 y 239 a 246.
 LINEAS_CONTROL_AUDITORIA = (
@@ -4976,6 +5149,24 @@ def control_overrides(arbol):
     return ok
 
 
+def control_frontera(arbol):
+    """Control de frontera del mutante 414: con @angular/build declarando
+    vite 8.3.6, la última anterior a la arreglada (8.3.7), el override sigue
+    haciendo falta y el árbol no da ningún motivo ni SIN CONCLUSION. Si
+    diera rojo, el 414 no probaría que el umbral está justo en la 8.3.7."""
+    copia = dict(arbol)
+    try:
+        en_fichero(LOCK_SPA, ANCLA_VITE_BUILD_SPA, '        "vite": "8.3.6",')(copia)
+        motivos, sin_conclusion = revisar(copia)
+        ok = not motivos and not sin_conclusion
+    except (MutanteDefectuoso, KeyError, UnicodeDecodeError):
+        # El ancla no está una sola vez o falta el lock: SIN CONCLUSION, no un PASA.
+        ok = False
+    p(("PASA  " if ok else "SIN CONCLUSION ") + "control de frontera de vite: con @angular/build en la vite 8.3.6 "
+      "el override sigue haciendo falta y no sale ningun motivo")
+    return ok
+
+
 def guarda_publicada(arbol):
     """S2: lo que publica publicar_bateria de la copia de ejecutar_ci.py del
     árbol con el token sintético en la línea 1. El módulo se ejecuta solo
@@ -5017,8 +5208,8 @@ def bateria(arbol):
         for motivo in sin_conclusion:
             p(f"SIN CONCLUSION control: {motivo}")
     numeros = [n for n, _, _ in MUTANTES]
-    if numeros != list(range(1, 412)):
-        p(f"FALLA la lista de mutantes no es 1-411: {numeros}")
+    if numeros != list(range(1, 420)):
+        p(f"FALLA la lista de mutantes no es 1-419: {numeros}")
         mal = True
     control_k5 = control_k5_estatico(arbol) and control_k5_ejecucion(arbol)
     if not control_k5:
@@ -5046,10 +5237,14 @@ def bateria(arbol):
     control_ov = control_overrides(arbol)
     if not control_ov:
         mal = True
+    control_fr = control_frontera(arbol)
+    if not control_fr:
+        mal = True
     for n, aplicar, esperado in MUTANTES:
         if (not control or (n == 79 and not control_k6) or (n in MUTANTES_K5 and not control_k5)
                 or (n in MUTANTES_EJECUCION and not control_ej) or (n in MUTANTES_AUDITORIA and not control_aud)
-                or (n in MUTANTES_REGISTRO and not control_reg) or (n in MUTANTES_OVERRIDES and not control_ov)):
+                or (n in MUTANTES_REGISTRO and not control_reg) or (n in MUTANTES_OVERRIDES and not control_ov)
+                or (n in MUTANTES_FRONTERA and not control_fr)):
             # mal ya es True: lo marcó el control que falló.
             p(f"SIN CONCLUSION mutante {n}: el control positivo fallo")
             continue
