@@ -3096,8 +3096,8 @@ def comprobar_bindings(lock):
     bindings = {ruta[len(prefijo):]: (datos or {}).get("version")
                 for ruta, datos in (lock.get("packages") or {}).items() if re.fullmatch(patron, ruta)}
     if not bindings:
-        return [(False, f"j) ningun @rolldown/binding-linux-* junto a la rolldown que carga vite ({numero}): "
-                        "el lock no permite decidirlo")]
+        return [(False, (f"j) ningun @rolldown/binding-linux-* junto a la rolldown que carga vite ({numero}): "
+                         "el lock no permite decidirlo"))]
     lineas = []
     for nombre, declarada in sorted(bindings.items()):
         relacion = "coincide" if declarada == numero else "no coincide"
@@ -3135,44 +3135,45 @@ ANCLA_CLI_SPA = '        "parse5-html-rewriting-stream": "8.0.1",\n        "semv
 ANCLA_VITE_BUILD_SPA = '        "vite": "8.3.0",'
 # QV: el bloque entero de la rolldown anidada en vite, tal como está en el
 # lock, para el mutante 416 (sin él, vite cae en la rolldown 1.2.8 de nivel
-# superior). Una línea del lock por elemento.
-BLOQUE_ROLLDOWN_VITE_SPA = "".join((
-    '    "node_modules/vite/node_modules/rolldown": {\n',
-    '      "version": "1.2.19",\n',
-    '      "resolved": "https://registry.npmjs.org/rolldown/-/rolldown-1.2.19.tgz",\n',
-    '      "integrity": "sha512-QIiV1J9d0pzN4jeeTH4sjPy0AZ6cAy2cG0ExeoE1+U8Rvj+hR3gYkokx0YbeUNGlZqiQJJ2utcETe0oKXwzsuA==",\n',
-    '      "dev": true,\n',
-    '      "license": "MIT",\n',
-    '      "dependencies": {\n',
-    '        "@oxc-project/types": "=0.156.0",\n',
-    '        "@rolldown/pluginutils": "^1.0.0"\n',
-    '      },\n',
-    '      "bin": {\n',
-    '        "rolldown": "bin/cli.mjs"\n',
-    '      },\n',
-    '      "engines": {\n',
-    '        "node": "^20.19.0 || >=22.12.0"\n',
-    '      },\n',
-    '      "optionalDependencies": {\n',
-    '        "@rolldown/binding-android-arm-eabi": "1.2.19",\n',
-    '        "@rolldown/binding-android-arm64": "1.2.19",\n',
-    '        "@rolldown/binding-darwin-arm64": "1.2.19",\n',
-    '        "@rolldown/binding-darwin-x64": "1.2.19",\n',
-    '        "@rolldown/binding-freebsd-x64": "1.2.19",\n',
-    '        "@rolldown/binding-linux-arm-gnueabihf": "1.2.19",\n',
-    '        "@rolldown/binding-linux-arm64-gnu": "1.2.19",\n',
-    '        "@rolldown/binding-linux-arm64-musl": "1.2.19",\n',
-    '        "@rolldown/binding-linux-ppc64-gnu": "1.2.19",\n',
-    '        "@rolldown/binding-linux-s390x-gnu": "1.2.19",\n',
-    '        "@rolldown/binding-linux-x64-gnu": "1.2.19",\n',
-    '        "@rolldown/binding-linux-x64-musl": "1.2.19",\n',
-    '        "@rolldown/binding-openharmony-arm64": "1.2.19",\n',
-    '        "@rolldown/binding-wasm32-wasi": "1.2.19",\n',
-    '        "@rolldown/binding-win32-arm64-msvc": "1.2.19",\n',
-    '        "@rolldown/binding-win32-x64-msvc": "1.2.19"\n',
-    '      }\n',
-    '    },\n',
-))
+# superior). Una línea del lock por línea de código, concatenadas entre
+# paréntesis (ruff FLY002 marca un join sobre literales).
+BLOQUE_ROLLDOWN_VITE_SPA = (
+    '    "node_modules/vite/node_modules/rolldown": {\n'
+    '      "version": "1.2.19",\n'
+    '      "resolved": "https://registry.npmjs.org/rolldown/-/rolldown-1.2.19.tgz",\n'
+    '      "integrity": "sha512-QIiV1J9d0pzN4jeeTH4sjPy0AZ6cAy2cG0ExeoE1+U8Rvj+hR3gYkokx0YbeUNGlZqiQJJ2utcETe0oKXwzsuA==",\n'
+    '      "dev": true,\n'
+    '      "license": "MIT",\n'
+    '      "dependencies": {\n'
+    '        "@oxc-project/types": "=0.156.0",\n'
+    '        "@rolldown/pluginutils": "^1.0.0"\n'
+    '      },\n'
+    '      "bin": {\n'
+    '        "rolldown": "bin/cli.mjs"\n'
+    '      },\n'
+    '      "engines": {\n'
+    '        "node": "^20.19.0 || >=22.12.0"\n'
+    '      },\n'
+    '      "optionalDependencies": {\n'
+    '        "@rolldown/binding-android-arm-eabi": "1.2.19",\n'
+    '        "@rolldown/binding-android-arm64": "1.2.19",\n'
+    '        "@rolldown/binding-darwin-arm64": "1.2.19",\n'
+    '        "@rolldown/binding-darwin-x64": "1.2.19",\n'
+    '        "@rolldown/binding-freebsd-x64": "1.2.19",\n'
+    '        "@rolldown/binding-linux-arm-gnueabihf": "1.2.19",\n'
+    '        "@rolldown/binding-linux-arm64-gnu": "1.2.19",\n'
+    '        "@rolldown/binding-linux-arm64-musl": "1.2.19",\n'
+    '        "@rolldown/binding-linux-ppc64-gnu": "1.2.19",\n'
+    '        "@rolldown/binding-linux-s390x-gnu": "1.2.19",\n'
+    '        "@rolldown/binding-linux-x64-gnu": "1.2.19",\n'
+    '        "@rolldown/binding-linux-x64-musl": "1.2.19",\n'
+    '        "@rolldown/binding-openharmony-arm64": "1.2.19",\n'
+    '        "@rolldown/binding-wasm32-wasi": "1.2.19",\n'
+    '        "@rolldown/binding-win32-arm64-msvc": "1.2.19",\n'
+    '        "@rolldown/binding-win32-x64-msvc": "1.2.19"\n'
+    '      }\n'
+    '    },\n'
+)
 
 
 def _json_del_arbol(arbol, ruta):

@@ -3020,8 +3020,8 @@ def comprobar_bindings(lock):
     bindings = {ruta[len(prefijo):]: (datos or {}).get("version")
                 for ruta, datos in (lock.get("packages") or {}).items() if re.fullmatch(patron, ruta)}
     if not bindings:
-        return [(False, f"j) ningun @rolldown/binding-linux-* junto a la rolldown que carga vite ({numero}): "
-                        "el lock no permite decidirlo")]
+        return [(False, (f"j) ningun @rolldown/binding-linux-* junto a la rolldown que carga vite ({numero}): "
+                         "el lock no permite decidirlo"))]
     lineas = []
     for nombre, declarada in sorted(bindings.items()):
         relacion = "coincide" if declarada == numero else "no coincide"
