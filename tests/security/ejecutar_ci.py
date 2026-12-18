@@ -9,12 +9,20 @@ del runner, y al log solo pasa lo que supera el filtro.
 Artefactos (plan C7 + SBOM v2.2, §1.2), lista cerrada que vigila
 verificar_ci.py: junit-<job> en los 19 jobs que publican con
 publicar_y_comprobar (las 16 baterías, funcionales, pip_audit y npm_audit) y
-sbom en escaneos. El junit y el resumen del paso llevan solo las líneas ya
-publicadas en el log, así que no sacan nada nuevo. EXCEPCIÓN ESCRITA a "solo
-sale lo que ya estaba en el log público" (plan C7 v2, §5): el SBOM no es un
-log y sale entero, pero solo los seis ficheros de SBOM_PUBLICABLES, saneados
-por listas cerradas (sbom_publicable) y todo o nada. Ningún workflow descarga
-artefactos.
+sbom en escaneos. Invariante: el artefacto lleva exactamente lo que publicó
+este script, filtrado por sus detectores, sin el enmascarado del runner de
+GitHub, que no se aplica a los artefactos. El junit y el resumen del paso
+llevan las líneas que este script imprimió en el log; el runner enmascara
+después el log y el resumen con sus MaskHints (regex de GitHub que no es
+pública: [S]), pero no el junit. Límite declarado: un junit puede llevar texto
+que en el log público sale como "***". Caso observado (hecho): en el run
+50305593292 (PR #8), el log de unitarios enmascaró "Bearer y" en la línea del
+mutante 63 ("Bearer y cookie a la vez se aceptan"), que el junit lleva entera;
+es un literal público del repositorio, sin fuga. Causa (las MaskHints del
+runner) no confirmada. EXCEPCIÓN ESCRITA a "solo sale lo que ya estaba en el
+log público" (plan C7 v2, §5): el SBOM no es un log y sale entero, pero solo
+los seis ficheros de SBOM_PUBLICABLES, saneados por listas cerradas
+(sbom_publicable) y todo o nada. Ningún workflow descarga artefactos.
 
 Subórdenes:
     bateria <nombre>    una de las 16 baterías de tests/security

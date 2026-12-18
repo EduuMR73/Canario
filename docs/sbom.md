@@ -40,6 +40,8 @@ Get-FileHash -Algorithm SHA256 .\api.cdx.json
 
 `Get-FileHash` lo da en mayúsculas; la línea, en minúsculas. Si no coincide, o si el log no se puede leer, el fichero no está verificado.
 
+El log y el resumen pasan por el enmascarado del runner de GitHub y los artefactos no: un artefacto lleva exactamente lo que publicó `ejecutar_ci.py`, filtrado por sus detectores, y puede llevar texto que en el log sale como `***` (caso observado en el junit de `unitarios` del run 50305593292; causa no confirmada, ver el [modelo de amenazas](threat-model.md), 6.17). Si una línea `PASA  sbom:` saliera enmascarada, se coteja con la línea equivalente de `junit-escaneos`, que no pasa por el enmascarado (el resumen sí pasa); si no, queda como no verificada.
+
 ## Plazos
 
 - El artefacto `sbom` se guarda 14 días; los `junit-<job>`, 7.

@@ -212,6 +212,8 @@ FALLA e) mailpit: CVE-2026-97049 stdlib v1.27.4 -> forma desconocida
 FALLA e) mailpit: CVE-2026-97053 stdlib v1.27.4 -> forma desconocida
 ```
 
+Fuera de esas 16 y de las de busybox, busybox-binsh y ssl_client del bloque PD: **krb5 en postgres (bloque PD).** El run de la PR #8 ([50305593292](https://github.com/EduuMR73/Canario/actions/runs/50305593292)) dio 32 FALLA en `escaneos`, no las 34 del run 50141143325. Faltan `FALLA e) postgres: CVE-2026-137717 krb5-libs 1.22.3-r0 -> 1.22.4-r0` y `FALLA e) postgres: ninguna vulnerabilidad HIGH,CRITICAL con arreglo sin declarar en el VEX`. Probablemente cambió la base de datos de Trivy, no la imagen (el SBOM de ese run sigue con `krb5-libs` 1.22.3-r0), mientras no se consulte CVE-2026-137717 en la base de hoy. En el CI no queda la fecha de esa base (límite de i), [modelo de amenazas](docs/threat-model.md), 6.17). Pendiente: consultar CVE-2026-137717 en la base de hoy. La decisión (subir `krb5-libs` o no) es del bloque PD.
+
 ## Límites aceptados
 
 Decisiones tomadas a sabiendas, con su motivo en la [sección 8 del modelo de amenazas](docs/threat-model.md):
