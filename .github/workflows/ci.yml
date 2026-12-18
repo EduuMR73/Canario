@@ -4,7 +4,10 @@
 # salida completa a un fichero del runner y publica solo lo filtrado: el log de
 # un repositorio público lo puede leer cualquiera. La lista blanca de lo que
 # puede aparecer en este fichero la comprueba tests/security/verificar_ci.py.
-# Sin secretos de GitHub, sin artefactos, sin caché y sin CD.
+# Sin secretos de GitHub, sin caché y sin CD. Artefactos: solo junit-<job> en 19
+# jobs y sbom en escaneos, lista cerrada de verificar_ci.py; ningún workflow los
+# descarga. upload-artifact va por SHA, como checkout, y con if: always(): el
+# junit de un job en rojo es el que más interesa.
 name: ci
 
 # pull_request sin filtros: un filtro de rutas o de ramas dejaría un PR sin
@@ -129,6 +132,14 @@ jobs:
           persist-credentials: false
       - name: pip-audit
         run: python3 tests/security/ejecutar_ci.py auditoria pip
+      - name: junit
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-pip_audit
+          path: ${{ runner.temp }}/informes/pip_audit.xml
+          retention-days: 7
+          if-no-files-found: error
 
   npm_audit:
     runs-on: ubuntu-24.04
@@ -146,6 +157,14 @@ jobs:
           persist-credentials: false
       - name: npm audit
         run: python3 tests/security/ejecutar_ci.py auditoria npm
+      - name: junit
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-npm_audit
+          path: ${{ runner.temp }}/informes/npm_audit.xml
+          retention-days: 7
+          if-no-files-found: error
 
   arranque:
     runs-on: ubuntu-24.04
@@ -163,6 +182,14 @@ jobs:
           persist-credentials: false
       - name: bateria
         run: python3 tests/security/ejecutar_ci.py bateria arranque
+      - name: junit
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-arranque
+          path: ${{ runner.temp }}/informes/arranque.xml
+          retention-days: 7
+          if-no-files-found: error
 
   copias:
     runs-on: ubuntu-24.04
@@ -180,6 +207,14 @@ jobs:
           persist-credentials: false
       - name: bateria
         run: python3 tests/security/ejecutar_ci.py bateria copias
+      - name: junit
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-copias
+          path: ${{ runner.temp }}/informes/copias.xml
+          retention-days: 7
+          if-no-files-found: error
 
   denuncia:
     runs-on: ubuntu-24.04
@@ -197,6 +232,14 @@ jobs:
           persist-credentials: false
       - name: bateria
         run: python3 tests/security/ejecutar_ci.py bateria denuncia
+      - name: junit
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-denuncia
+          path: ${{ runner.temp }}/informes/denuncia.xml
+          retention-days: 7
+          if-no-files-found: error
 
   despliegue:
     runs-on: ubuntu-24.04
@@ -214,6 +257,14 @@ jobs:
           persist-credentials: false
       - name: bateria
         run: python3 tests/security/ejecutar_ci.py bateria despliegue
+      - name: junit
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-despliegue
+          path: ${{ runner.temp }}/informes/despliegue.xml
+          retention-days: 7
+          if-no-files-found: error
 
   escaneos:
     # gitleaks recorre la historia entera: con un clon superficial no ve nada.
@@ -233,6 +284,28 @@ jobs:
           fetch-depth: 0
       - name: bateria
         run: python3 tests/security/ejecutar_ci.py bateria escaneos
+      - name: junit
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-escaneos
+          path: ${{ runner.temp }}/informes/escaneos.xml
+          retention-days: 7
+          if-no-files-found: error
+      - name: sbom
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: |
+            ${{ runner.temp }}/sbom/api.cdx.json
+            ${{ runner.temp }}/sbom/caddy.cdx.json
+            ${{ runner.temp }}/sbom/postgres.cdx.json
+            ${{ runner.temp }}/sbom/redis.cdx.json
+            ${{ runner.temp }}/sbom/mailpit.cdx.json
+            ${{ runner.temp }}/sbom/spa.cdx.json
+          retention-days: 14
+          if-no-files-found: error
 
   esqueleto:
     runs-on: ubuntu-24.04
@@ -250,6 +323,14 @@ jobs:
           persist-credentials: false
       - name: bateria
         run: python3 tests/security/ejecutar_ci.py bateria esqueleto
+      - name: junit
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-esqueleto
+          path: ${{ runner.temp }}/informes/esqueleto.xml
+          retention-days: 7
+          if-no-files-found: error
 
   esquema:
     runs-on: ubuntu-24.04
@@ -267,6 +348,14 @@ jobs:
           persist-credentials: false
       - name: bateria
         run: python3 tests/security/ejecutar_ci.py bateria esquema
+      - name: junit
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-esquema
+          path: ${{ runner.temp }}/informes/esquema.xml
+          retention-days: 7
+          if-no-files-found: error
 
   externo:
     runs-on: ubuntu-24.04
@@ -284,6 +373,14 @@ jobs:
           persist-credentials: false
       - name: bateria
         run: python3 tests/security/ejecutar_ci.py bateria externo
+      - name: junit
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-externo
+          path: ${{ runner.temp }}/informes/externo.xml
+          retention-days: 7
+          if-no-files-found: error
 
   inyeccion:
     runs-on: ubuntu-24.04
@@ -301,6 +398,14 @@ jobs:
           persist-credentials: false
       - name: bateria
         run: python3 tests/security/ejecutar_ci.py bateria inyeccion
+      - name: junit
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-inyeccion
+          path: ${{ runner.temp }}/informes/inyeccion.xml
+          retention-days: 7
+          if-no-files-found: error
 
   login_externo:
     runs-on: ubuntu-24.04
@@ -318,6 +423,14 @@ jobs:
           persist-credentials: false
       - name: bateria
         run: python3 tests/security/ejecutar_ci.py bateria login_externo
+      - name: junit
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-login_externo
+          path: ${{ runner.temp }}/informes/login_externo.xml
+          retention-days: 7
+          if-no-files-found: error
 
   personal:
     runs-on: ubuntu-24.04
@@ -335,6 +448,14 @@ jobs:
           persist-credentials: false
       - name: bateria
         run: python3 tests/security/ejecutar_ci.py bateria personal
+      - name: junit
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-personal
+          path: ${{ runner.temp }}/informes/personal.xml
+          retention-days: 7
+          if-no-files-found: error
 
   registro:
     runs-on: ubuntu-24.04
@@ -352,6 +473,14 @@ jobs:
           persist-credentials: false
       - name: bateria
         run: python3 tests/security/ejecutar_ci.py bateria registro
+      - name: junit
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-registro
+          path: ${{ runner.temp }}/informes/registro.xml
+          retention-days: 7
+          if-no-files-found: error
 
   sesion:
     runs-on: ubuntu-24.04
@@ -369,6 +498,14 @@ jobs:
           persist-credentials: false
       - name: bateria
         run: python3 tests/security/ejecutar_ci.py bateria sesion
+      - name: junit
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-sesion
+          path: ${{ runner.temp }}/informes/sesion.xml
+          retention-days: 7
+          if-no-files-found: error
 
   spa:
     runs-on: ubuntu-24.04
@@ -386,6 +523,14 @@ jobs:
           persist-credentials: false
       - name: bateria
         run: python3 tests/security/ejecutar_ci.py bateria spa
+      - name: junit
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-spa
+          path: ${{ runner.temp }}/informes/spa.xml
+          retention-days: 7
+          if-no-files-found: error
 
   unitarios:
     runs-on: ubuntu-24.04
@@ -403,6 +548,14 @@ jobs:
           persist-credentials: false
       - name: bateria
         run: python3 tests/security/ejecutar_ci.py bateria unitarios
+      - name: junit
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-unitarios
+          path: ${{ runner.temp }}/informes/unitarios.xml
+          retention-days: 7
+          if-no-files-found: error
 
   web:
     runs-on: ubuntu-24.04
@@ -420,6 +573,14 @@ jobs:
           persist-credentials: false
       - name: bateria
         run: python3 tests/security/ejecutar_ci.py bateria web
+      - name: junit
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-web
+          path: ${{ runner.temp }}/informes/web.xml
+          retention-days: 7
+          if-no-files-found: error
 
   funcionales:
     runs-on: ubuntu-24.04
@@ -437,6 +598,14 @@ jobs:
           persist-credentials: false
       - name: funcionales
         run: python3 tests/security/ejecutar_ci.py funcionales
+      - name: junit
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-funcionales
+          path: ${{ runner.temp }}/informes/funcionales.xml
+          retention-days: 7
+          if-no-files-found: error
 
   # veredicto corre siempre (if: always()) y falla salvo que los 23 jobs den
   # success: un job cancelado, saltado o fallido lo pone en rojo. Es la única
