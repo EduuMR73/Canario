@@ -83,8 +83,14 @@ Qué prueba:
      fichero (imagen y digest; sin --platform, ARG ni variables), que tiene
      que cubrir exactamente los Dockerfiles del repositorio (git ls-files):
      uno nuevo no queda fuera;
-  h) un SBOM CycloneDX por imagen, que se deja en el directorio temporal del
-     sistema (canario_sbom);
+  h) un SBOM CycloneDX por imagen y otro de la SPA (Trivy fs sobre una copia
+     de spa/package-lock.json, con las dependencias de desarrollo), que se
+     dejan en el directorio temporal del sistema (canario_sbom); en el CI,
+     tests/security/ejecutar_ci.py los sanea y los publica como el artefacto
+     sbom. Cada SBOM de imagen está atado a la imagen escaneada: su ImageID es
+     el Config del manifest.json del tar exportado (control: api con su tar;
+     negativo: api con el tar de redis). El de la SPA, con su control literal
+     (@angular/core 22.2.2) y el lock de control de j) como negativo;
   i) versiones de las herramientas y fecha de la base de datos de Trivy, para
      poder reproducir el resultado;
   j) Trivy sobre spa/package-lock.json, con las dependencias de desarrollo:
@@ -124,7 +130,8 @@ se les pasan exportadas con docker save), ni secretos, ni el directorio
 secrets/: el historial de Git se monta en solo lectura como un espejo propio
 (git clone --mirror --no-local en el temporal, nunca el .git del checkout) y
 lo demás es una copia temporal sin secrets/. Los informes de gitleaks,
-pip-audit, bandit y los SBOM se escriben en volúmenes con nombre del proyecto,
+pip-audit, bandit y los SBOM (los de las imágenes y el de la SPA) se escriben
+en volúmenes con nombre del proyecto,
 como 65534, y se leen con un contenedor de solo lectura. Todos corren con el
 sistema de ficheros de solo lectura, sin capacidades, sin escalada de
 privilegios y sin root. Al terminar lo borra todo (imágenes construidas,
@@ -152,6 +159,7 @@ import stat
 import string
 import subprocess
 import sys
+import tarfile
 import tempfile
 import traceback
 import urllib.error
@@ -304,6 +312,17 @@ REGISTRO_NPM = _literales.REGISTRO_NPM
 DOCKERFILE_CONTROL = "FROM alpine:3.20\nRUN echo hola\n"
 SEGUIDOS_EN_SECRETS = ["secrets/.gitkeep", "secrets/README.md"]
 SBOM_API_CONTROL = ("fastapi", "0.143.0")
+# h), SBOM de la SPA (plan C7 + SBOM v2.2, §1.4, Q1): @angular/core 22.2.2,
+# fijado desde spa/package-lock.json (l.349-350 de main en 3884459), y
+# @angular/common 22.0.0, el de LOCK_CONTROL, como control positivo de que el
+# lock de control sí se describe. El bloque futuro "Angular 22.3.x" tiene que
+# actualizar el primero.
+# La forma es la del spa.cdx.json real de Trivy 0.74.0 (paso 0, 18/12/2026):
+# el scope de npm va en group y el resto en name. Por group, name y version,
+# nunca solo por name: en ese SBOM hay 7 componentes "core" de otros scopes
+# (@angular-devkit, @babel, @emnapi, @inquirer, @modelcontextprotocol).
+SBOM_SPA_CONTROL = {"group": "@angular", "name": "core", "version": "22.2.2"}
+SBOM_SPA_CONTROL_COMUN = {"group": "@angular", "name": "common", "version": "22.0.0"}
 
 # b), C3 (plan v3.1, §3.3): .gitleaksignore de la raíz. Los 16 hallazgos
 # generic-api-key del historial (gitleaks v8.30.1 local, 279 commits) son
@@ -3270,6 +3289,45 @@ def seccion_j():
 # ---------------------------------------------------------------------------
 # h) SBOM e i) reproducibilidad
 # ---------------------------------------------------------------------------
+def id_imagen_sbom(sbom):
+    """El ImageID que Trivy escribe en metadata.component de un SBOM de
+    imagen (sha256:<64 hex>), o None si no hay exactamente uno con esa forma.
+    Función única: Q17 la reutiliza para comparar el SBOM con la imagen
+    promovida o desplegada."""
+    componente = ((sbom or {}).get("metadata") or {}).get("component") or {}
+    valores = [pr.get("value") for pr in componente.get("properties") or []
+               if isinstance(pr, dict) and pr.get("name") == "aquasecurity:trivy:ImageID"]
+    if len(valores) != 1 or not isinstance(valores[0], str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", valores[0]):
+        return None
+    return valores[0]
+
+
+def id_config_tar(tar):
+    """El digest de la configuración de una imagen exportada con docker save:
+    el Config de su manifest.json, en sus dos formas (blobs/sha256/<hex> con
+    el almacén containerd, <hex>.json con el clásico), como sha256:<hex>. Es
+    lo que Trivy da como ImageID; docker image inspect .Id no vale, porque con
+    containerd da el digest del índice o del manifiesto y el oráculo
+    dependería del entorno (plan C7 + SBOM v2.2, §1.4, S1). Solo se lee ese
+    miembro del tar. None si no hay exactamente una imagen o el Config tiene
+    otra forma. Función única: Q17 la reutiliza."""
+    try:
+        with tarfile.open(tar) as archivo:
+            manifiesto = json.loads(archivo.extractfile(archivo.getmember("manifest.json")).read())
+    except (OSError, KeyError, AttributeError, ValueError, tarfile.TarError):
+        return None
+    if not isinstance(manifiesto, list) or len(manifiesto) != 1 or not isinstance(manifiesto[0], dict):
+        return None
+    m = re.fullmatch(r"blobs/sha256/([0-9a-f]{64})|([0-9a-f]{64})\.json", str(manifiesto[0].get("Config")))
+    return f"sha256:{m.group(1) or m.group(2)}" if m else None
+
+
+def coincide_componente(componente, literal):
+    """El componente tiene exactamente los valores del literal en sus claves
+    (la forma de @angular/core del SBOM real: group, name y version)."""
+    return isinstance(componente, dict) and all(componente.get(clave) == valor for clave, valor in literal.items())
+
+
 def seccion_h():
     p("=== h) SBOM CycloneDX por imagen")
     # /out es un volumen con nombre que escribe 65534 (D14).
@@ -3279,12 +3337,14 @@ def seccion_h():
     # C1: modos de las imágenes exportadas; antes del bucle, que no cambia
     # nada de lo montado.
     fijar_modos([TEMPORAL / "imagenes"])
+    sboms = {}
     for nombre in IMAGENES:
         r = trivy(["image", "--input", f"/img/{nombre}.tar", "--format", "cyclonedx", "--output", f"/out/{nombre}.cdx.json",
                    "--skip-db-update", "--offline-scan", "--skip-version-check", "--no-progress", "-q"],
                   montajes=[montaje(TEMPORAL / "imagenes", "/img"), ["-v", f"{volumen}:/out"]])
         texto_sbom = leer_volumen(volumen, f"{nombre}.cdx.json")
         sbom = json_de_texto(texto_sbom)
+        sboms[nombre] = sbom
         componentes = (sbom or {}).get("components") or []
         pasa(r.rc == 0 and (sbom or {}).get("bomFormat") == "CycloneDX" and len(componentes) > 0,
              f"h) {nombre}: SBOM CycloneDX con {len(componentes)} componentes")
@@ -3293,7 +3353,72 @@ def seccion_h():
         if nombre == "api":
             pasa(any((c.get("name"), c.get("version")) == SBOM_API_CONTROL for c in componentes),
                  f"h) api: el SBOM contiene {SBOM_API_CONTROL[0]} {SBOM_API_CONTROL[1]} (el de requirements.txt)")
+    # Atadura a la imagen (plan C7 + SBOM v2.2, §1.4, S1): el ImageID de cada
+    # SBOM es el Config del tar que se escaneó. Control: el de api cuadra con
+    # el tar de api. Negativo: el de api no cuadra con el tar de redis (si el
+    # control falla, SIN CONCLUSION).
+    ids_tar = {nombre: id_config_tar(TEMPORAL / "imagenes" / f"{nombre}.tar") for nombre in IMAGENES}
+    for nombre in IMAGENES:
+        pasa(ids_tar[nombre] is not None and id_imagen_sbom(sboms[nombre]) == ids_tar[nombre],
+             f"h) {nombre}: el ImageID del SBOM es el Config de su tar exportado")
+    control_atadura = ids_tar["api"] is not None and id_imagen_sbom(sboms["api"]) == ids_tar["api"]
+    negativo("h) el ImageID del SBOM de api no cuadra con el Config del tar de redis",
+             ids_tar["redis"] is not None and id_imagen_sbom(sboms["api"]) != ids_tar["redis"], control_atadura)
+    seccion_h_spa(volumen)
     p(f"   SBOM guardados en {DIR_SBOM}")
+
+
+def sbom_lock(directorio, volumen, fichero):
+    """Trivy fs sobre el package-lock.json de un directorio, en CycloneDX y con
+    las dependencias de desarrollo (se ejecutan al compilar), con las
+    banderas de j): sin red, sin actualizar la base y sin consultar versiones.
+    --format cyclonedx no escanea vulnerabilidades por defecto. Devuelve
+    (código, texto, JSON o None)."""
+    # C1: modos del directorio del lock, justo antes de montarlo.
+    fijar_modos([directorio])
+    r = trivy(["fs", "/lock", "--format", "cyclonedx", "--include-dev-deps", "--skip-db-update", "--offline-scan",
+               "--skip-version-check", "--no-progress", "-q", "--output", f"/out/{fichero}"],
+              montajes=[montaje(directorio, "/lock"), ["-v", f"{volumen}:/out"]])
+    texto = leer_volumen(volumen, fichero)
+    return r.rc, texto, json_de_texto(texto)
+
+
+def seccion_h_spa(volumen):
+    """SBOM de la SPA (plan C7 + SBOM v2.2, §1.4): de una copia de
+    spa/package-lock.json (la herramienta no ve el repositorio), con su
+    control literal @angular/core 22.2.2 (spa/package-lock.json) y, para
+    probar que el control discrimina, el lock de control de j) (LOCK_CONTROL),
+    que no lleva @angular/core y sí @angular/common 22.0.0."""
+    p("=== h) SBOM de la SPA")
+    lock_dir = TEMPORAL / "sbom_spa"
+    lock_dir.mkdir()
+    shutil.copyfile(RAIZ / "spa" / "package-lock.json", lock_dir / "package-lock.json")
+    rc, texto_sbom, sbom = sbom_lock(lock_dir, volumen, "spa.cdx.json")
+    componentes = (sbom or {}).get("components") or []
+    pasa(rc == 0 and (sbom or {}).get("bomFormat") == "CycloneDX" and len(componentes) > 0,
+         f"h) spa: SBOM CycloneDX con {len(componentes)} componentes")
+    if sbom is not None:
+        (DIR_SBOM / "spa.cdx.json").write_text(texto_sbom, encoding="utf-8", newline="")
+    control_dir = TEMPORAL / "sbom_control"
+    escribir(control_dir / "package-lock.json", json.dumps(LOCK_CONTROL))
+    rc_control, _, sbom_control = sbom_lock(control_dir, volumen, "control.cdx.json")
+    de_control = (sbom_control or {}).get("components") or []
+    # La comparación distingue el scope: el componente real de @angular/core
+    # (literal, del spa.cdx.json del paso 0) cuenta, y el core de otro scope
+    # con la misma versión, no. Si el control falla, SIN CONCLUSION.
+    control_forma = coincide_componente({"bom-ref": "pkg:npm/%40angular/core@22.2.2", "type": "library",
+                                         "group": "@angular", "name": "core", "version": "22.2.2",
+                                         "purl": "pkg:npm/%40angular/core@22.2.2"}, SBOM_SPA_CONTROL)
+    pasa(control_forma, "h) control: el componente literal de @angular/core 22.2.2 cuenta como el control")
+    negativo("h) un componente core de otro scope (@angular-devkit core 22.2.2) no cuenta como @angular/core",
+             not coincide_componente({"group": "@angular-devkit", "name": "core", "version": "22.2.2"},
+                                     SBOM_SPA_CONTROL), control_forma)
+    control = rc_control == 0 and any(coincide_componente(c, SBOM_SPA_CONTROL_COMUN) for c in de_control)
+    pasa(control, "h) control: el SBOM del lock de control contiene @angular/common 22.0.0")
+    negativo("h) control: el SBOM del lock de control no contiene @angular/core",
+             not any(coincide_componente(c, SBOM_SPA_CONTROL) for c in de_control), control)
+    negativo("h) spa: el SBOM contiene @angular/core 22.2.2 (el de spa/package-lock.json)",
+             any(coincide_componente(c, SBOM_SPA_CONTROL) for c in componentes), control)
 
 
 def seccion_i():

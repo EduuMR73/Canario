@@ -19,8 +19,12 @@ tests o scripts ni exenciones de fichero en sus .py, y C4: los paquetes de apk
 y apt de los Dockerfiles contra VERSIONES_EXACTAS de verificar_escaneos.py, la
 orden de apt como doble literal, redis en producción, las formas cerradas de e)
 y los pares de su comparador), y B: los overrides de spa/package.json con la
-copia literal de su criterio en verificar_escaneos.py, comparada por AST.
-Después aplica 419 mutantes, cada
+copia literal de su criterio en verificar_escaneos.py, comparada por AST, y
+C7 + SBOM: las subidas de artefactos (upload-artifact por SHA, un junit por
+job en los 19 jobs de JOBS_JUNIT y el SBOM en escaneos, cada campo literal,
+ninguna en vigilancia.yml ni en control-token.yml y ninguna descarga) y las
+copias de DIR_SBOM y de IMAGENES más spa en ejecutar_ci.py.
+Después aplica 473 mutantes, cada
 uno sobre una copia en memoria, y exige que salga
 su motivo literal entre los motivos (o entre los SIN CONCLUSION, en los
 mutantes de la firma y de los prefijos) (plan del CI, v3 §5.1 a v9, y oleada 1). Los de ejecución (MUTANTES_EJECUCION) se miden con
@@ -123,7 +127,19 @@ rolldown anidada en vite en la 1.2.13 (415), sin ella, con lo que vite cae
 en la rolldown 1.2.8 de nivel superior (416), @angular/build declarando
 rolldown 1.2.9 (417), el umbral ROLLDOWN_ARREGLADA bajado a la 1.2.13 en la
 batería (418) y @rolldown/binding-linux-x64-musl anidado en la 1.2.13 con
-la rolldown en la 1.2.19 (419).
+la rolldown en la 1.2.19 (419). 420 a 465, los de C7 y el SBOM (plan C7 +
+SBOM v2.2, §3): 420 a 433 y 440 a 450, estáticos (cada campo de las
+subidas, su sitio, download-artifact, gh run download, el if de un paso y
+las dos copias por AST); 434 a 439 y 451 a 465, de ejecución, con la
+autoprueba de la copia mutada de ejecutar_ci.py (el junit, el resumen y el
+saneado del SBOM). El 463 rompe la comprobación de tipos del saneado, no
+parse_constant (desviación declarada). El 9 cambia de motivo: upload-artifact
+ya está en la lista blanca y ruff no sube nada, así que da "subida fuera de
+su sitio: ruff". 466 a 472, los de la ronda 2: 466 a 469, estáticos (overwrite
+e include-hidden-files en with, env en el paso de subida y otro name de
+paso); 470 a 472, de ejecución, la exención de la línea del filtro en el
+junit (por prefijo, cualquier SIN CONCLUSION o sin el filtro saltado). 473,
+de ejecución, el saneado sin el literal de metadata.component.name.
 Además, 6 casos de YAML fuera del subconjunto que se admite tienen que dar SIN
 CONCLUSION.
 
@@ -161,7 +177,12 @@ CONTROL = ".github/workflows/control-token.yml"
 VIGILANCIA = ".github/workflows/vigilancia.yml"
 DEPENDABOT = ".github/dependabot.yml"
 SHA_CHECKOUT = "3d3c42e5aac5ba805825da76410c181273ba90b1"
-ACCIONES_PERMITIDAS = ("actions/checkout",)
+# C7 + SBOM (plan C7 + SBOM v2.2, §1.1 y §1.6): upload-artifact v7.0.2, por
+# SHA como checkout (el ajuste del repositorio exige SHA y su lista de
+# patrones lleva exactamente estos dos). download-artifact nunca entra:
+# ningún workflow descarga artefactos.
+SHA_UPLOAD = "cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+ACCIONES_PERMITIDAS = ("actions/checkout", "actions/upload-artifact")
 RUNNER = "ubuntu-24.04"
 
 BATERIAS = ("arranque", "copias", "denuncia", "despliegue", "escaneos", "esqueleto", "esquema", "externo",
@@ -171,6 +192,31 @@ ORDEN_R = ("workflows", "ruff", "vitest", "c5", "pip_audit", "npm_audit", "arran
            "despliegue", "escaneos", "esqueleto", "esquema", "externo", "inyeccion", "login_externo", "personal",
            "registro", "sesion", "spa", "unitarios", "web", "funcionales")
 JOBS_CI = (*ORDEN_R, "veredicto")
+# C7 (plan C7 + SBOM v2.2, §1.5): los 19 jobs que publican con
+# publicar_y_comprobar de ejecutar_ci.py, y solo ellos, suben su junit como
+# último paso; escaneos sube además el SBOM, como último paso (el junit,
+# penúltimo). Los literales de cada subida, escritos a mano: el path del
+# junit lleva el nombre del job (el de la auditoría en ejecutar_ci.py lleva un
+# espacio y no vale), y el del SBOM, las seis rutas exactas, nunca un
+# directorio, un comodín ni el temporal del sistema.
+JOBS_JUNIT = (*BATERIAS, "funcionales", "pip_audit", "npm_audit")
+CLAVES_PASO_SUBIDA = ("name", "if", "uses", "with")
+RUTA_SBOM_LITERAL = ("${{ runner.temp }}/sbom/api.cdx.json\n${{ runner.temp }}/sbom/caddy.cdx.json\n"
+                     "${{ runner.temp }}/sbom/postgres.cdx.json\n${{ runner.temp }}/sbom/redis.cdx.json\n"
+                     "${{ runner.temp }}/sbom/mailpit.cdx.json\n${{ runner.temp }}/sbom/spa.cdx.json\n")
+SUBIDA_SBOM = {"name": "sbom", "path": RUTA_SBOM_LITERAL, "retention-days": 14, "if-no-files-found": "error"}
+
+
+def subida_junit(job):
+    """El with literal de la subida del junit de un job."""
+    return {"name": f"junit-{job}", "path": f"${{{{ runner.temp }}}}/informes/{job}.xml", "retention-days": 7,
+            "if-no-files-found": "error"}
+
+
+# Las únicas líneas de ci.yml con una expresión, además del grupo y de R: el
+# path del junit de cada job y las seis rutas del SBOM (plan v2.2, §1.6).
+EXPRESIONES_SUBIDA = (*(f"path: {subida_junit(job)['path']}" for job in JOBS_JUNIT),
+                      *RUTA_SBOM_LITERAL.splitlines())
 # K3: literal entero, escrito a mano y no construido con join: así no se
 # deriva de ORDEN_R, que es lo que se compara.
 R_LITERAL = (
@@ -289,6 +335,9 @@ TABLA_C1 = {
         "[cfg]",
         "[directorio, *([vex] if vex is not None else [])]",
         "[TEMPORAL / 'imagenes']",
+        # h), SBOM de la SPA (plan C7 + SBOM v2.2, §1.4): sbom_lock, justo
+        # antes de montar el lock (el real y el de control).
+        "[directorio]",
     ],
     "tests/security/verificar_esqueleto.py": [
         "[TEMPORAL]",
@@ -822,6 +871,11 @@ def _reglas_run(run, motivos):
     # público sin filtro.
     if "auditar_dependencias.py" in run:
         motivos.append("auditoria sin filtro: auditar_dependencias.py")
+    # C7 + SBOM: ningún workflow descarga artefactos (plan v2.2, §1.6). Un
+    # run que los bajara metería en el runner algo que no viene del checkout
+    # ni de ninguna orden revisada.
+    if "gh run download" in run or "/artifacts" in run:
+        motivos.append("descarga de artefactos en un run")
     for expresion in _expresiones(run):
         if "github.event" in expresion:
             motivos.append("expresion prohibida en run: github.event")
@@ -846,6 +900,11 @@ def _reglas_uses(uses, paso, motivos):
         motivos.append(f"accion sin SHA de 40 hex: {uses}")
     if nombre not in ACCIONES_PERMITIDAS:
         motivos.append(f"accion fuera de la lista blanca: {nombre}")
+        return
+    if nombre == "actions/upload-artifact":
+        # Sus campos y su sitio los mira _reglas_subida; aquí, el SHA.
+        if re.fullmatch(r"[0-9a-f]{40}", referencia) and referencia != SHA_UPLOAD:
+            motivos.append("SHA de upload-artifact distinto del literal")
         return
     if re.fullmatch(r"[0-9a-f]{40}", referencia) and referencia != SHA_CHECKOUT:
         motivos.append("SHA de checkout distinto del literal")
@@ -934,12 +993,69 @@ def _reglas_comunes(ruta, doc, texto, motivos):
                 continue
             if "continue-on-error" in paso:
                 motivos.append("continue-on-error en un paso")
-            if "if" in paso:
+            # La única excepción: el if de las subidas de ci.yml, que
+            # _reglas_subida exige que sea exactamente always().
+            if "if" in paso and not (ruta == CI and _es_subida(paso)):
                 motivos.append("if de paso fuera de la lista blanca")
             if "uses" in paso:
                 _reglas_uses(paso["uses"], paso, motivos)
             if "run" in paso:
                 _reglas_run(str(paso["run"]), motivos)
+
+
+def _es_subida(paso):
+    return isinstance(paso, dict) and str(paso.get("uses", "")).startswith("actions/upload-artifact@")
+
+
+def _con_de(paso):
+    return paso.get("with") if isinstance(paso.get("with"), dict) else {}
+
+
+def _reglas_subida(ruta, doc, motivos):
+    """C7 + SBOM (plan v2.2, §1.5 y §1.6), una regla por campo: en ci.yml, los
+    19 jobs de JOBS_JUNIT suben su junit como último paso (escaneos, como
+    penúltimo, y el SBOM como último) y ningún otro job sube nada; cada
+    subida, con su if, su name, su path, su retention-days y su
+    if-no-files-found literales y sin otras claves (el SHA lo mira
+    _reglas_uses). En vigilancia.yml y control-token.yml, ninguna subida:
+    vigilancia genera y sanea el SBOM, pero no lo sube."""
+    if not isinstance(doc, dict) or not isinstance(doc.get("jobs"), dict):
+        return
+    for nombre, job in doc["jobs"].items():
+        if not isinstance(job, dict) or not isinstance(job.get("steps"), list):
+            continue
+        pasos = job["steps"]
+        subidas = [i for i, paso in enumerate(pasos) if _es_subida(paso)]
+        if ruta != CI:
+            if subidas:
+                motivos.append(f"subida en {ruta.rsplit('/', 1)[1]}: {nombre}")
+            continue
+        esperadas = (["junit", "sbom"] if nombre == "escaneos" else ["junit"]) if nombre in JOBS_JUNIT else []
+        clases = ["sbom" if _con_de(pasos[i]).get("name") == "sbom" else "junit" for i in subidas]
+        for clase in esperadas:
+            if clase not in clases:
+                motivos.append(f"subida ausente: {nombre}")
+        # Sitio: exactamente las esperadas, sin repetir, en su orden y como
+        # últimos pasos (en un job que no está en JOBS_JUNIT, ninguna).
+        if clases and (clases != esperadas or subidas != list(range(len(pasos) - len(esperadas), len(pasos)))):
+            motivos.append(f"subida fuera de su sitio: {nombre}")
+        for i, clase in zip(subidas, clases):
+            if clase not in esperadas:
+                continue
+            paso, con = pasos[i], _con_de(pasos[i])
+            literal = SUBIDA_SBOM if clase == "sbom" else subida_junit(nombre)
+            if paso.get("if") != "always()":
+                motivos.append(f"subida: if distinto de always(): {nombre}")
+            for campo in ("name", "path", "retention-days", "if-no-files-found"):
+                if con.get(campo) != literal[campo]:
+                    motivos.append(f"subida: {campo} distinto del literal: {nombre}")
+            # Ninguna otra entrada de with (overwrite, include-hidden-files,
+            # archive...) ni otra clave del paso (env, working-directory...):
+            # cambiarían lo que sale del runner sin tocar ningún campo vigilado.
+            if set(con) != set(literal):
+                motivos.append(f"subida: with con claves distintas de las literales: {nombre}")
+            if set(paso) != set(CLAVES_PASO_SUBIDA) or paso.get("name") != clase:
+                motivos.append(f"subida: paso con claves o nombre distintos de los literales: {nombre}")
 
 
 def _pasos_run(job):
@@ -982,7 +1098,8 @@ def _reglas_ci(doc, texto, motivos):
         motivos.append("concurrency distinta del literal")
     for linea in texto.splitlines():
         limpia = linea.strip()
-        if "${{" in limpia and limpia != f"group: {GRUPO_LITERAL}" and not limpia.startswith("R: "):
+        if ("${{" in limpia and limpia != f"group: {GRUPO_LITERAL}" and not limpia.startswith("R: ")
+                and limpia not in EXPRESIONES_SUBIDA):
             motivos.append("expresion fuera de la lista blanca en ci.yml")
     jobs = doc["jobs"]
     for nombre in jobs:
@@ -3256,6 +3373,7 @@ def revisar(arbol):
             sin_conclusion.append(f"yaml fuera del subconjunto en {ruta}: {error}")
             continue
         _reglas_comunes(ruta, doc, texto, motivos)
+        _reglas_subida(ruta, doc, motivos)
         if ruta == CI:
             _reglas_ci(doc, texto, motivos)
         elif ruta == VIGILANCIA:
@@ -3282,7 +3400,25 @@ def revisar(arbol):
     _reglas_ruff_toml(arbol, motivos)
     _reglas_ruff_anidado(arbol, motivos)
     _reglas_noqa_fichero(arbol, motivos)
+    _reglas_sbom(arbol, motivos)
     return motivos, sin_conclusion
+
+
+def _reglas_sbom(arbol, motivos):
+    """C7 + SBOM (plan v2.2, §1.6), copias por AST: DIR_SBOM_ESCANEOS de
+    ejecutar_ci.py es la misma expresión que DIR_SBOM de verificar_escaneos.py
+    (si se separan, el CI publicaría otro directorio o ninguno) y
+    SBOM_PUBLICABLES es IMAGENES de la batería más "spa" (una imagen nueva sin
+    su SBOM, o uno de más, no pasa en silencio)."""
+    escaneos = _modulo(arbol, ESCANEOS)
+    ejecutor = _modulo(arbol, EJECUTAR_CI)
+    dir_escaneos = _valor_unico(escaneos, "DIR_SBOM")
+    dir_ejecutor = _valor_unico(ejecutor, "DIR_SBOM_ESCANEOS")
+    if dir_escaneos is None or dir_ejecutor is None or ast.dump(dir_escaneos) != ast.dump(dir_ejecutor):
+        motivos.append("copia distinta de verificar_escaneos.py: DIR_SBOM")
+    imagenes = _literal(_valor_unico(escaneos, "IMAGENES"))
+    if not isinstance(imagenes, tuple) or _literal(_valor_unico(ejecutor, "SBOM_PUBLICABLES")) != (*imagenes, "spa"):
+        motivos.append("SBOM_PUBLICABLES distinta de IMAGENES mas spa")
 
 
 # C5 de dependencias, commit 1: literales_dependencias.py lo cargan por ruta,
@@ -3705,6 +3841,18 @@ BASE_CADDY = "caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d46109903
 BASE_PYTHON = "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
 BASE_PROXY_CONTROL = f'    "proxy": "{BASE_CADDY}",\n'
 RUN_API = "RUN find /srv/app -type d -exec chmod 0755 {} + && find /srv/app -type f -exec chmod 0644 {} +\n"
+# C7 + SBOM (plan v2.2, §3): los pasos de subida de ci.yml, tal como están.
+USES_UPLOAD = "        uses: actions/upload-artifact@" + SHA_UPLOAD + " # v7.0.2\n"
+PASO_JUNIT_UNITARIOS = ("      - name: junit\n        if: always()\n" + USES_UPLOAD + "        with:\n"
+                        "          name: junit-unitarios\n          path: ${{ runner.temp }}/informes/unitarios.xml\n"
+                        "          retention-days: 7\n          if-no-files-found: error\n")
+RUTAS_SBOM_YML = "".join("            ${{ runner.temp }}/sbom/" + n + ".cdx.json\n"
+                         for n in ("api", "caddy", "postgres", "redis", "mailpit", "spa"))
+PASO_SBOM = ("      - name: sbom\n        if: always()\n" + USES_UPLOAD + "        with:\n"
+             "          name: sbom\n          path: |\n" + RUTAS_SBOM_YML
+             + "          retention-days: 14\n          if-no-files-found: error\n")
+RUN_UNITARIOS = "        run: python3 tests/security/ejecutar_ci.py bateria unitarios\n"
+RUN_ESCANEOS = "        run: python3 tests/security/ejecutar_ci.py bateria escaneos\n"
 # Motivos literales de K5a y K5b.
 _K5A = "salida de orden en una linea de resultado ({forma}): {ruta}"
 _K5B = "salida de orden sin !r en un print ({forma}): {ruta}"
@@ -3766,8 +3914,11 @@ MUTANTES = [
     (7, _run_ruff("python3 tests/security/ejecutar_ci.py ruff ${{ github.event.pull_request.title }}"),
      "expresion prohibida en run: github.event"),
     (8, _run_ruff("python3 tests/security/ejecutar_ci.py ruff secrets.X"), "referencia a secrets."),
+    # 9: desde C7 + SBOM, upload-artifact está en la lista blanca, así que el
+    # motivo ya no es el de la acción sino el del sitio (ruff no sube nada);
+    # sigue rechazado.
     (9, en_job("ruff", RUN_RUFF, RUN_RUFF + f"      - uses: actions/upload-artifact@{OTRO_SHA}\n"),
-     "accion fuera de la lista blanca: actions/upload-artifact"),
+     "subida fuera de su sitio: ruff"),
     *[(10 + i, _run_ruff(f"python3 tests/security/ejecutar_ci.py ruff {ruta}"), f"ruta prohibida en el CI: {ruta}")
       for i, ruta in enumerate(RUTAS_PROHIBIDAS)],
     (17, en_job("ruff", f"    runs-on: {RUNNER}\n", "    runs-on: self-hosted\n"), "runner no permitido: self-hosted"),
@@ -4867,6 +5018,189 @@ MUTANTES = [
                      '    "node_modules/vite/node_modules/@rolldown/binding-linux-x64-musl": {\n'
                      '      "version": "1.2.13",\n'),
      "j) @rolldown/binding-linux-x64-musl 1.2.13 no coincide con la rolldown que carga vite (1.2.19)"),
+    # 420 a 465 (plan C7 + SBOM v2.2, §3), los de C7 y el SBOM. 420 a 433,
+    # estáticos de C7: el SHA, cada campo de la subida de unitarios, la
+    # expresión en un run, una subida fuera de su sitio, la subida que falta,
+    # download-artifact, una subida en vigilancia.yml, gh run download en un
+    # run, un if: always() fuera de una subida y otro name. 421 da además
+    # "expresion fuera de la lista blanca en ci.yml" y 426 "ordenes distintas
+    # del literal"; se espera el de la regla de subida y el de la l.831, el más
+    # específico.
+    (420, en_job("unitarios", USES_UPLOAD, USES_UPLOAD.replace(SHA_UPLOAD, OTRO_SHA)),
+     "SHA de upload-artifact distinto del literal"),
+    (421, en_job("unitarios", "          path: ${{ runner.temp }}/informes/unitarios.xml\n",
+                 "          path: ${{ runner.temp }}\n"), "subida: path distinto del literal: unitarios"),
+    (422, en_job("unitarios", "          retention-days: 7\n", "          retention-days: 90\n"),
+     "subida: retention-days distinto del literal: unitarios"),
+    (423, en_job("unitarios", "          if-no-files-found: error\n", "          if-no-files-found: warn\n"),
+     "subida: if-no-files-found distinto del literal: unitarios"),
+    (424, en_job("unitarios", "      - name: junit\n        if: always()\n", "      - name: junit\n"),
+     "subida: if distinto de always(): unitarios"),
+    (425, en_job("unitarios", "        if: always()\n", "        if: success()\n"),
+     "subida: if distinto de always(): unitarios"),
+    (426, en_job("unitarios", RUN_UNITARIOS, RUN_UNITARIOS.replace("unitarios\n", "unitarios ${{ runner.temp }}\n")),
+     "expresion prohibida en run: runner.temp"),
+    (427, en_job("workflows", "        run: python3 tests/security/ejecutar_ci.py autoprueba\n",
+                 "        run: python3 tests/security/ejecutar_ci.py autoprueba\n"
+                 + PASO_JUNIT_UNITARIOS.replace("unitarios", "workflows")), "subida fuera de su sitio: workflows"),
+    (428, en_job("unitarios", PASO_JUNIT_UNITARIOS, ""), "subida ausente: unitarios"),
+    (429, en_job("ruff", RUN_RUFF, RUN_RUFF + f"      - uses: actions/download-artifact@{OTRO_SHA}\n"),
+     "accion fuera de la lista blanca: actions/download-artifact"),
+    (430, en_job("escaneos", RUN_ESCANEOS, RUN_ESCANEOS + PASO_JUNIT_UNITARIOS.replace("unitarios", "escaneos"),
+                 ruta=VIGILANCIA), "subida en vigilancia.yml: escaneos"),
+    (431, _run_ruff("python3 tests/security/ejecutar_ci.py ruff && gh run download 1"),
+     "descarga de artefactos en un run"),
+    (432, en_job("unitarios", "      - name: bateria\n", "      - name: bateria\n        if: always()\n"),
+     "if de paso fuera de la lista blanca"),
+    (433, en_job("unitarios", "          name: junit-unitarios\n", "          name: junit-ruff\n"),
+     "subida: name distinto del literal: unitarios"),
+    # 434 a 439, de ejecución (la autoprueba de la copia mutada de
+    # ejecutar_ci.py no da OK): el SIN CONCLUSION como éxito, el junit con
+    # filtrar(datos), el XML sin detectores, sin quitar lo que XML 1.0 no
+    # admite, el resumen con filtrar(datos) y la valla fija de tres.
+    (434, en_fichero(EJECUTAR_CI, '("SIN CONCLUSION", "error", "SIN CONCLUSION")', '("SIN CONCLUSION", None, "SIN CONCLUSION")'),
+     "FALLA junit: un SIN CONCLUSION sale como error, nunca como exito"),
+    (435, en_fichero(EJECUTAR_CI, '    fallo = escribir_junit(job, publicadas, formas, destinos["informes"], '
+                                  'linea_exenta(lineas, filtrado))\n',
+                     '    fallo = escribir_junit(job, filtrar(datos), formas, destinos["informes"], '
+                     'linea_exenta(lineas, filtrado))\n'),
+     "FALLA junit: con una linea secret= el junit solo lleva la linea del filtro"),
+    (436, en_fichero_varios(EJECUTAR_CI, [
+        ('        if detector_exacto(linea_xml, formas):\n            return "exacto", MOTIVO_FUERA, indice\n', ""),
+        (('        motivo = detector_forma(linea_xml)\n        if motivo is not None:\n'
+         '            return "forma", (motivo if motivo in MOTIVOS_FILTRO else MOTIVO_FUERA), indice\n'), "")]),
+     "FALLA junit: una linea secret= que llegara al XML no se escribe y da su detector, su motivo y su linea"),
+    (437, en_fichero(EJECUTAR_CI, '            nombre = escapar_xml(PATRON_NO_XML.sub("", linea))\n',
+                     '            nombre = escapar_xml(linea)\n'),
+     "FALLA junit: U+0001 y U+FFFE, que XML 1.0 no admite, se quitan y el resto se escapa"),
+    (438, en_fichero(EJECUTAR_CI, "        resumen.write(resumen_de(publicadas + informe))\n",
+                     "        resumen.write(resumen_de(filtrar(datos)))\n"),
+     "FALLA resumen: con una linea secret= el resumen solo lleva la linea del filtro"),
+    (439, en_fichero(EJECUTAR_CI, '    valla = "`" * max(3, max(tiras, default=0) + 1)\n', '    valla = "```"\n'),
+     "FALLA resumen: tres comillas invertidas quedan dentro de una valla de cuatro"),
+    # 440 a 450, estáticos del SBOM: el path de la subida (comodín,
+    # directorio, otra ruta, una de más y una de menos), retention-days,
+    # if-no-files-found, el SBOM en unitarios, sin if y las dos copias por
+    # AST. 440 a 444 dan además "expresion fuera de la lista blanca en ci.yml".
+    (440, en_job("escaneos", RUTAS_SBOM_YML, "            ${{ runner.temp }}/sbom/*.cdx.json\n"),
+     "subida: path distinto del literal: escaneos"),
+    (441, en_job("escaneos", "          path: |\n" + RUTAS_SBOM_YML, "          path: ${{ runner.temp }}/sbom\n"),
+     "subida: path distinto del literal: escaneos"),
+    (442, en_job("escaneos", "            ${{ runner.temp }}/sbom/api.cdx.json\n",
+                 "            ${{ runner.temp }}/canario_sbom/api.cdx.json\n"),
+     "subida: path distinto del literal: escaneos"),
+    (443, en_job("escaneos", "            ${{ runner.temp }}/sbom/spa.cdx.json\n",
+                 "            ${{ runner.temp }}/sbom/spa.cdx.json\n            ${{ runner.temp }}/sbom/otra.cdx.json\n"),
+     "subida: path distinto del literal: escaneos"),
+    (444, en_job("escaneos", "            ${{ runner.temp }}/sbom/mailpit.cdx.json\n", ""),
+     "subida: path distinto del literal: escaneos"),
+    (445, en_job("escaneos", "          retention-days: 14\n", "          retention-days: 90\n"),
+     "subida: retention-days distinto del literal: escaneos"),
+    (446, en_job("escaneos", "          retention-days: 14\n          if-no-files-found: error\n",
+                 "          retention-days: 14\n          if-no-files-found: warn\n"),
+     "subida: if-no-files-found distinto del literal: escaneos"),
+    (447, en_job("unitarios", PASO_JUNIT_UNITARIOS, PASO_JUNIT_UNITARIOS + PASO_SBOM),
+     "subida fuera de su sitio: unitarios"),
+    (448, en_job("escaneos", "      - name: sbom\n        if: always()\n", "      - name: sbom\n"),
+     "subida: if distinto de always(): escaneos"),
+    (449, en_fichero(EJECUTAR_CI, 'DIR_SBOM_ESCANEOS = pathlib.Path(tempfile.gettempdir()) / "canario_sbom"\n',
+                     'DIR_SBOM_ESCANEOS = pathlib.Path(tempfile.gettempdir()) / "canario_sbom2"\n'),
+     "copia distinta de verificar_escaneos.py: DIR_SBOM"),
+    (450, en_fichero(EJECUTAR_CI, 'SBOM_PUBLICABLES = ("api", "caddy", "postgres", "redis", "mailpit", "spa")\n',
+                     'SBOM_PUBLICABLES = ("api", "caddy", "postgres", "redis", "spa")\n'),
+     "SBOM_PUBLICABLES distinta de IMAGENES mas spa"),
+    # 451 a 465, de ejecución del SBOM (la autoprueba de la copia mutada de
+    # ejecutar_ci.py no da OK). 452 y 458 rompen el control (el SBOM limpio
+    # deja de publicarse con su línea literal) y todos los negativos quedan
+    # SIN CONCLUSION: muertos. 463 es la comprobación de tipos y no
+    # parse_constant (desviación declarada: el saneado solo admite cadenas, y
+    # el entero de version, así que NaN se rechaza por tipo y un mutante sin
+    # parse_constant sobreviviría).
+    (451, en_fichero(EJECUTAR_CI, "        motivo, componentes, imagen = sbom_publicable(datos, formas, nombre, "
+                                  "CONFIG_SBOM[nombre])\n",
+                     "        motivo, componentes, imagen = sbom_publicable(datos, formas, nombre, "
+                     "CONFIG_SBOM[nombre])\n        motivo = None\n"),
+     "FALLA sbom: una propiedad Labels:secreto da SIN CONCLUSION (propiedad fuera de la lista) y ningun fichero"),
+    (452, en_fichero(EJECUTAR_CI, '    if doc.get("vulnerabilities", []) != []:\n', '    if "vulnerabilities" in doc:\n'),
+     "FALLA sbom: el SBOM de control, limpio y completo, se publica con su linea literal y su sha256"),
+    (453, en_fichero(EJECUTAR_CI, '    if doc.get("vulnerabilities", []) != []:\n'
+                                  '        return "vulnerabilities no vacia", 0, None\n', ""),
+     "FALLA sbom: una vulnerabilidad da SIN CONCLUSION (vulnerabilities no vacia) y ningun fichero"),
+    (454, en_fichero(EJECUTAR_CI, '    if any(nombre_propiedad not in listas["propiedades"] for nombre_propiedad in nombres):\n',
+                     '    if any(nombre_propiedad not in listas["propiedades"]\n'
+                     '           and not nombre_propiedad.startswith("aquasecurity:trivy:Labels:")\n'
+                     '           for nombre_propiedad in nombres):\n'),
+     "FALLA sbom: una propiedad Labels:secreto da SIN CONCLUSION (propiedad fuera de la lista) y ningun fichero"),
+    (455, en_fichero(EJECUTAR_CI, '    if not set(doc) <= set(raiz) or not set(raiz) - {"vulnerabilities"} <= set(doc):\n'
+                                  '        return "clave de primer nivel fuera de la lista", 0, None\n', ""),
+     ("FALLA sbom: una clave de primer nivel de mas da SIN CONCLUSION (clave de primer nivel fuera de la lista) y "
+     "ningun fichero")),
+    (456, en_fichero(EJECUTAR_CI, "    if any(subcadena in valor for valor in textos for subcadena in SUBCADENAS_SECRETO):\n"
+                                  '        return "subcadena de secreto", 0, None\n', ""),
+     "FALLA sbom: secret= en el nombre de un componente da SIN CONCLUSION (subcadena de secreto) y ningun fichero"),
+    (457, en_fichero(EJECUTAR_CI, "    if rechazos:\n        return rechazos\n",
+                     "    if not validos:\n        return rechazos\n"),
+     "FALLA sbom: de dos SBOM, uno malo deja 0 ficheros (todo o nada)"),
+    (458, en_fichero(EJECUTAR_CI, "fichero sha256:{hashlib.sha256(datos).hexdigest()}",
+                     "fichero sha256:{hashlib.sha256(json.dumps(json.loads(datos)).encode()).hexdigest()}"),
+     "FALLA sbom: el SBOM de control, limpio y completo, se publica con su linea literal y su sha256"),
+    (459, en_fichero(EJECUTAR_CI, "    if (len(imagenes) != (1 if con_imagen else 0) or otras\n",
+                     "    if (len(imagenes) > 1 or otras\n"),
+     "FALLA sbom: un SBOM sin ImageID da SIN CONCLUSION (ImageID ausente, repetido o con otra forma) y ningun fichero"),
+    (460, en_fichero(EJECUTAR_CI, '        (destino / f"{nombre}.cdx.json").write_bytes(datos)\n',
+                     '        (destino / f"{nombre}.cdx.json").write_bytes((origen / f"{nombre}.cdx.json").read_bytes())\n'),
+     "FALLA sbom: se publican los bytes leidos una vez aunque el origen cambie despues"),
+    (461, en_fichero(EJECUTAR_CI, "    propias = []\n    if not filtrado:\n",
+                     '    propias = []\n    if filtrado and nombre == "escaneos":\n'
+                     '        publicar_sbom(destinos["origen_sbom"], destinos["sbom"], formas, destinos["nombres_sbom"])\n'
+                     "    if not filtrado:\n"),
+     "FALLA sbom: con el filtro de la bateria saltado no se publica ningun SBOM"),
+    (462, en_fichero(EJECUTAR_CI, "        doc = json.loads(texto, object_pairs_hook=sin_duplicadas)\n",
+                     "        doc = json.loads(texto)\n"),
+     ("FALLA sbom: vulnerabilities duplicada, primero con contenido y despues vacia da SIN CONCLUSION (clave duplicada) "
+     "y ningun fichero")),
+    (463, en_fichero(EJECUTAR_CI, "    if not tipos_admitidos(doc):\n"
+                                  '        return "valor de un tipo no admitido", 0, None\n', ""),
+     ("FALLA sbom: NaN como valor de una propiedad permitida da SIN CONCLUSION (valor de un tipo no admitido) y "
+     "ningun fichero")),
+    (464, en_fichero(EJECUTAR_CI, "    if datos[:3] == BOM_UTF8:\n"
+                                  '        return "BOM delante", 0, None\n', ""),
+     "FALLA sbom: un BOM delante da SIN CONCLUSION (BOM delante) y ningun fichero"),
+    (465, en_fichero(EJECUTAR_CI, '        texto = datos.decode("utf-8")\n',
+                     '        texto = datos.decode("utf-8", "replace")\n'),
+     ("FALLA sbom: un byte UTF-8 invalido dentro del nombre de un componente da SIN CONCLUSION (UTF-8 invalido) y "
+     "ningun fichero")),
+    # 466 a 472 (ronda 2 de C7 + SBOM, seguridad C1 a C3 y QA 2 y 4). 466 a
+    # 469, estáticos, las dos reglas que no tenían mutante: overwrite: true y
+    # include-hidden-files en with, un env en el paso de subida y el name del
+    # paso cambiado. 470 a 472, de ejecución, la exención de la línea del
+    # filtro en el junit: por prefijo en vez de por igualdad, cualquier línea
+    # SIN CONCLUSION y sin la condición del filtro saltado.
+    (466, en_job("unitarios", "          if-no-files-found: error\n",
+                 "          if-no-files-found: error\n          overwrite: true\n"),
+     "subida: with con claves distintas de las literales: unitarios"),
+    (467, en_job("unitarios", "          if-no-files-found: error\n",
+                 "          if-no-files-found: error\n          include-hidden-files: true\n"),
+     "subida: with con claves distintas de las literales: unitarios"),
+    (468, en_job("unitarios", "      - name: junit\n        if: always()\n",
+                 "      - name: junit\n        if: always()\n        env:\n          X: uno\n"),
+     "subida: paso con claves o nombre distintos de los literales: unitarios"),
+    (469, en_job("unitarios", "      - name: junit\n", "      - name: subir\n"),
+     "subida: paso con claves o nombre distintos de los literales: unitarios"),
+    (470, en_fichero(EJECUTAR_CI, "        if exenta_xml is not None and linea_xml == exenta_xml:\n",
+                     "        if exenta_xml is not None and linea_xml.startswith(exenta_xml.split('\"><error')[0]):\n"),
+     "FALLA junit: una linea que empieza como la del filtro y sigue con texto no queda exenta"),
+    (471, en_fichero(EJECUTAR_CI, "        if exenta_xml is not None and linea_xml == exenta_xml:\n",
+                     "        if 'name=\"SIN CONCLUSION' in linea_xml:\n"),
+     "FALLA junit: una linea que empieza como la del filtro y sigue con texto no queda exenta"),
+    (472, en_fichero(EJECUTAR_CI, "    return lineas[0] if filtrado and len(lineas) == 1 else None\n",
+                     "    return lineas[0] if len(lineas) == 1 else None\n"),
+     "FALLA junit: sin el filtro saltado no hay ninguna linea exenta"),
+    # 473 (cierre del paso 0, seguridad), de ejecución: sin el literal de
+    # metadata.component.name, una ruta del anfitrión saldría en el artefacto.
+    (473, en_fichero(EJECUTAR_CI, '    if componentes[0].get("name") != NOMBRE_METADATA_SBOM.get(nombre):\n'
+                                  '        return "metadata.component.name distinto del literal", 0, None\n', ""),
+     "FALLA sbom: una ruta del anfitrion en metadata.component.name da SIN CONCLUSION y ningun fichero"),
 ]
 # Los mutantes cuyo motivo esperado sale como SIN CONCLUSION, no como motivo.
 MUTANTES_SIN_CONCLUSION = {93, 264, 265}
@@ -4875,7 +5209,8 @@ MUTANTES_K5 = {*range(71, 76), *range(82, 238), *range(262, 266)}
 # Los que se miden también con la autoprueba de la copia mutada de
 # ejecutar_ci.py; dependen del control de ejecución.
 MUTANTES_EJECUCION = {190, 191, 207, 208, 209, 214, 215, 216, 263, 281, 282, *range(290, 297), *range(320, 326),
-                      329, 330, 332, 333, 341, 346, 348, 349, 356}
+                      329, 330, 332, 333, 341, 346, 348, 349, 356, *range(434, 440), *range(451, 466),
+                      *range(470, 474)}
 # Los que se miden con la autoprueba de la copia mutada de verificar_registro.py
 # (plan diez v3.6, §5); dependen del control del registro.
 MUTANTES_REGISTRO = {297, 298, 306}
@@ -4960,6 +5295,34 @@ LINEAS_CONTROL_EJECUCION = (
     "PASA  spa ventana: un fallo de una peticion sin respuesta cierra su pareja como fallo y da FALLA",
     "PASA  spa ventana: una respuesta y un fallo del mismo id dan FALLA",
     "PASA  spa ventana: con esperados vacios, un evento en la ventana da FALLA",
+    # C7 + SBOM (plan v2.2, §2.2 a §2.4): los casos que rompen 434 a 439 y
+    # 451 a 465.
+    "PASA  junit: un SIN CONCLUSION sale como error, nunca como exito",
+    "PASA  junit: con una linea secret= el junit solo lleva la linea del filtro",
+    "PASA  junit: una linea secret= que llegara al XML no se escribe y da su detector, su motivo y su linea",
+    "PASA  junit: U+0001 y U+FFFE, que XML 1.0 no admite, se quitan y el resto se escapa",
+    "PASA  resumen: con una linea secret= el resumen solo lleva la linea del filtro",
+    "PASA  resumen: tres comillas invertidas quedan dentro de una valla de cuatro",
+    "PASA  sbom: el SBOM de control, limpio y completo, se publica con su linea literal y su sha256",
+    "PASA  sbom: una propiedad Labels:secreto da SIN CONCLUSION (propiedad fuera de la lista) y ningun fichero",
+    "PASA  sbom: una vulnerabilidad da SIN CONCLUSION (vulnerabilities no vacia) y ningun fichero",
+    ("PASA  sbom: una clave de primer nivel de mas da SIN CONCLUSION (clave de primer nivel fuera de la lista) y "
+     "ningun fichero"),
+    "PASA  sbom: secret= en el nombre de un componente da SIN CONCLUSION (subcadena de secreto) y ningun fichero",
+    "PASA  sbom: de dos SBOM, uno malo deja 0 ficheros (todo o nada)",
+    "PASA  sbom: un SBOM sin ImageID da SIN CONCLUSION (ImageID ausente, repetido o con otra forma) y ningun fichero",
+    "PASA  sbom: se publican los bytes leidos una vez aunque el origen cambie despues",
+    "PASA  sbom: con el filtro de la bateria saltado no se publica ningun SBOM",
+    ("PASA  sbom: vulnerabilities duplicada, primero con contenido y despues vacia da SIN CONCLUSION (clave duplicada) "
+     "y ningun fichero"),
+    ("PASA  sbom: NaN como valor de una propiedad permitida da SIN CONCLUSION (valor de un tipo no admitido) y "
+     "ningun fichero"),
+    "PASA  sbom: un BOM delante da SIN CONCLUSION (BOM delante) y ningun fichero",
+    "PASA  junit: una linea que empieza como la del filtro y sigue con texto no queda exenta",
+    "PASA  junit: sin el filtro saltado no hay ninguna linea exenta",
+    "PASA  sbom: una ruta del anfitrion en metadata.component.name da SIN CONCLUSION y ningun fichero",
+    ("PASA  sbom: un byte UTF-8 invalido dentro del nombre de un componente da SIN CONCLUSION (UTF-8 invalido) y "
+     "ningun fichero"),
 )
 # S2: lo que publica el filtro con el token sintético, con el original (el
 # control) y con el mutante 190 (la guarda). Literales escritos a mano.
@@ -5209,8 +5572,8 @@ def bateria(arbol):
         for motivo in sin_conclusion:
             p(f"SIN CONCLUSION control: {motivo}")
     numeros = [n for n, _, _ in MUTANTES]
-    if numeros != list(range(1, 420)):
-        p(f"FALLA la lista de mutantes no es 1-419: {numeros}")
+    if numeros != list(range(1, 474)):
+        p(f"FALLA la lista de mutantes no es 1-473: {numeros}")
         mal = True
     control_k5 = control_k5_estatico(arbol) and control_k5_ejecucion(arbol)
     if not control_k5:

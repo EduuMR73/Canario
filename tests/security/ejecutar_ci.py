@@ -4,7 +4,25 @@ Cada job de .github/workflows/ci.yml llama a UNA suborden de este script, y
 ninguna batería ni lanzador se ejecuta de otra forma (lo vigila
 tests/security/verificar_ci.py). El log de GitHub es público, así que la
 salida completa de cada batería va a un fichero de RUNNER_TEMP, que nunca sale
-del runner (no hay artefactos), y al log solo pasa lo que supera el filtro.
+del runner, y al log solo pasa lo que supera el filtro.
+
+Artefactos (plan C7 + SBOM v2.2, §1.2), lista cerrada que vigila
+verificar_ci.py: junit-<job> en los 19 jobs que publican con
+publicar_y_comprobar (las 16 baterías, funcionales, pip_audit y npm_audit) y
+sbom en escaneos. Invariante: el artefacto lleva exactamente lo que publicó
+este script, filtrado por sus detectores, sin el enmascarado del runner de
+GitHub, que no se aplica a los artefactos. El junit y el resumen del paso
+llevan las líneas que este script imprimió en el log; el runner enmascara
+después el log y el resumen con sus MaskHints (regex de GitHub que no es
+pública: [S]), pero no el junit. Límite declarado: un junit puede llevar texto
+que en el log público sale como "***". Caso observado (hecho): en el run
+50305593292 (PR #8), el log de unitarios enmascaró "Bearer y" en la línea del
+mutante 63 ("Bearer y cookie a la vez se aceptan"), que el junit lleva entera;
+es un literal público del repositorio, sin fuga. Causa (las MaskHints del
+runner) no confirmada. EXCEPCIÓN ESCRITA a "solo sale lo que ya estaba en el
+log público" (plan C7 v2, §5): el SBOM no es un log y sale entero, pero solo
+los seis ficheros de SBOM_PUBLICABLES, saneados por listas cerradas
+(sbom_publicable) y todo o nada. Ningún workflow descarga artefactos.
 
 Subórdenes:
     bateria <nombre>    una de las 16 baterías de tests/security
@@ -70,9 +88,11 @@ los cubre la regla de forma.
 import base64
 import contextlib
 import datetime
+import hashlib
 import importlib.util
 import io
 import itertools
+import json
 import math
 import os
 import pathlib
@@ -289,6 +309,111 @@ ESPERADO_CONTROL_C5 = (("644", "/c/f600"), ("644", "/c/f755"), ("755", "/c/sub")
 # Precondiciones del diagnóstico.
 PUERTOS_PILA = ("8443", "8444", "8445")
 PREFIJO_SUBREDES = "10.88."
+
+# C7 (plan C7 + SBOM v2.2, §1.2): el junit de cada job. Un testcase por línea
+# de resultado ya publicada: PASA es éxito; FALLA, failure; SIN CONCLUSION y
+# PARADA, error, nunca éxito (un SIN CONCLUSION leído como verde ocultaría
+# que la prueba no concluyó). Las demás líneas publicadas (cabeceras, MEDIDA,
+# PENDIENTE, RESULTADO GLOBAL) no son pruebas y no entran.
+TIPOS_JUNIT = (("PASA  ", None, "PASA"), ("FALLA ", "failure", "FALLA"),
+               ("SIN CONCLUSION", "error", "SIN CONCLUSION"), ("PARADA: ", "error", "PARADA"))
+# Lo que XML 1.0 no admite (su producción Char): los caracteres de control
+# salvo tabulador, salto y retorno, U+FFFE, U+FFFF y los suplentes sueltos. Se
+# quitan antes de escapar: con ellos el fichero no sería XML y el informe se
+# perdería sin que nadie lo viera. En el camino real no llegan (imprimible()
+# cambia los de control por "?"), pero junit_de no depende de eso.
+PATRON_NO_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
+# SBOM (plan C7 + SBOM v2.2, §1.2 y §1.3): los SBOM que deja
+# verificar_escaneos.py h) en DIR_SBOM_ESCANEOS se publican como el artefacto
+# sbom, saneados. DIR_SBOM_ESCANEOS es copia literal de DIR_SBOM de
+# verificar_escaneos.py y SBOM_PUBLICABLES, de IMAGENES más "spa":
+# verificar_ci.py compara las dos por AST.
+SBOM_PUBLICABLES = ("api", "caddy", "postgres", "redis", "mailpit", "spa")
+DIR_SBOM_ESCANEOS = pathlib.Path(tempfile.gettempdir()) / "canario_sbom"
+BOM_UTF8 = b"\xef\xbb\xbf"
+PATRON_IMAGEID = re.compile(r"sha256:[0-9a-f]{64}")
+PROPIEDAD_IMAGEID = "aquasecurity:trivy:ImageID"
+# Listas cerradas de un SBOM de imagen, escritas a mano desde los cinco SBOM
+# reales del 17/12/2026 (Trivy 0.74.0, CycloneDX 1.7, 437 componentes). Por
+# qué cerradas: el SBOM no es un log y sale entero, así que cada clave y cada
+# propiedad que puede salir está decidida aquí; una nueva (otra versión de
+# Trivy, una etiqueta nueva en una imagen) es SIN CONCLUSION y se revisa
+# antes de publicarla, nunca sale sola. Las de primer nivel, metadata,
+# componente, dependencia y propiedades son las del plan (§1.3); las de los
+# objetos anidados (herramientas, proveedor, hashes y licencias), las únicas
+# que aparecen en esos SBOM.
+LISTAS_SBOM_IMAGENES = {
+    "raiz": ("$schema", "bomFormat", "components", "dependencies", "metadata", "serialNumber", "specVersion",
+             "version", "vulnerabilities"),
+    "metadata": ("component", "timestamp", "tools"),
+    "herramientas": ("components",),
+    "herramienta": ("type", "manufacturer", "group", "name", "version"),
+    "componente": ("bom-ref", "type", "name", "properties", "version", "purl", "licenses", "supplier", "hashes"),
+    "nombre": ("name",),
+    "hash": ("alg", "content"),
+    "licencia": ("expression", "license"),
+    "licencia_id": ("id", "name"),
+    "propiedad": ("name", "value"),
+    "dependencia": ("ref", "dependsOn"),
+    "propiedades": tuple("aquasecurity:trivy:" + nombre for nombre in (
+        "Class", "DiffID", "FilePath", "ImageID", "LayerDiffID", "LayerDigest", "PkgID", "PkgType", "Reference",
+        "RepoTag", "SchemaVersion", "Size", "SrcEpoch", "SrcName", "SrcRelease", "SrcVersion", "Type",
+        "Labels:com.docker.compose.project", "Labels:com.docker.compose.service",
+        "Labels:com.docker.compose.version", "Labels:org.opencontainers.image.description",
+        "Labels:org.opencontainers.image.documentation", "Labels:org.opencontainers.image.licenses",
+        "Labels:org.opencontainers.image.source", "Labels:org.opencontainers.image.title",
+        "Labels:org.opencontainers.image.url", "Labels:org.opencontainers.image.vendor",
+        "Labels:org.opencontainers.image.version")),
+}
+# Listas cerradas del SBOM de la SPA (trivy fs sobre spa/package-lock.json,
+# verificar_escaneos.py h), escritas a mano desde el spa.cdx.json real del
+# paso 0 (18/12/2026, Trivy 0.74.0, 412 componentes): exactamente las claves y
+# las propiedades que aparecen en él. Es más estrecha que la de las imágenes:
+# sin supplier, hashes, FilePath ni Labels, con group (el scope de npm, que
+# las imágenes no llevan) y la licencia solo por id. Una clave o una
+# propiedad nueva da SIN CONCLUSION y se revisa antes de publicarla.
+LISTAS_SBOM_SPA = {
+    "raiz": ("$schema", "bomFormat", "components", "dependencies", "metadata", "serialNumber", "specVersion",
+             "version", "vulnerabilities"),
+    "metadata": ("component", "timestamp", "tools"),
+    "herramientas": ("components",),
+    "herramienta": ("type", "manufacturer", "group", "name", "version"),
+    "componente": ("bom-ref", "type", "group", "name", "version", "licenses", "purl", "properties"),
+    "nombre": ("name",),
+    "hash": (),
+    "licencia": ("expression", "license"),
+    "licencia_id": ("id",),
+    "propiedad": ("name", "value"),
+    "dependencia": ("ref", "dependsOn"),
+    "propiedades": ("aquasecurity:trivy:Class", "aquasecurity:trivy:PkgID", "aquasecurity:trivy:PkgType",
+                    "aquasecurity:trivy:SchemaVersion", "aquasecurity:trivy:Type"),
+}
+# Por SBOM: la clase que sale en su línea, si lleva ImageID (las imágenes sí;
+# el lock de la SPA no tiene imagen) y sus listas cerradas.
+CONFIG_SBOM = {
+    "api": ("produccion", True, LISTAS_SBOM_IMAGENES),
+    "caddy": ("produccion", True, LISTAS_SBOM_IMAGENES),
+    "postgres": ("produccion", True, LISTAS_SBOM_IMAGENES),
+    "redis": ("produccion", True, LISTAS_SBOM_IMAGENES),
+    "mailpit": ("desarrollo", True, LISTAS_SBOM_IMAGENES),
+    "spa": ("spa", False, LISTAS_SBOM_SPA),
+}
+# Las listas cerradas controlan claves, no valores. metadata.component.name
+# es el único valor que dice de dónde salió el SBOM, y una ruta del anfitrión
+# ahí (C:/Users/...) lo sacaría al artefacto: se fija con un literal por SBOM,
+# escrito a mano desde los seis SBOM reales (Trivy lo nombra por la ruta que
+# escanea dentro del contenedor).
+NOMBRE_METADATA_SBOM = {"api": "/img/api.tar", "caddy": "/img/caddy.tar", "postgres": "/img/postgres.tar",
+                        "redis": "/img/redis.tar", "mailpit": "/img/mailpit.tar", "spa": "/lock"}
+# Motivos de rechazo de un SBOM, conjunto cerrado: la línea SIN CONCLUSION
+# sbom solo lleva uno de estos (o MOTIVO_FUERA), nunca texto del SBOM.
+MOTIVOS_SBOM = ("no existe", "BOM delante", "UTF-8 invalido", "JSON invalido", "clave duplicada",
+                "valor de un tipo no admitido", "clave de primer nivel fuera de la lista",
+                "bomFormat distinto de CycloneDX", "vulnerabilities no vacia",
+                "estructura fuera de las listas cerradas", "propiedad fuera de la lista",
+                "ImageID ausente, repetido o con otra forma", "metadata.component.name distinto del literal",
+                "subcadena de secreto", "secreto exacto")
 
 
 class Parada(Exception):
@@ -812,6 +937,294 @@ def publicar_bateria(nombre, publicables, formas):
 
 
 # ---------------------------------------------------------------------------
+# C7: junit y resumen del paso (plan C7 + SBOM v2.2, §1.2). Funciones puras
+# sobre las líneas YA publicadas en el log (las de publicar_bateria más las
+# propias), nunca sobre la salida completa: así un informe no puede sacar del
+# runner nada que el filtro no haya dejado pasar.
+# ---------------------------------------------------------------------------
+
+def escapar_xml(texto):
+    """Escapa los cinco caracteres especiales de XML, también en atributos."""
+    return (texto.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+            .replace("'", "&apos;"))
+
+
+def caso_junit(job, linea):
+    """La línea XML del testcase de una línea publicada, o None si no es una
+    línea de resultado (TIPOS_JUNIT)."""
+    for prefijo, etiqueta, mensaje in TIPOS_JUNIT:
+        if linea.startswith(prefijo):
+            nombre = escapar_xml(PATRON_NO_XML.sub("", linea))
+            if etiqueta is None:
+                return f'<testcase classname="{escapar_xml(job)}" name="{nombre}"/>'
+            return (f'<testcase classname="{escapar_xml(job)}" name="{nombre}"><{etiqueta} message="{mensaje}"/>'
+                    "</testcase>")
+    return None
+
+
+def junit_de(job, lineas):
+    """El junit de un job: un testcase por línea de resultado publicada, en el
+    orden del log. Si saltó el filtro, lineas es solo su línea fija, que es
+    un SIN CONCLUSION: un solo error. Un elemento por línea, para que los
+    detectores lo lean línea a línea como el log."""
+    casos = [caso for caso in (caso_junit(job, linea) for linea in lineas) if caso is not None]
+    fallos = sum(1 for caso in casos if "<failure " in caso)
+    errores = sum(1 for caso in casos if "<error " in caso)
+    return "\n".join(['<?xml version="1.0" encoding="UTF-8"?>', "<testsuites>",
+                      (f'<testsuite name="{escapar_xml(job)}" tests="{len(casos)}" failures="{fallos}" '
+                      f'errors="{errores}">'), *casos, "</testsuite>", "</testsuites>"]) + "\n"
+
+
+def linea_exenta(lineas, filtrado):
+    """La línea fija del filtro que acaba de construir linea_filtro(), si el
+    filtro saltó (entonces publicar_bateria devuelve solo esa línea); si no,
+    None. Exención por ORIGEN, nunca por forma: cuatro motivos del filtro
+    (otpauth://, secret=, token_invitacion= y -----BEGIN) son justamente
+    subcadenas del detector de forma, y sin la exención el junit de una
+    batería filtrada no se podría escribir nunca."""
+    return lineas[0] if filtrado and len(lineas) == 1 else None
+
+
+def escribir_junit(job, lineas, formas, directorio, exenta=None):
+    """Escribe <directorio>/<job>.xml. Antes, cada línea del XML pasa por los
+    dos detectores, como una línea del log (defensa en profundidad: si un
+    cambio hiciera llegar aquí una línea sin filtrar, no saldría del runner).
+    exenta es la línea fija del filtro (linea_exenta): su testcase, si es
+    EXACTAMENTE el de esa línea (igualdad, no prefijo ni patrón), no pasa por
+    el detector de forma; por el exacto pasa siempre. Si salta un detector,
+    no escribe nada (la subida falla por if-no-files-found: error) y devuelve
+    (detector, motivo, índice de la línea del XML); si no, None."""
+    xml = junit_de(job, lineas)
+    exenta_xml = caso_junit(job, exenta) if exenta is not None else None
+    for indice, linea_xml in enumerate(xml.split("\n")):
+        if detector_exacto(linea_xml, formas):
+            return "exacto", MOTIVO_FUERA, indice
+        if exenta_xml is not None and linea_xml == exenta_xml:
+            continue
+        motivo = detector_forma(linea_xml)
+        if motivo is not None:
+            return "forma", (motivo if motivo in MOTIVOS_FILTRO else MOTIVO_FUERA), indice
+    directorio.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (directorio / f"{job}.xml").write_text(xml, encoding="utf-8", newline="\n")
+    return None
+
+
+def resumen_de(lineas):
+    """Las líneas publicadas, para $GITHUB_STEP_SUMMARY, dentro de una valla
+    de comillas invertidas una más larga que la tira más larga que lleven (como
+    mínimo tres). Así ninguna línea puede cerrar la valla y lo de detrás no se
+    interpreta como Markdown: el resumen dice lo mismo que el log, nada más."""
+    tiras = [len(m.group()) for linea in lineas for m in re.finditer("`+", linea)]
+    valla = "`" * max(3, max(tiras, default=0) + 1)
+    return "\n".join([valla, *lineas, valla]) + "\n"
+
+
+def destinos_del_runner():
+    """Dónde deja sus informes un job en el runner: los mismos sitios que
+    sube ci.yml (verificar_ci.py exige sus rutas literales)."""
+    base = pathlib.Path(os.environ["RUNNER_TEMP"])
+    return {"informes": base / "informes", "resumen": pathlib.Path(os.environ["GITHUB_STEP_SUMMARY"]),
+            "origen_sbom": DIR_SBOM_ESCANEOS, "sbom": base / "sbom", "nombres_sbom": SBOM_PUBLICABLES}
+
+
+# ---------------------------------------------------------------------------
+# SBOM publicado (plan C7 + SBOM v2.2, §1.2 y §1.3). El repositorio es
+# público y cualquiera con cuenta descarga los artefactos: el SBOM sale solo
+# saneado por listas cerradas, validando los mismos bytes que se publican, y
+# todo o nada.
+# ---------------------------------------------------------------------------
+
+class ClaveDuplicada(Exception):
+    pass
+
+
+def sin_duplicadas(pares):
+    """object_pairs_hook de json.loads (S2b): una clave repetida en un objeto
+    es un rechazo. Sin esto gana la última: un "vulnerabilities" con
+    contenido seguido de otro vacío pasaría el saneado, y otro lector de JSON
+    podría quedarse con el primero."""
+    objeto = {}
+    for clave, valor in pares:
+        if clave in objeto:
+            raise ClaveDuplicada()
+        objeto[clave] = valor
+    return objeto
+
+
+def solo_texto(valor):
+    """Objetos, listas y cadenas, nada más. Un real, un booleano o un null no
+    aparecen en ningún SBOM real (medido en los cinco del 17/12/2026), y si se
+    admitieran, un NaN o un Infinity llegarían vivos al artefacto."""
+    if isinstance(valor, dict):
+        return all(solo_texto(v) for v in valor.values())
+    if isinstance(valor, list):
+        return all(solo_texto(v) for v in valor)
+    return isinstance(valor, str)
+
+
+def tipos_admitidos(doc):
+    """El documento es un objeto, su "version" es un entero (el único número
+    de un SBOM real) y todo lo demás es solo_texto."""
+    return (isinstance(doc, dict) and type(doc.get("version")) is int
+            and solo_texto({clave: valor for clave, valor in doc.items() if clave != "version"}))
+
+
+def textos_de(valor):
+    """Todas las cadenas del documento, claves incluidas, recorrido entero."""
+    if isinstance(valor, dict):
+        return [texto for clave, v in valor.items() for texto in (clave, *textos_de(v))]
+    if isinstance(valor, list):
+        return [texto for v in valor for texto in textos_de(v)]
+    return [valor] if isinstance(valor, str) else []
+
+
+def objeto_de(valor, permitidas):
+    """Un objeto JSON cuyas claves son todas de la lista cerrada."""
+    return isinstance(valor, dict) and set(valor) <= set(permitidas)
+
+
+def objetos_de(valor, permitidas):
+    """Una lista de objetos cuyas claves son todas de la lista cerrada."""
+    return isinstance(valor, list) and all(objeto_de(x, permitidas) for x in valor)
+
+
+def componente_valido(componente, listas):
+    """Un componente (también metadata.component) con sus claves y las de sus
+    propiedades, proveedor, hashes y licencias de las listas cerradas."""
+    if not objeto_de(componente, listas["componente"]):
+        return False
+    licencias = componente.get("licenses", [])
+    return (objetos_de(componente.get("properties", []), listas["propiedad"])
+            and objeto_de(componente.get("supplier", {}), listas["nombre"])
+            and objetos_de(componente.get("hashes", []), listas["hash"])
+            and objetos_de(licencias, listas["licencia"])
+            and all(objeto_de(x.get("license", {}), listas["licencia_id"]) for x in licencias))
+
+
+def estructura_valida(doc, listas):
+    """metadata, sus herramientas, cada componente y cada dependencia, con
+    las claves de las listas cerradas."""
+    metadata = doc.get("metadata")
+    if not objeto_de(metadata, listas["metadata"]):
+        return False
+    herramientas = metadata.get("tools", {})
+    if not objeto_de(herramientas, listas["herramientas"]):
+        return False
+    lista_herramientas = herramientas.get("components", [])
+    return (objetos_de(lista_herramientas, listas["herramienta"])
+            and all(objeto_de(h.get("manufacturer", {}), listas["nombre"]) for h in lista_herramientas)
+            and componente_valido(metadata.get("component", {}), listas)
+            and isinstance(doc.get("components"), list)
+            and all(componente_valido(c, listas) for c in doc["components"])
+            and objetos_de(doc.get("dependencies"), listas["dependencia"]))
+
+
+def propiedades_de(componente, nombre):
+    """Los valores de la propiedad nombre de un componente."""
+    return [pr.get("value") for pr in componente.get("properties", []) if pr.get("name") == nombre]
+
+
+def sbom_publicable(datos, formas, nombre, config):
+    """Saneado de un SBOM (plan C7 + SBOM v2.2, §1.3) sobre sus bytes.
+    Devuelve (motivo, componentes, imagen): motivo None si se puede publicar,
+    o uno de MOTIVOS_SBOM. nombre elige el literal de NOMBRE_METADATA_SBOM;
+    config es la de CONFIG_SBOM."""
+    _, con_imagen, listas = config
+    # Bytes sin BOM y UTF-8 estricto (S2b): json.loads sobre bytes con BOM
+    # los acepta (detecta utf-8-sig), y con errors="replace" un byte
+    # inválido pasaría como U+FFFD mientras se publican los bytes originales.
+    if datos[:3] == BOM_UTF8:
+        return "BOM delante", 0, None
+    try:
+        texto = datos.decode("utf-8")
+    except UnicodeDecodeError:
+        return "UTF-8 invalido", 0, None
+    try:
+        doc = json.loads(texto, object_pairs_hook=sin_duplicadas)
+    except ClaveDuplicada:
+        return "clave duplicada", 0, None
+    except (ValueError, RecursionError):
+        return "JSON invalido", 0, None
+    # NaN, Infinity y -Infinity: json.loads los acepta como reales, y aquí se
+    # rechazan por tipo (solo_texto), no con parse_constant.
+    if not tipos_admitidos(doc):
+        return "valor de un tipo no admitido", 0, None
+    raiz = listas["raiz"]
+    if not set(doc) <= set(raiz) or not set(raiz) - {"vulnerabilities"} <= set(doc):
+        return "clave de primer nivel fuera de la lista", 0, None
+    if doc["bomFormat"] != "CycloneDX":
+        return "bomFormat distinto de CycloneDX", 0, None
+    # Trivy escribe "vulnerabilities": [] en un SBOM; una vulnerabilidad
+    # publicada en un artefacto sería un aviso sin revisar.
+    if doc.get("vulnerabilities", []) != []:
+        return "vulnerabilities no vacia", 0, None
+    if not estructura_valida(doc, listas):
+        return "estructura fuera de las listas cerradas", 0, None
+    componentes = [doc["metadata"].get("component", {}), *doc["components"]]
+    nombres = [pr.get("name") for c in componentes for pr in c.get("properties", [])]
+    if any(nombre_propiedad not in listas["propiedades"] for nombre_propiedad in nombres):
+        return "propiedad fuera de la lista", 0, None
+    # La imagen: exactamente un ImageID, en metadata.component y con la forma
+    # sha256:<64 hex>; el SBOM de la SPA no lleva ninguno.
+    imagenes = propiedades_de(componentes[0], PROPIEDAD_IMAGEID)
+    otras = [v for c in componentes[1:] for v in propiedades_de(c, PROPIEDAD_IMAGEID)]
+    if (len(imagenes) != (1 if con_imagen else 0) or otras
+            or not all(PATRON_IMAGEID.fullmatch(valor) for valor in imagenes)):
+        return "ImageID ausente, repetido o con otra forma", 0, None
+    if componentes[0].get("name") != NOMBRE_METADATA_SBOM.get(nombre):
+        return "metadata.component.name distinto del literal", 0, None
+    textos = textos_de(doc)
+    if any(subcadena in valor for valor in textos for subcadena in SUBCADENAS_SECRETO):
+        return "subcadena de secreto", 0, None
+    # El exacto sobre el texto completo y sobre cada cadena ya decodificada
+    # (un secreto escrito con escapes \\u de JSON solo se ve decodificado).
+    if detector_exacto(texto, formas) or any(detector_exacto(valor, formas) for valor in textos):
+        return "secreto exacto", 0, None
+    return None, len(doc["components"]), (imagenes[0] if imagenes else "ninguna")
+
+
+def leer_sbom(ruta):
+    """Los bytes de un SBOM, leídos UNA vez (S2a): se validan y se publican
+    esos mismos bytes, así que un cambio en el fichero entre la validación y
+    la copia no puede colar nada. None si no existe o no es un fichero
+    normal."""
+    if ruta.is_symlink() or not ruta.is_file():
+        return None
+    return ruta.read_bytes()
+
+
+def publicar_sbom(origen, destino, formas, nombres, lector=leer_sbom):
+    """Sanea los SBOM de nombres que hay en origen y, si TODOS se pueden
+    publicar, escribe esos mismos bytes en destino (de ahí los sube ci.yml).
+    Si uno falla, no escribe ninguno: quitar uno en silencio ocultaría un
+    cambio. La línea de cada SBOM pasa por los dos detectores antes de salir
+    (con la línea fija del filtro si salta uno, y sin escribir nada).
+    Devuelve las líneas para el log y el resumen."""
+    validos, rechazos = [], []
+    for nombre in nombres:
+        datos = lector(origen / f"{nombre}.cdx.json")
+        if datos is None:
+            rechazos.append(f"SIN CONCLUSION sbom: {nombre} (no existe)")
+            continue
+        motivo, componentes, imagen = sbom_publicable(datos, formas, nombre, CONFIG_SBOM[nombre])
+        if motivo is not None:
+            publicable = motivo if motivo in MOTIVOS_SBOM else MOTIVO_FUERA
+            rechazos.append(f"SIN CONCLUSION sbom: {nombre} ({publicable})")
+            continue
+        validos.append((nombre, datos, (f"PASA  sbom: {nombre} ({CONFIG_SBOM[nombre][0]}) {componentes} componentes, "
+                                       f"imagen {imagen}, fichero sha256:{hashlib.sha256(datos).hexdigest()}")))
+    if rechazos:
+        return rechazos
+    lineas, filtrado = publicar_bateria("sbom", [linea_sbom for _, _, linea_sbom in validos], formas)
+    if filtrado:
+        return lineas
+    destino.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for nombre, datos, _ in validos:
+        (destino / f"{nombre}.cdx.json").write_bytes(datos)
+    return lineas
+
+
+# ---------------------------------------------------------------------------
 # Comprobadores
 # ---------------------------------------------------------------------------
 
@@ -1086,21 +1499,43 @@ def temporal_del_runner(nombre):
     return destino
 
 
-def publicar_y_comprobar(nombre, codigo, datos, marcas, formas):
-    """Publica lo filtrado y las comprobaciones propias. Devuelve True si OK."""
+def publicar_y_comprobar(nombre, job, codigo, datos, marcas, formas, destinos):
+    """Publica lo filtrado y las comprobaciones propias, y deja los informes
+    del job (C7): el junit y el resumen del paso con esas mismas líneas y, en
+    escaneos, el SBOM saneado. Con el filtro saltado no se publica nada del
+    SBOM (su directorio queda vacío y la subida falla) y los informes solo
+    llevan la línea del filtro. Devuelve True si OK."""
     lineas, filtrado = publicar_bateria(nombre, filtrar(datos, marcas), formas)
     for linea in lineas:
         p(linea)
-    if filtrado:
-        return False
-    texto = datos.decode("utf-8", "replace")
-    propias = [f"FALLA {nombre}: {motivo}" for motivo in comprobar_salida(datos, codigo)]
-    if nombre in OBLIGADOS_C1:
-        propias += comprobar_c1(nombre, texto)
-    propias += lineas_c8a(nombre, texto, MARCADORES_C8A)
-    for linea in propias:
-        p(linea)
-    return not any(linea.startswith("FALLA ") for linea in propias)
+    propias = []
+    if not filtrado:
+        texto = datos.decode("utf-8", "replace")
+        propias = [f"FALLA {nombre}: {motivo}" for motivo in comprobar_salida(datos, codigo)]
+        if nombre in OBLIGADOS_C1:
+            propias += comprobar_c1(nombre, texto)
+        propias += lineas_c8a(nombre, texto, MARCADORES_C8A)
+        # El SBOM se publica también con la batería NO OK (hoy escaneos está
+        # en rojo por e)): el catálogo no depende de que no haya
+        # vulnerabilidades. Con el filtro saltado, nunca.
+        if nombre == "escaneos":
+            propias += publicar_sbom(destinos["origen_sbom"], destinos["sbom"], formas, destinos["nombres_sbom"])
+        for linea in propias:
+            p(linea)
+    # Los informes llevan exactamente lo publicado: lineas (con el filtro
+    # saltado, solo su línea fija) más propias.
+    publicadas = lineas + propias
+    fallo = escribir_junit(job, publicadas, formas, destinos["informes"], linea_exenta(lineas, filtrado))
+    informe = []
+    if fallo is not None:
+        detector, motivo, indice = fallo
+        resto = f"posible secreto en el junit de {job} ({detector}: {motivo}, linea {indice})"
+        p(f"SIN CONCLUSION informe: {resto}")
+        informe = [f"SIN CONCLUSION informe: {resto}"]
+    with open(destinos["resumen"], "a", encoding="utf-8", newline="\n") as resumen:
+        resumen.write(resumen_de(publicadas + informe))
+    return (not filtrado and fallo is None
+            and not any(linea.startswith(("FALLA ", "SIN CONCLUSION")) for linea in propias))
 
 
 def suborden_pila(nombre, guion):
@@ -1120,7 +1555,7 @@ def suborden_pila(nombre, guion):
     codigo, datos, marcas = ejecutar_a_fichero([python, "-I", str(guion)], temporal / f"{nombre}.salida", RAIZ)
     p(f"=== fin de {nombre} [UTC {hora_utc()}]")
     disco_y_memoria()
-    return publicar_y_comprobar(nombre, codigo, datos, marcas, formas)
+    return publicar_y_comprobar(nombre, nombre, codigo, datos, marcas, formas, destinos_del_runner())
 
 
 def suborden_auditoria(modo):
@@ -1141,7 +1576,9 @@ def suborden_auditoria(modo):
         [sys.executable, "-I", str(RAIZ / "tests" / "security" / "auditar_dependencias.py"), modo],
         temporal / f"auditoria_{modo}.salida", RAIZ)
     p(f"=== fin de {nombre} [UTC {hora_utc()}]")
-    return publicar_y_comprobar(nombre, codigo, datos, marcas, frozenset())
+    # El job se llama pip_audit o npm_audit: su junit lleva ese nombre (el de
+    # la suborden lleva un espacio y no vale como nombre de fichero del job).
+    return publicar_y_comprobar(nombre, f"{modo}_audit", codigo, datos, marcas, frozenset(), destinos_del_runner())
 
 
 def suborden_ruff():
@@ -2081,6 +2518,264 @@ def autoprueba():
     caso(control_pendiente, "filtro: la salida con PENDIENTE publica exactamente sus dos lineas")
     negativo("   x" not in filtrar(salida_pendiente), control_pendiente,
              "filtro: la linea sangrada del resumen de PENDIENTES no se publica")
+
+    # -- C7: junit y resumen del paso (plan C7 + SBOM v2.2, §2.2) -------------
+    # Oráculos literales escritos a mano: el XML y el resumen enteros.
+    cabecera_xml = '<?xml version="1.0" encoding="UTF-8"?>\n<testsuites>\n'
+    pie_xml = "</testsuite>\n</testsuites>\n"
+    xml_pasa = (cabecera_xml + '<testsuite name="prueba" tests="1" failures="0" errors="0">\n'
+                '<testcase classname="prueba" name="PASA  a) uno"/>\n' + pie_xml)
+    control_junit = junit_de("prueba", ["=== a) seccion", "PASA  a) uno", "RESULTADO GLOBAL: OK"]) == xml_pasa
+    caso(control_junit, "junit: un PASA sale como testcase sin hijos y las lineas que no son de resultado no entran")
+    negativo(junit_de("prueba", ["PASA  a) uno", "SIN CONCLUSION b) dos"])
+             == (cabecera_xml + '<testsuite name="prueba" tests="2" failures="0" errors="1">\n'
+                 '<testcase classname="prueba" name="PASA  a) uno"/>\n'
+                 '<testcase classname="prueba" name="SIN CONCLUSION b) dos"><error message="SIN CONCLUSION"/>'
+                 "</testcase>\n" + pie_xml), control_junit,
+             "junit: un SIN CONCLUSION sale como error, nunca como exito")
+    negativo(junit_de("prueba", ["FALLA c) tres", "PARADA: motivo"])
+             == (cabecera_xml + '<testsuite name="prueba" tests="2" failures="1" errors="1">\n'
+                 '<testcase classname="prueba" name="FALLA c) tres"><failure message="FALLA"/></testcase>\n'
+                 '<testcase classname="prueba" name="PARADA: motivo"><error message="PARADA"/></testcase>\n'
+                 + pie_xml), control_junit,
+             "junit: una FALLA sale como failure y una PARADA como error")
+    negativo(junit_de("prueba", ["PASA  a) x\x01y\ufffez <&\"'>"])
+             == (cabecera_xml + '<testsuite name="prueba" tests="1" failures="0" errors="0">\n'
+                 '<testcase classname="prueba" name="PASA  a) xyz &lt;&amp;&quot;&apos;&gt;"/>\n' + pie_xml),
+             control_junit, "junit: U+0001 y U+FFFE, que XML 1.0 no admite, se quitan y el resto se escapa")
+    with tempfile.TemporaryDirectory() as temporal:
+        informes = pathlib.Path(temporal)
+        control_escribir = (escribir_junit("prueba", ["PASA  a) uno"], frozenset(), informes / "bien") is None
+                            and (informes / "bien" / "prueba.xml").read_text(encoding="utf-8") == xml_pasa)
+        caso(control_escribir, "junit: el junit limpio se escribe tal cual en <job>.xml")
+        negativo(escribir_junit("prueba", ["PASA  a) uno secret=x"], frozenset(), informes / "mal")
+                 == ("forma", "secret=", 3) and not (informes / "mal").exists(), control_escribir,
+                 "junit: una linea secret= que llegara al XML no se escribe y da su detector, su motivo y su linea")
+        # Exención de la línea del filtro, por origen e igualdad (ronda 2,
+        # seguridad C1 y C2, QA 2). Control: la línea fija exacta, pasada como
+        # exenta, se escribe. Negativos: una línea que empieza como ella y
+        # sigue con texto no queda exenta; la exenta sigue pasando por el
+        # detector exacto; y sin el filtro saltado no hay línea exenta.
+        fija = "SIN CONCLUSION filtro: posible secreto en la salida de prueba (forma: secret=, linea 1)"
+        control_exenta = (escribir_junit("prueba", [fija], frozenset(), informes / "exenta", fija) is None
+                          and (informes / "exenta" / "prueba.xml").exists()
+                          and linea_exenta([fija], True) == fija)
+        caso(control_exenta, "junit: la linea fija del filtro, exacta y con el filtro saltado, queda exenta y se escribe")
+        negativo(escribir_junit("prueba", [fija + " secret=x"], frozenset(), informes / "larga", fija)
+                 == ("forma", "secret=", 3) and not (informes / "larga").exists(), control_exenta,
+                 "junit: una linea que empieza como la del filtro y sigue con texto no queda exenta")
+        negativo(escribir_junit("prueba", [fija], frozenset({"posible secreto"}), informes / "exacta", fija)
+                 == ("exacto", MOTIVO_FUERA, 3) and not (informes / "exacta").exists(), control_exenta,
+                 "junit: la linea exenta sigue pasando por el detector exacto")
+        negativo(linea_exenta([fija], False) is None, control_exenta,
+                 "junit: sin el filtro saltado no hay ninguna linea exenta")
+
+    # El camino real, publicar_y_comprobar, con un fichero limpio y con una
+    # línea secret=: el junit y el resumen llevan lo publicado, nunca la
+    # salida completa.
+    def destinos_prueba(base, nombres=("api",)):
+        (base / "origen").mkdir(exist_ok=True)
+        return {"informes": base / "informes", "resumen": base / "resumen.md", "origen_sbom": base / "origen",
+                "sbom": base / "sbom", "nombres_sbom": nombres}
+
+    def tubo(nombre, codigo, datos, base, nombres=("api",)):
+        capturada = io.StringIO()
+        with contextlib.redirect_stdout(capturada):
+            ok_tubo = publicar_y_comprobar(nombre, nombre, codigo, datos, {}, frozenset(),
+                                           destinos_prueba(base, nombres))
+        junit = base / "informes" / f"{nombre}.xml"
+        return (ok_tubo, capturada.getvalue().splitlines(),
+                junit.read_text(encoding="utf-8") if junit.exists() else None,
+                (base / "resumen.md").read_text(encoding="utf-8") if (base / "resumen.md").exists() else None,
+                sorted(f.name for f in (base / "sbom").glob("*")) if (base / "sbom").exists() else [])
+
+    linea_filtro_secret = "SIN CONCLUSION filtro: posible secreto en la salida de prueba (forma: secret=, linea 1)"
+    with tempfile.TemporaryDirectory() as temporal:
+        limpio = tubo("prueba", 0, b"=== a) seccion\nPASA  a) uno\nRESULTADO GLOBAL: OK\n", pathlib.Path(temporal))
+    control_tubo = limpio == (True, ["=== a) seccion", "PASA  a) uno", "RESULTADO GLOBAL: OK"], xml_pasa,
+                              "```\n=== a) seccion\nPASA  a) uno\nRESULTADO GLOBAL: OK\n```\n", [])
+    caso(control_tubo, "junit: la bateria limpia deja su junit y su resumen literales")
+    with tempfile.TemporaryDirectory() as temporal:
+        con_secret = tubo("prueba", 0, b"=== a) seccion\nPASA  a) uno secret=x\nRESULTADO GLOBAL: OK\n",
+                          pathlib.Path(temporal))
+    negativo(con_secret[:3] == (False, [linea_filtro_secret],
+                                cabecera_xml + '<testsuite name="prueba" tests="1" failures="0" errors="1">\n'
+                                f'<testcase classname="prueba" name="{linea_filtro_secret}"><error message='
+                                '"SIN CONCLUSION"/></testcase>\n' + pie_xml), control_tubo,
+             "junit: con una linea secret= el junit solo lleva la linea del filtro")
+    negativo(con_secret[3] == f"```\n{linea_filtro_secret}\n```\n", control_tubo,
+             "resumen: con una linea secret= el resumen solo lleva la linea del filtro")
+    control_valla = resumen_de(["PASA  a) uno"]) == "```\nPASA  a) uno\n```\n"
+    caso(control_valla, "resumen: sin comillas invertidas la valla es de tres")
+    negativo(resumen_de(["PASA  a) ```x```"]) == "````\nPASA  a) ```x```\n````\n", control_valla,
+             "resumen: tres comillas invertidas quedan dentro de una valla de cuatro")
+
+    # -- SBOM publicado (plan C7 + SBOM v2.2, §2.3 y §2.4) --------------------
+    # Control: un SBOM literal limpio y COMPLETO (las 9 claves, vulnerabilities
+    # vacía, un componente, ImageID y Labels com.docker.compose.service). Su
+    # sha256 se calculó fuera (Get-FileHash) y se pegó a mano. Cada negativo
+    # cambia una sola cosa del control.
+    sbom_control = (
+        b'{"$schema": "http://cyclonedx.org/schema/bom-1.7.schema.json", "bomFormat": "CycloneDX", '
+        b'"specVersion": "1.7", "serialNumber": "urn:uuid:3f2b8c1e-0d4a-4c6e-9b7a-1e2d3c4b5a69", "version": 1, '
+        b'"metadata": {"timestamp": "2026-12-17T19:43:00+00:00", "tools": {"components": [{"type": "application", '
+        b'"manufacturer": {"name": "Aqua Security Software Ltd."}, "group": "aquasecurity", "name": "trivy", '
+        b'"version": "0.74.0"}]}, "component": {"bom-ref": "control", "type": "container", "name": "/img/api.tar", '
+        b'"properties": [{"name": "aquasecurity:trivy:ImageID", '
+        b'"value": "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"}, '
+        b'{"name": "aquasecurity:trivy:Labels:com.docker.compose.service", "value": "api"}]}}, '
+        b'"components": [{"bom-ref": "pkg:pypi/fastapi@0.143.0", "type": "library", "name": "fastapi", '
+        b'"version": "0.143.0", "purl": "pkg:pypi/fastapi@0.143.0", '
+        b'"properties": [{"name": "aquasecurity:trivy:PkgType", "value": "python-pkg"}]}], '
+        b'"dependencies": [{"ref": "pkg:pypi/fastapi@0.143.0", "dependsOn": []}], "vulnerabilities": []}\n'
+    )
+    sha_control = "dab6be288838ab263a8877d4071d45e0e8fff6047961dd50998b1021dd471f4d"
+    linea_sbom_control = ("PASA  sbom: api (produccion) 1 componentes, imagen sha256:00112233445566778899aabbccddeeff"
+                          "00112233445566778899aabbccddeeff, fichero sha256:" + sha_control)
+    labels_secreto = sbom_control.replace(b"Labels:com.docker.compose.service", b"Labels:secreto")
+
+    def publicar_prueba(variantes, nombres=None, formas_prueba=frozenset(), lector=leer_sbom):
+        """publicar_sbom sobre un origen con los SBOM de variantes ({nombre:
+        bytes}). Devuelve las líneas y {fichero: sha256} del destino."""
+        with tempfile.TemporaryDirectory() as temporal:
+            base = pathlib.Path(temporal)
+            (base / "origen").mkdir()
+            for nombre_sbom, contenido in variantes.items():
+                (base / "origen" / f"{nombre_sbom}.cdx.json").write_bytes(contenido)
+            lineas_sbom = publicar_sbom(base / "origen", base / "sbom", formas_prueba,
+                                        tuple(variantes) if nombres is None else nombres, lector)
+            destino = base / "sbom"
+            publicados = ({f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted(destino.glob("*"))}
+                          if destino.exists() else {})
+        return lineas_sbom, publicados
+
+    control_sbom = publicar_prueba({"api": sbom_control}) == ([linea_sbom_control], {"api.cdx.json": sha_control})
+    caso(control_sbom, "sbom: el SBOM de control, limpio y completo, se publica con su linea literal y su sha256")
+    for variante, motivo_sbom, texto in (
+            (labels_secreto, "propiedad fuera de la lista", "una propiedad Labels:secreto"),
+            (sbom_control.replace(b'"vulnerabilities": []', b'"vulnerabilities": [{"id": "CVE-2026-0001"}]'),
+             "vulnerabilities no vacia", "una vulnerabilidad"),
+            (sbom_control.replace(b'"vulnerabilities": []}', b'"vulnerabilities": [], "annotations": []}'),
+             "clave de primer nivel fuera de la lista", "una clave de primer nivel de mas"),
+            (sbom_control.replace(b'"name": "fastapi"', b'"name": "fastapi secret=x"'), "subcadena de secreto",
+             "secret= en el nombre de un componente"),
+            (sbom_control.replace(b'{"name": "aquasecurity:trivy:ImageID", "value": "sha256:00112233445566778899aabb'
+                                  b'ccddeeff00112233445566778899aabbccddeeff"}, ', b""),
+             "ImageID ausente, repetido o con otra forma", "un SBOM sin ImageID"),
+            (sbom_control.replace(b'"version": 1, ', b'"version": 1, "vulnerabilities": [{"id": "CVE-2026-0001"}], '),
+             "clave duplicada", "vulnerabilities duplicada, primero con contenido y despues vacia"),
+            (sbom_control.replace(b'"value": "python-pkg"', b'"value": NaN'), "valor de un tipo no admitido",
+             "NaN como valor de una propiedad permitida"),
+            (BOM_UTF8 + sbom_control, "BOM delante", "un BOM delante"),
+            (sbom_control.replace(b'"name": "fastapi"', b'"name": "fast\xffapi"'), "UTF-8 invalido",
+             "un byte UTF-8 invalido dentro del nombre de un componente")):
+        negativo(publicar_prueba({"api": variante}) == ([f"SIN CONCLUSION sbom: api ({motivo_sbom})"], {}),
+                 control_sbom, f"sbom: {texto} da SIN CONCLUSION ({motivo_sbom}) y ningun fichero")
+    negativo(publicar_prueba({"api": sbom_control, "caddy": labels_secreto})
+             == (["SIN CONCLUSION sbom: caddy (propiedad fuera de la lista)"], {}), control_sbom,
+             "sbom: de dos SBOM, uno malo deja 0 ficheros (todo o nada)")
+    negativo(publicar_prueba({"api": sbom_control.replace(b'"name": "/img/api.tar"', b'"name": "C:/Users/x/lock"')})
+             == (["SIN CONCLUSION sbom: api (metadata.component.name distinto del literal)"], {}), control_sbom,
+             "sbom: una ruta del anfitrion en metadata.component.name da SIN CONCLUSION y ningun fichero")
+    negativo(publicar_prueba({"api": sbom_control}, nombres=("api", "redis"))
+             == (["SIN CONCLUSION sbom: redis (no existe)"], {}), control_sbom,
+             "sbom: un SBOM que no existe da SIN CONCLUSION (no existe) y 0 ficheros")
+    # Su sha256, calculado fuera como el del control y pegado a mano.
+    sin_vulnerabilidades = sbom_control.replace(b', "vulnerabilities": []', b"")
+    sha_sin_vulnerabilidades = "af9a88895a40fcadf912b66ffe1cc90678a3b4b37fc4cdde1a884a8a10593386"
+    negativo(publicar_prueba({"api": sin_vulnerabilidades})
+             == ([linea_sbom_control.replace(sha_control, sha_sin_vulnerabilidades)],
+                 {"api.cdx.json": sha_sin_vulnerabilidades}), control_sbom,
+             "sbom: la variante sin vulnerabilities se publica")
+
+    # Lectura única (S2a): el lector devuelve el limpio y después cambia el
+    # origen por la variante Labels:secreto; el destino tiene que ser el limpio.
+    def lector_que_cambia(ruta):
+        leidos = ruta.read_bytes()
+        ruta.write_bytes(labels_secreto)
+        return leidos
+
+    negativo(publicar_prueba({"api": sbom_control}, lector=lector_que_cambia)
+             == ([linea_sbom_control], {"api.cdx.json": sha_control}), control_sbom,
+             "sbom: se publican los bytes leidos una vez aunque el origen cambie despues")
+    # La línea sbom con oráculo literal (§2.4, S3 y Q2): pasa los dos
+    # detectores tal cual; sin el sha256: delante, la línea fija del filtro. Y
+    # un secreto exacto en la línea (el sha256 del fichero como secreto
+    # sintético) da la línea del filtro sin escribir nada.
+    control_linea = publicar_bateria("sbom", [linea_sbom_control], frozenset()) == ([linea_sbom_control], False)
+    caso(control_linea, "sbom: la linea literal del control pasa los dos detectores tal cual")
+    negativo(publicar_bateria("sbom", [linea_sbom_control.replace("fichero sha256:", "fichero ")], frozenset())
+             == ([("SIN CONCLUSION filtro: posible secreto en la salida de sbom (forma: hex de 64 fuera de sha256:, "
+                  "linea 0)")], True), control_linea,
+             "sbom: la misma linea con un hex de 64 sin sha256: delante da la linea literal del filtro")
+    negativo(publicar_prueba({"api": sbom_control}, formas_prueba=frozenset({sha_control}))
+             == (["SIN CONCLUSION filtro: posible secreto en la salida de sbom (exacto: fuera del conjunto, linea 0)"],
+                 {}), control_sbom and control_linea,
+             "sbom: un secreto exacto en la linea del SBOM da la linea del filtro y ningun fichero")
+    # Estados de escaneos (Q3), por publicar_y_comprobar: con la batería NO
+    # OK el SBOM limpio se publica; con el filtro saltado, ninguno.
+    with tempfile.TemporaryDirectory() as temporal:
+        base = pathlib.Path(temporal)
+        (base / "origen").mkdir()
+        (base / "origen" / "api.cdx.json").write_bytes(sbom_control)
+        no_ok = tubo("escaneos", 1, b"   C1: 3 entradas comprobadas\nFALLA e) x\nRESULTADO GLOBAL: NO OK\n", base)
+        con_sbom = (base / "sbom" / "api.cdx.json").read_bytes() if (base / "sbom" / "api.cdx.json").exists() else b""
+    negativo(no_ok[0] is False and no_ok[1][-1:] == [linea_sbom_control] and no_ok[4] == ["api.cdx.json"]
+             and hashlib.sha256(con_sbom).hexdigest() == sha_control, control_sbom,
+             "sbom: con la bateria escaneos NO OK el SBOM limpio se publica")
+    with tempfile.TemporaryDirectory() as temporal:
+        base = pathlib.Path(temporal)
+        (base / "origen").mkdir()
+        (base / "origen" / "api.cdx.json").write_bytes(sbom_control)
+        filtrada_sbom = tubo("escaneos", 0, b"PASA  e) uno secret=x\nRESULTADO GLOBAL: OK\n", base)
+    negativo(filtrada_sbom[1] == [("SIN CONCLUSION filtro: posible secreto en la salida de escaneos "
+                                  "(forma: secret=, linea 0)")] and filtrada_sbom[4] == [],
+             control_sbom and no_ok[4] != [], "sbom: con el filtro de la bateria saltado no se publica ningun SBOM")
+    # El SBOM de la SPA con sus listas (paso 0). Control: un extracto literal
+    # del spa.cdx.json real del 18/12/2026, no el fichero entero (298 KB en la
+    # autoprueba no se revisan a mano): las 9 claves y el metadata reales, el
+    # componente sin versión que lleva Class y Type, @angular/core con group,
+    # purl y sus propiedades, @bufbuild/protobuf (el único del real con la
+    # licencia como "expression"; ninguno mezcla expression y license) y la
+    # dependencia real de @angular/core. Todo copiado del real, nada añadido.
+    # Su sha256 se calculó fuera (Get-FileHash) y se pegó a mano. Negativo,
+    # con un solo cambio: un FilePath (propiedad que las imágenes sí admiten,
+    # la SPA no) en @bufbuild/protobuf.
+    sbom_spa = (
+        b'{"$schema": "http://cyclonedx.org/schema/bom-1.7.schema.json", "bomFormat": "CycloneDX", '
+        b'"specVersion": "1.7", "serialNumber": "urn:uuid:e7f4b12a-6803-4e78-9b61-7f51167d37fb", "version": 1, '
+        b'"metadata": {"timestamp": "2026-12-18T12:12:08+00:00", "tools": {"components": [{"type": "application", '
+        b'"manufacturer": {"name": "Aqua Security Software Ltd."}, "group": "aquasecurity", "name": "trivy", '
+        b'"version": "0.74.0"}]}, "component": {"bom-ref": "374c502a-a0ed-46f4-8d20-a6f138fda006", '
+        b'"type": "application", "name": "/lock", '
+        b'"properties": [{"name": "aquasecurity:trivy:SchemaVersion", "value": "2"}]}}, '
+        b'"components": [{"bom-ref": "f4c66548-ebb8-4496-9ad6-b90b3f4a41ea", "type": "application", '
+        b'"name": "package-lock.json", "properties": [{"name": "aquasecurity:trivy:Class", "value": "lang-pkgs"}, '
+        b'{"name": "aquasecurity:trivy:Type", "value": "npm"}]}, '
+        b'{"bom-ref": "pkg:npm/%40angular/core@22.2.2", "type": "library", "group": "@angular", "name": "core", '
+        b'"version": "22.2.2", "licenses": [{"license": {"id": "MIT"}}], '
+        b'"purl": "pkg:npm/%40angular/core@22.2.2", '
+        b'"properties": [{"name": "aquasecurity:trivy:PkgID", "value": "@angular/core@22.2.2"}, '
+        b'{"name": "aquasecurity:trivy:PkgType", "value": "npm"}]}, '
+        b'{"bom-ref": "pkg:npm/%40bufbuild/protobuf@2.16.0", "type": "library", "group": "@bufbuild", '
+        b'"name": "protobuf", "version": "2.16.0", "licenses": [{"expression": "Apache-2.0 AND BSD-3-Clause"}], '
+        b'"purl": "pkg:npm/%40bufbuild/protobuf@2.16.0", '
+        b'"properties": [{"name": "aquasecurity:trivy:PkgID", "value": "@bufbuild/protobuf@2.16.0"}, '
+        b'{"name": "aquasecurity:trivy:PkgType", "value": "npm"}]}], '
+        b'"dependencies": [{"ref": "pkg:npm/%40angular/core@22.2.2", "dependsOn": ["pkg:npm/%40angular/compiler@22.2.2", '
+        b'"pkg:npm/rxjs@7.8.2", "pkg:npm/tslib@2.8.1"]}], "vulnerabilities": []}\n'
+    )
+    sha_spa = "95ff8e8b0672541d3dfdf31d4ff6c47fcbbb65501a2307721353c5e865dcdfb2"
+    control_spa = (publicar_prueba({"spa": sbom_spa})
+                   == (["PASA  sbom: spa (spa) 3 componentes, imagen ninguna, fichero sha256:" + sha_spa],
+                       {"spa.cdx.json": sha_spa}))
+    caso(control_spa, "sbom: el extracto del SBOM real de la SPA se publica con su linea literal y su sha256")
+    negativo(publicar_prueba({"spa": sbom_spa.replace(
+        b'{"name": "aquasecurity:trivy:PkgType", "value": "npm"}]}], ',
+        b'{"name": "aquasecurity:trivy:PkgType", "value": "npm"}, '
+        b'{"name": "aquasecurity:trivy:FilePath", "value": "/lock/package-lock.json"}]}], ')})
+             == (["SIN CONCLUSION sbom: spa (propiedad fuera de la lista)"], {}), control_spa,
+             "sbom: un FilePath en un componente de la SPA da SIN CONCLUSION (propiedad fuera de la lista) y ningun fichero")
 
     # -- C1: modos_montaje (W2, W3, S2, S4, .git, enlace duro, D14 y el
     # escritor de datos.json del plan v8) --------------------------------------
