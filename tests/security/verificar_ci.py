@@ -148,6 +148,25 @@ mutantes son SIN CONCLUSION (un mutante solo prueba algo si el original está
 limpio). Un mutante que da SIN CONCLUSION es un defecto del mutante y el
 resultado global es NO OK.
 
+Control del índice de ligaduras (plan verificar-ci-rapido v3.1, paso 1):
+_valor_unico cuenta las ligaduras con un índice por contenido en vez de un
+ast.walk por llamada, y control_ligaduras lo prueba en cada ejecución con
+módulos literales y oráculos escritos a mano. Si no pasa, todos los mutantes
+y los casos de YAML son SIN CONCLUSION, como con el control de arriba.
+
+Control del índice de _reglas_medida (paso 2): los recorridos y los volcados
+de la regla salen de un índice por contenido, y control_medida lo prueba en
+cada ejecución con módulos literales y oráculos escritos a mano, con las
+mismas consecuencias si no pasa.
+
+Control del índice de _reglas_spa_marcas (paso 3): las extracciones de la
+regla salen de un índice por el contenido de verificar_spa.py, sin motivos ni
+comparaciones con las formas selladas, que se hacen en cada revisar(); y
+control_indice_spa lo prueba en cada ejecución con módulos literales y
+oráculos escritos a mano, comprueba que el índice solo tiene sus campos, tipos
+inmutables y los nombres globales de su lista, con las mismas consecuencias si
+no pasa.
+
 El YAML se lee con un lector propio de un subconjunto pequeño (mapas y
 secuencias de bloque, escalares simples y entre comillas, bloques "|" y el
 flujo vacío "{}"): sin dependencias, y todo lo que no entiende (anclas,
@@ -160,6 +179,7 @@ Uso (desde la raíz del repositorio): python3 tests/security/verificar_ci.py
 import ast
 import contextlib
 import hashlib
+import inspect
 import io
 import json
 import pathlib
@@ -168,6 +188,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import types
 
 RAIZ = pathlib.Path(__file__).resolve().parent.parent.parent
 
@@ -1209,6 +1230,45 @@ _CACHE_LLAMADAS = {}
 _CACHE_C1 = {}
 # Regla de up (oleada 1b, §5.3), con la misma caché por fichero y contenido.
 _CACHE_UP = {}
+# Paso 1 del plan verificar-ci-rapido v3.1: con cProfile, revisar() era el 99 %
+# del tiempo y ast.walk el 76 %; _valor_unico recorría el módulo entero por
+# cada nombre, 18 veces por revisar y en cada mutante, aunque el mutante no
+# hubiera tocado esos bytes. La causa raíz es repetir el recorrido sobre el
+# mismo contenido, así que el índice de ligaduras se calcula con un solo
+# recorrido por contenido. Clave, el contenido en bytes, como _CACHE_AST:
+# nunca la ruta (no cambia cuando un mutante cambia el fichero) ni id()
+# (_modulo crea un módulo vacío nuevo cuando falta el fichero o no se analiza,
+# y el id de uno ya liberado se reutiliza). Cada valor es un mapeo de solo
+# lectura de tuplas, para que nadie pueda modificar lo guardado.
+_CACHE_LIGADURAS = {}
+_INDICE_VACIO = types.MappingProxyType({})
+# Paso 2 del plan verificar-ci-rapido v3.1: _reglas_medida recorría con
+# ast.walk el árbol entero de cada batería, y hacía ast.dump de cada copia y
+# de su referencia, en cada revisar y en cada mutante, aunque el mutante no
+# hubiera tocado esos bytes. El índice de _indice_medida se calcula una vez
+# por contenido. Clave, el contenido en bytes, como _CACHE_AST y
+# _CACHE_LIGADURAS: nunca la ruta (no cambia cuando un mutante cambia el
+# fichero) ni id(). Es un dict para que el arnés lo vacíe con las demás
+# cachés _CACHE*. El valor es una tupla de tuplas, para que nadie pueda
+# modificar lo guardado, y solo lleva nodos, el bool "dentro" y los volcados:
+# nunca motivos ni el resultado de comparar una copia con su referencia, que
+# dependen de los dos contenidos y se calculan en cada revisar().
+_CACHE_MEDIDA = {}
+# Paso 3 del plan verificar-ci-rapido v3.1: _reglas_spa_marcas hacía cuatro
+# ast.walk del módulo entero de verificar_spa.py y, en cada navegación, cuatro
+# recorridos de su función con ast.unparse de cada llamada, en cada revisar()
+# y en cada mutante, aunque solo 11 de los 473 tocan ese fichero. El índice de
+# _indice_spa (y la parte de las navegaciones, _navegaciones_spa, que solo se
+# calcula con el inventario bien formado) se calcula una vez por contenido.
+# Clave, el contenido en bytes, como _CACHE_AST: nunca la ruta (no cambia
+# cuando un mutante cambia el fichero) ni id(). Son dicts para que el arnés
+# los vacíe con las demás cachés _CACHE*. Los valores solo llevan nodos de
+# _CACHE_AST, cadenas, números, None, tuplas y mapeos de solo lectura: nunca
+# un motivo ni una comparación con una constante o una forma sellada, que se
+# hacen en cada revisar() (una constante cacheada no la vería el diferencial
+# contra la referencia; la ve control_indice_spa).
+_CACHE_SPA = {}
+_CACHE_SPA_NAV = {}
 
 
 def _condicion_literal(nodo):
@@ -1294,6 +1354,34 @@ def _analizar(contenido):
     if contenido not in _CACHE_AST:
         _CACHE_AST[contenido] = ast.parse(contenido.decode("utf-8"))
     return _CACHE_AST[contenido]
+
+
+def _indice_ligaduras(contenido):
+    """Nombre -> tupla de los ast.Name que lo ligan (ctx distinto de Load),
+    con caché por contenido. Un solo ast.walk sobre el árbol de _analizar, el
+    mismo que ve el resto de reglas (los nodos son los mismos objetos). Se
+    conservan el orden de ast.walk y la multiplicidad: _valor_unico cuenta
+    ligaduras, y dos asignaciones al mismo nombre son dos, no una. Si el
+    contenido no se analiza, el índice vacío, como el módulo vacío de
+    _modulo (mismas excepciones)."""
+    if contenido not in _CACHE_LIGADURAS:
+        try:
+            arbol_ast = _analizar(contenido)
+        except (SyntaxError, UnicodeDecodeError):
+            indice = _INDICE_VACIO
+        else:
+            listas = {}
+            for nodo in ast.walk(arbol_ast):
+                if isinstance(nodo, ast.Name) and not isinstance(nodo.ctx, ast.Load):
+                    listas.setdefault(nodo.id, []).append(nodo)
+            indice = types.MappingProxyType({nombre: tuple(nodos) for nombre, nodos in listas.items()})
+        _CACHE_LIGADURAS[contenido] = indice
+    return _CACHE_LIGADURAS[contenido]
+
+
+def _ligaduras_fichero(arbol, ruta):
+    """El índice de ligaduras de un fichero del árbol, o el vacío si falta."""
+    return _indice_ligaduras(arbol[ruta]) if ruta in arbol else _INDICE_VACIO
 
 
 def _nombre_llamada(llamada):
@@ -2019,6 +2107,38 @@ def _claves_resumen(funcion):
     return claves
 
 
+# Las llamadas que mira _reglas_medida: las que imprimen y publicar_medida.
+LLAMADAS_MEDIDA = ("p", "print", "solo_terminal", "publicar_medida")
+
+
+def _indice_medida(contenido):
+    """(copias, llamadas) de un fichero, con caché por contenido (_CACHE_MEDIDA).
+    copias: tupla de (nombre, ast.dump) de las ast.FunctionDef del cuerpo del
+    módulo (solo el cuerpo: ni las de una clase ni las anidadas ni las async)
+    con nombre de FUNCIONES_MEDIDA o FUNCIONES_COPIA, en el orden del cuerpo y
+    con las repetidas. llamadas: tupla de (nodo, dentro) de los ast.Call cuya
+    func es un ast.Name (no un atributo) de LLAMADAS_MEDIDA, en el orden de
+    ast.walk y con su multiplicidad; dentro dice si el nodo está en el ast.walk
+    de alguna copia de publicar_medida. Un solo ast.walk sobre el árbol de
+    _analizar, el mismo que ve el resto de reglas. No captura nada: un
+    contenido que no se analiza propaga su excepción, como _analizar, y la
+    regla decide qué hacer con ella. id() solo se usa mientras se construye el
+    índice, con los nodos vivos; no se guarda."""
+    if contenido not in _CACHE_MEDIDA:
+        arbol_ast = _analizar(contenido)
+        funciones = [f for f in arbol_ast.body
+                     if isinstance(f, ast.FunctionDef) and f.name in FUNCIONES_MEDIDA + FUNCIONES_COPIA]
+        dentro = set()
+        for f in funciones:
+            if f.name == "publicar_medida":
+                dentro |= {id(n) for n in ast.walk(f)}
+        copias = tuple((f.name, ast.dump(f)) for f in funciones)
+        llamadas = tuple((n, id(n) in dentro) for n in ast.walk(arbol_ast)
+                         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in LLAMADAS_MEDIDA)
+        _CACHE_MEDIDA[contenido] = (copias, llamadas)
+    return _CACHE_MEDIDA[contenido]
+
+
 def _reglas_medida(arbol, motivos, sin_conclusion):
     """Condición A de QA sobre C2a. Lo que sale en una línea MEDIDA tiene que
     estar en NOMBRES_MEDIDA y CLAVES_MEDIDA de ejecutar_ci.py: si no, en el
@@ -2027,9 +2147,15 @@ def _reglas_medida(arbol, motivos, sin_conclusion):
     como valores, un Dict de claves literales o un resumen de referencia
     (cuyas claves se comprueban aquí); ninguna línea MEDIDA se imprime fuera
     de publicar_medida; y las copias de FUNCIONES_MEDIDA de las baterías son
-    iguales por AST a las de ejecutar_ci.py, que prueba su autoprueba."""
+    iguales por AST a las de ejecutar_ci.py, que prueba su autoprueba.
+    Los recorridos y los volcados salen de _indice_medida, por contenido; las
+    comparaciones y los motivos se calculan aquí en cada llamada (control_medida
+    lo prueba en cada ejecución)."""
     try:
         referencia = _analizar(arbol[EJECUTAR_CI])
+        # Dentro del try: un ejecutar_ci.py que falta o no se analiza sigue
+        # siendo SIN CONCLUSION, con las mismas excepciones de siempre.
+        copias_referencia, _ = _indice_medida(arbol[EJECUTAR_CI])
     except (KeyError, SyntaxError, UnicodeDecodeError):
         sin_conclusion.append("MEDIDA: ejecutar_ci.py no se puede leer")
         return
@@ -2047,6 +2173,9 @@ def _reglas_medida(arbol, motivos, sin_conclusion):
         sin_conclusion.append("MEDIDA: faltan las listas literales o las funciones de referencia en ejecutar_ci.py")
         return
     nombres, claves = listas["NOMBRES_MEDIDA"], listas["CLAVES_MEDIDA"]
+    # Los volcados de referencia por nombre; con un nombre repetido gana la
+    # última definición, como en el dict de funciones de arriba.
+    volcados_referencia = {nombre: volcado for nombre, volcado in copias_referencia}
     for nombre in RESUMENES_MEDIDA:
         for clave in _claves_resumen(funciones[nombre]):
             if clave not in claves:
@@ -2057,22 +2186,18 @@ def _reglas_medida(arbol, motivos, sin_conclusion):
         if ruta == EJECUTAR_CI:
             continue
         try:
-            arbol_ast = _analizar(arbol[ruta])
+            copias, llamadas = _indice_medida(arbol[ruta])
         except (SyntaxError, UnicodeDecodeError):
             continue  # Lo informa _reglas_codigo como SIN CONCLUSION.
-        copias = [f for f in arbol_ast.body
-                  if isinstance(f, ast.FunctionDef) and f.name in FUNCIONES_MEDIDA + FUNCIONES_COPIA]
-        dentro = set()
-        for f in copias:
-            if ast.dump(f) != ast.dump(funciones[f.name]):
-                tipo = "MEDIDA con una copia" if f.name in FUNCIONES_MEDIDA else "copia de un veredicto"
-                motivos.append(f"{tipo} distinta de ejecutar_ci.py: {f.name}: {ruta}")
-            if f.name == "publicar_medida":
-                dentro |= {id(n) for n in ast.walk(f)}
-        for nodo in ast.walk(arbol_ast):
-            if not (isinstance(nodo, ast.Call) and isinstance(nodo.func, ast.Name)):
-                continue
-            if (nodo.func.id in ("p", "print", "solo_terminal") and id(nodo) not in dentro and nodo.args
+        # La comparación con la referencia se hace aquí, en cada revisar(): un
+        # mutante puede cambiar la batería o ejecutar_ci.py, y el resultado
+        # depende de los dos contenidos.
+        for nombre_copia, volcado in copias:
+            if volcado != volcados_referencia[nombre_copia]:
+                tipo = "MEDIDA con una copia" if nombre_copia in FUNCIONES_MEDIDA else "copia de un veredicto"
+                motivos.append(f"{tipo} distinta de ejecutar_ci.py: {nombre_copia}: {ruta}")
+        for nodo, dentro in llamadas:
+            if (nodo.func.id in ("p", "print", "solo_terminal") and not dentro and nodo.args
                     and any(x.startswith("MEDIDA") for x in _primeros_literales(nodo.args[0]))):
                 motivos.append(f"MEDIDA fuera de publicar_medida: {ruta}")
             if nodo.func.id != "publicar_medida":
@@ -2633,6 +2758,158 @@ def _scripts_spa(modulo):
     return scripts
 
 
+# Paso 3 del plan verificar-ci-rapido v3.1: los campos del índice de
+# _indice_spa, en este orden. Un índice legible tiene exactamente estos; uno
+# con un script ilegible, solo el primero (control_indice_spa lo comprueba).
+CAMPOS_SPA = ("ilegible", "marcas", "nombres", "funciones", "comun", "llamadas_espera", "nombres_espera",
+              "whiles_espera", "abiertas_espera", "ultima_espera", "plazos", "api_desde", "en_reposo",
+              "exigidas_en_reposo", "codigo_malo", "exigidas_codigo", "host", "veredictos", "ventana_dentro",
+              "negativos", "oraculos_llamados")
+
+
+def _indice_spa(contenido):
+    """Lo que _reglas_spa_marcas extrae de verificar_spa.py, con caché por
+    contenido (_CACHE_SPA): un mapeo de solo lectura con las claves de
+    CAMPOS_SPA, o solo {"ilegible": True} si algún trozo de un script no se
+    analiza. Solo extrae (nodos, ast.unparse, nombres y valores literales, en
+    el orden de los recorridos de la regla y con su multiplicidad); no lee
+    ninguna constante global ni forma sellada, y no decide nada: los motivos y
+    las comparaciones se hacen en la regla, en cada revisar(). Por eso solo
+    usa los auxiliares sin estado de GLOBALES_INDICE_SPA, que control_indice_spa
+    comprueba. Primera o última definición, como la regla de antes:
+    NAVEGADOR_COMUN, en_reposo y codigo_malo_ok, la primera; funciones, host y
+    oraculos_ventana, la última. No captura nada: el contenido ya lo analizó
+    la regla, y una excepción de una extracción sale de revisar() (fallo
+    cerrado). id() solo se usa mientras se construye el índice; no se
+    guarda."""
+    if contenido not in _CACHE_SPA:
+        modulo = _analizar(contenido)
+        scripts = _scripts_spa(modulo)
+        if any(trozo is None for _, _, trozos in scripts for trozo in trozos):
+            # El motivo lo pone la regla: aquí solo el hecho.
+            indice = {"ilegible": True}
+        else:
+            # Una marca es cualquier asignación a marca, salvo la de
+            # diagnostico_corte, que no toma una marca: lee la última del
+            # recorrido (marca_del_fallo). En el dict gana la última
+            # definición de cada (script, función), como en la regla de antes.
+            funciones, marcas = {}, []
+            for nombre, _, trozos in scripts:
+                for trozo in trozos:
+                    for f in trozo.body:
+                        if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            funciones[(nombre, f.name)] = f
+                            marcas += [(nombre, f.name, n)
+                                       for n in sorted(_asignaciones(f, "marca"), key=lambda n: n.lineno)
+                                       if not _llamada_a(n.value, "marca_del_fallo")]
+            comun = next((nodo for nombre, nodo, _ in scripts if nombre == "NAVEGADOR_COMUN"), None)
+            espera = funciones.get(("NAVEGADOR_COMUN", "marca_antes"))
+            api_desde = funciones.get(("NAVEGADOR_COMUN", "api_desde"))
+            en_reposo = next((f for f in modulo.body if isinstance(f, ast.FunctionDef) and f.name == "en_reposo"),
+                             None)
+            codigo_malo = next((f for f in modulo.body
+                                if isinstance(f, ast.FunctionDef) and f.name == "codigo_malo_ok"), None)
+            # La última oraculos_ventana del cuerpo, como el dict de la regla
+            # de antes. "ventana_dentro" guarda, por cada llamada a
+            # ventana_navegacion del módulo, si está dentro de ella: el bool,
+            # no el id().
+            oraculos = {f.name: f for f in modulo.body if isinstance(f, ast.FunctionDef)}.get("oraculos_ventana")
+            if oraculos is None:
+                veredictos = ventana_dentro = negativos = None
+            else:
+                dentro = {id(n) for n in ast.walk(oraculos)}
+                veredictos = tuple(ast.unparse(n) for n in ast.walk(oraculos) if isinstance(n, ast.Assign)
+                                   and "veredicto_ventana" in ast.unparse(n.targets[0]))
+                ventana_dentro = tuple(id(n) in dentro for n in ast.walk(modulo)
+                                       if _llamada_a(n, "ventana_navegacion"))
+                negativos = tuple((len(n.args), ast.unparse(n.args[1]) if len(n.args) >= 3 else None,
+                                   tuple(ast.unparse(x) for x in ast.walk(n.args[2])) if len(n.args) >= 3 else None)
+                                  for n in ast.walk(oraculos) if _llamada_a(n, "negativo"))
+            indice = {
+                "ilegible": False,
+                "marcas": tuple(marcas),
+                "nombres": tuple(_marca_antes(n.value) for _, _, n in marcas),
+                "funciones": types.MappingProxyType(funciones),
+                "comun": None if comun is None else tuple(ast.unparse(n) for n in ast.walk(comun.value)),
+                "llamadas_espera": None if espera is None else tuple(
+                    _nombre_llamada(n) for n in ast.walk(espera) if isinstance(n, ast.Call)),
+                "nombres_espera": None if espera is None else tuple(
+                    n.id for n in ast.walk(espera) if isinstance(n, ast.Name)),
+                "whiles_espera": None if espera is None else tuple(
+                    ast.unparse(n.test) for n in ast.walk(espera) if isinstance(n, ast.While)),
+                "abiertas_espera": None if espera is None else tuple(
+                    ast.unparse(n) for n in sorted(ast.walk(espera), key=lambda n: getattr(n, "lineno", 0))
+                    if isinstance(n, ast.Assign) and "abiertas" in ast.unparse(n)),
+                "ultima_espera": None if espera is None else ast.unparse(espera.body[-1]),
+                "plazos": tuple(ast.unparse(n) for _, _, trozos in scripts for t in trozos for n in t.body
+                                if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "PLAZO_REPOSO_S"),
+                "api_desde": None if api_desde is None else tuple(
+                    ast.unparse(n) for n in api_desde.body if not isinstance(n, ast.Expr)),
+                "en_reposo": None if en_reposo is None else ast.unparse(
+                    [n for n in en_reposo.body if not isinstance(n, ast.Expr)]),
+                # Secuencias en orden de ast.walk y con repetidos: los sets
+                # se construyen en la regla (S7 del plan).
+                "exigidas_en_reposo": tuple(a.value for n in ast.walk(modulo) if _llamada_a(n, "en_reposo")
+                                            for a in n.args[1:]
+                                            if isinstance(a, ast.Constant) and isinstance(a.value, str)),
+                "codigo_malo": None if codigo_malo is None else tuple(
+                    ast.unparse(n) for n in ast.walk(codigo_malo)),
+                "exigidas_codigo": tuple(n.args[2].value for n in ast.walk(modulo)
+                                         if _llamada_a(n, "codigo_malo_ok")
+                                         and len(n.args) > 2 and isinstance(n.args[2], ast.Constant)),
+                "host": tuple(f.name for f in modulo.body if isinstance(f, ast.FunctionDef)),
+                "veredictos": veredictos,
+                "ventana_dentro": ventana_dentro,
+                "negativos": negativos,
+                "oraculos_llamados": tuple(n.args[0].value for n in ast.walk(modulo)
+                                           if _llamada_a(n, "oraculos_ventana")
+                                           and n.args and isinstance(n.args[0], ast.Constant)),
+            }
+        _CACHE_SPA[contenido] = types.MappingProxyType(indice)
+    return _CACHE_SPA[contenido]
+
+
+def _navegaciones_spa(contenido):
+    """La parte perezosa del índice, con caché por contenido (_CACHE_SPA_NAV):
+    por cada fila del inventario con navegación, en el orden de
+    zip(inventario, marcas), la tupla (linea_marca, siguiente, navega,
+    esperas, guardadas) que la regla compara. Solo se llama con el inventario
+    bien formado (filas_ok): con otro, una fila mal escrita lanzaría aquí, y
+    la regla de antes no la llegaba a leer. Los selectores de la fila
+    (fila["marca"] + "_nav", "marca_nav" y ["marca_nav", "marca"]) eligen
+    nodos y van en línea a propósito; no se compara nada con una constante
+    global. No captura nada."""
+    if contenido not in _CACHE_SPA_NAV:
+        modulo = _analizar(contenido)
+        indice = _indice_spa(contenido)
+        marcas, funciones = indice["marcas"], indice["funciones"]
+        inventario = next(ast.literal_eval(n.value) for n in modulo.body
+                          if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "INVENTARIO_MARCAS")
+        filas = []
+        for fila, (script, funcion, nodo_marca) in [(f, m) for f, m in zip(inventario, marcas)
+                                                     if f.get("navegacion") is not None]:
+            cuerpo = funciones[(script, funcion)]
+            linea_marca = nodo_marca.lineno
+            lineas_marcas = [n.lineno for s, fn, n in marcas if (s, fn) == (script, funcion)]
+            anterior = max((n for n in lineas_marcas if n < linea_marca), default=0)
+            siguiente = min((n for n in lineas_marcas if n > linea_marca), default=float("inf"))
+            antes = [n.lineno for n in _asignaciones(cuerpo, "marca_nav")
+                     if _marca_antes(n.value) == fila["marca"] + "_nav"]
+            inicio = antes[0] if len(antes) == 1 and anterior < antes[0] < linea_marca else None
+            navega = min((n.lineno for n in ast.walk(cuerpo) if isinstance(n, ast.Call)
+                          and ast.unparse(n) == fila["navegacion"] and inicio is not None and n.lineno > inicio),
+                         default=None)
+            esperas = tuple(n.lineno for n in ast.walk(cuerpo) if _llamada_a(n, "esperar_respuestas") and n.args
+                            and ast.unparse(n.args[0]) == "marca_nav")
+            guardadas = tuple(n.lineno for n in ast.walk(cuerpo) if _llamada_a(n, "guardar_ventana")
+                              and len(n.args) >= 3 and isinstance(n.args[0], ast.Constant)
+                              and n.args[0].value == fila["marca"]
+                              and [ast.unparse(a) for a in n.args[1:3]] == ["marca_nav", "marca"])
+            filas.append((linea_marca, siguiente, navega, esperas, guardadas))
+        _CACHE_SPA_NAV[contenido] = tuple(filas)
+    return _CACHE_SPA_NAV[contenido]
+
+
 def _reglas_spa_marcas(arbol, motivos):
     """Mutantes 345, 347 y 350 (los estáticos de C2d). Cada marca de los
     scripts espera la red /v1/ en reposo (marca_antes, con PLAZO_REPOSO_S
@@ -2642,43 +2919,38 @@ def _reglas_spa_marcas(arbol, motivos):
     su ventana guardada; y la línea de cada ventana sale de
     ventana_navegacion (la regla de uso de la v3.5, Q5: sin ella, los
     mutantes de ejecución de ventana_navegacion no protegerían la batería).
-    Los árboles vienen de la caché de _analizar y aquí solo se leen."""
+    Las extracciones salen de _indice_spa y _navegaciones_spa, por contenido;
+    el inventario, las comparaciones con las formas selladas y los motivos se
+    calculan aquí en cada llamada (control_indice_spa lo prueba en cada
+    ejecución). Los campos del índice son tuplas: toda comparación con una
+    lista literal se hace con list(campo)."""
     try:
         modulo = _analizar(arbol[SPA])
     except (KeyError, SyntaxError, UnicodeDecodeError):
         motivos.append(f"spa l): no se puede leer {SPA}")
         return
-    scripts = _scripts_spa(modulo)
-    if any(trozo is None for _, _, trozos in scripts for trozo in trozos):
+    # Fuera del try: dentro, un KeyError propio del índice se tragaría como
+    # "no se puede leer".
+    indice = _indice_spa(arbol[SPA])
+    if indice["ilegible"]:
         motivos.append("spa l): un script del navegador no se puede leer")
         return
+    # El inventario se lee en cada llamada: literal_eval da dicts mutables, que
+    # no se guardan en ninguna caché.
     try:
         inventario = next(ast.literal_eval(n.value) for n in modulo.body
                           if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "INVENTARIO_MARCAS")
     except (StopIteration, ValueError):
         inventario = None
-    # Una marca es cualquier asignación a marca, salvo la de diagnostico_corte,
-    # que no toma una marca: lee la última del recorrido (marca_del_fallo).
-    funciones, marcas = {}, []
-    for nombre, _, trozos in scripts:
-        for trozo in trozos:
-            for f in trozo.body:
-                if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    funciones[(nombre, f.name)] = f
-                    marcas += [(nombre, f.name, n) for n in sorted(_asignaciones(f, "marca"), key=lambda n: n.lineno)
-                               if not _llamada_a(n.value, "marca_del_fallo")]
+    marcas, nombres, funciones = indice["marcas"], indice["nombres"], indice["funciones"]
     # 345: toda marca espera el reposo, con su nombre literal; marca_antes
     # mira peticiones_abiertas con el plazo literal; la copia la pone el host
     # (inspect.getsource) y ningún script lleva otra.
-    nombres = [_marca_antes(n.value) for _, _, n in marcas]
-    comun = next(((nodo, trozos) for nombre, nodo, trozos in scripts if nombre == "NAVEGADOR_COMUN"), None)
-    espera = next((f for nombre, f in funciones.items() if nombre == ("NAVEGADOR_COMUN", "marca_antes")), None)
-    plazos = [ast.unparse(n) for _, _, trozos in scripts for t in trozos for n in t.body
-              if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "PLAZO_REPOSO_S"]
-    if (None in nombres or comun is None or espera is None or plazos != [PLAZO_REPOSO_SPA]
-            or not any(_llamada_a(n, "peticiones_abiertas") for n in ast.walk(espera))
-            or not any(isinstance(n, ast.Name) and n.id == "PLAZO_REPOSO_S" for n in ast.walk(espera))
-            or "inspect.getsource(peticiones_abiertas)" not in [ast.unparse(n) for n in ast.walk(comun[0].value)]
+    if (None in nombres or indice["comun"] is None or indice["llamadas_espera"] is None
+            or list(indice["plazos"]) != [PLAZO_REPOSO_SPA]
+            or "peticiones_abiertas" not in indice["llamadas_espera"]
+            or "PLAZO_REPOSO_S" not in indice["nombres_espera"]
+            or "inspect.getsource(peticiones_abiertas)" not in indice["comun"]
             or any(nombre in ("peticiones_abiertas", "ventana_navegacion") for _, nombre in funciones)):
         motivos.append(MOTIVO_MARCA_SPA)
     # 347: el inventario casa, fila a fila y en el orden del fichero, con las
@@ -2695,24 +2967,18 @@ def _reglas_spa_marcas(arbol, motivos):
             == NAVEGACIONES_SPA):
         motivos.append(MOTIVO_NAVEGACIONES_SPA)
     # Seguridad 1: la puerta del reposo, con sus formas literales.
-    api_desde = next((f for nombre, f in funciones.items() if nombre == ("NAVEGADOR_COMUN", "api_desde")), None)
-    en_reposo = next((f for f in modulo.body if isinstance(f, ast.FunctionDef) and f.name == "en_reposo"), None)
-    if (espera is None or api_desde is None or en_reposo is None
-            or [ast.unparse(n.test) for n in ast.walk(espera) if isinstance(n, ast.While)] != [ESPERA_REPOSO_SPA]
-            or [ast.unparse(n) for n in sorted(ast.walk(espera), key=lambda n: getattr(n, "lineno", 0))
-                if isinstance(n, ast.Assign) and "abiertas" in ast.unparse(n)]
-            != [ABIERTAS_SPA, ABIERTAS_SPA, GUARDA_REPOSO_SPA]
-            or ast.unparse(espera.body[-1]) != "return len(eventos)"
-            or [ast.unparse(n) for n in api_desde.body if not isinstance(n, ast.Expr)] != [API_DESDE_SPA]
-            or ast.unparse([n for n in en_reposo.body if not isinstance(n, ast.Expr)]) != CUERPO_EN_REPOSO_SPA):
+    if (indice["llamadas_espera"] is None or indice["api_desde"] is None or indice["en_reposo"] is None
+            or list(indice["whiles_espera"]) != [ESPERA_REPOSO_SPA]
+            or list(indice["abiertas_espera"]) != [ABIERTAS_SPA, ABIERTAS_SPA, GUARDA_REPOSO_SPA]
+            or indice["ultima_espera"] != "return len(eventos)"
+            or list(indice["api_desde"]) != [API_DESDE_SPA]
+            or indice["en_reposo"] != CUERPO_EN_REPOSO_SPA):
         motivos.append(MOTIVO_PUERTA_SPA)
-    # Seguridad 1: cada marca (salvo las exentas) la exige algún oráculo.
-    exigidas = {a.value for n in ast.walk(modulo) if _llamada_a(n, "en_reposo")
-                for a in n.args[1:] if isinstance(a, ast.Constant) and isinstance(a.value, str)}
-    codigo_malo = next((f for f in modulo.body if isinstance(f, ast.FunctionDef) and f.name == "codigo_malo_ok"), None)
-    if codigo_malo is not None and "en_reposo(res, clave)" in [ast.unparse(n) for n in ast.walk(codigo_malo)]:
-        exigidas |= {n.args[2].value for n in ast.walk(modulo) if _llamada_a(n, "codigo_malo_ok")
-                     and len(n.args) > 2 and isinstance(n.args[2], ast.Constant)}
+    # Seguridad 1: cada marca (salvo las exentas) la exige algún oráculo. Los
+    # sets se construyen aquí, a partir de las secuencias del índice.
+    exigidas = set(indice["exigidas_en_reposo"])
+    if indice["codigo_malo"] is not None and "en_reposo(res, clave)" in indice["codigo_malo"]:
+        exigidas |= set(indice["exigidas_codigo"])
     for nombre in nombres:
         if (nombre is not None and nombre not in EXENTAS_REPOSO_SPA and nombre not in exigidas
                 and not any(e.startswith(nombre + "/") for e in exigidas)):
@@ -2720,47 +2986,26 @@ def _reglas_spa_marcas(arbol, motivos):
     # 345: cada navegación del inventario va después de su marca_nav (y esta,
     # después de la marca anterior de la función); entre la navegación y la
     # marca se espera la pareja, y después de la marca se guarda la ventana.
-    navegaciones = [(f, m) for f, m in zip(inventario, marcas) if f.get("navegacion") is not None] if filas_ok else []
-    for fila, (script, funcion, nodo_marca) in navegaciones:
-        cuerpo = funciones[(script, funcion)]
-        linea_marca = nodo_marca.lineno
-        lineas_marcas = [n.lineno for s, fn, n in marcas if (s, fn) == (script, funcion)]
-        anterior = max((n for n in lineas_marcas if n < linea_marca), default=0)
-        siguiente = min((n for n in lineas_marcas if n > linea_marca), default=float("inf"))
-        antes = [n.lineno for n in _asignaciones(cuerpo, "marca_nav")
-                 if _marca_antes(n.value) == fila["marca"] + "_nav"]
-        inicio = antes[0] if len(antes) == 1 and anterior < antes[0] < linea_marca else None
-        navega = min((n.lineno for n in ast.walk(cuerpo) if isinstance(n, ast.Call)
-                      and ast.unparse(n) == fila["navegacion"] and inicio is not None and n.lineno > inicio),
-                     default=None)
-        esperas = [n.lineno for n in ast.walk(cuerpo) if _llamada_a(n, "esperar_respuestas") and n.args
-                   and ast.unparse(n.args[0]) == "marca_nav"]
-        guardadas = [n.lineno for n in ast.walk(cuerpo) if _llamada_a(n, "guardar_ventana") and len(n.args) >= 3
-                     and isinstance(n.args[0], ast.Constant) and n.args[0].value == fila["marca"]
-                     and [ast.unparse(a) for a in n.args[1:3]] == ["marca_nav", "marca"]]
-        if (navega is None or not navega < linea_marca or not any(navega <= n < linea_marca for n in esperas)
-                or not any(linea_marca <= n < siguiente for n in guardadas)):
-            motivos.append(MOTIVO_MARCA_SPA)
+    # _navegaciones_spa solo se llama con filas_ok: con otro inventario puede
+    # lanzar, y la regla de antes no llegaba a leer esas filas.
+    if filas_ok:
+        for linea_marca, siguiente, navega, esperas, guardadas in _navegaciones_spa(arbol[SPA]):
+            if (navega is None or not navega < linea_marca or not any(navega <= n < linea_marca for n in esperas)
+                    or not any(linea_marca <= n < siguiente for n in guardadas)):
+                motivos.append(MOTIVO_MARCA_SPA)
     # 350: la línea de cada ventana sale de ventana_navegacion, en
     # oraculos_ventana y en ningún otro sitio, con su veredicto como condición
     # y como control; cada script con navegaciones llama a oraculos_ventana; y
     # el host tiene las dos copias (las compara _reglas_medida).
-    host = {f.name: f for f in modulo.body if isinstance(f, ast.FunctionDef)}
-    oraculos = host.get("oraculos_ventana")
-    uso = oraculos is not None and "peticiones_abiertas" in host and "ventana_navegacion" in host
+    host = indice["host"]
+    uso = "oraculos_ventana" in host and "peticiones_abiertas" in host and "ventana_navegacion" in host
     if uso:
-        veredictos = [ast.unparse(n) for n in ast.walk(oraculos) if isinstance(n, ast.Assign)
-                      and "veredicto_ventana" in ast.unparse(n.targets[0])]
-        llamadas = [n for n in ast.walk(modulo) if _llamada_a(n, "ventana_navegacion")]
-        dentro = {id(n) for n in ast.walk(oraculos)}
-        lineas = [n for n in ast.walk(oraculos) if _llamada_a(n, "negativo")]
-        uso = (veredictos == [VENTANA_SPA] and len(llamadas) == 1 and id(llamadas[0]) in dentro
-               and len(lineas) == 1 and len(lineas[0].args) >= 3
-               and ast.unparse(lineas[0].args[1]) == CONDICION_VENTANA_SPA
-               and CONTROL_VENTANA_SPA in [ast.unparse(n) for n in ast.walk(lineas[0].args[2])])
+        negativos = indice["negativos"]
+        uso = (list(indice["veredictos"]) == [VENTANA_SPA] and len(indice["ventana_dentro"]) == 1
+               and indice["ventana_dentro"][0] and len(negativos) == 1 and negativos[0][0] >= 3
+               and negativos[0][1] == CONDICION_VENTANA_SPA and CONTROL_VENTANA_SPA in negativos[0][2])
     if uso and isinstance(inventario, tuple):
-        llamados = {n.args[0].value for n in ast.walk(modulo) if _llamada_a(n, "oraculos_ventana") and n.args
-                    and isinstance(n.args[0], ast.Constant)}
+        llamados = set(indice["oraculos_llamados"])
         uso = all(f.get("script") in llamados for f in inventario
                   if isinstance(f, dict) and f.get("navegacion") is not None)
     if not uso:
@@ -3049,19 +3294,19 @@ def _reglas_c4(arbol, motivos):
     e), el doble literal de apt, redis en producción, las formas cerradas y
     los pares del comparador. Cada motivo lleva la ruta o el nombre."""
     escaneos = _modulo(arbol, ESCANEOS)
-    if _literal(_valor_unico(escaneos, "ORDEN_APT_API")) != ORDEN_APT_API_C4:
+    if _literal(_valor_unico(arbol, ESCANEOS, "ORDEN_APT_API")) != ORDEN_APT_API_C4:
         motivos.append(f"C4 ORDEN_APT_API de la bateria distinta del literal: {ESCANEOS}")
     del_repo = sorted(r for r in arbol if pathlib.PurePosixPath(r).name == "Dockerfile"
                       or pathlib.PurePosixPath(r).name.startswith("Dockerfile.")
                       or pathlib.PurePosixPath(r).name.endswith(".Dockerfile"))
     if del_repo != sorted(DOCKERFILES_C4) or sorted(DOCKERFILES_C5) != sorted(DOCKERFILES_C4):
         motivos.append(f"C4 los Dockerfiles del repositorio no son los de DOCKERFILES_C4 y DOCKERFILES_C5: {del_repo}")
-    froms = _valor_unico(escaneos, "FROM_ESPERADOS")
+    froms = _valor_unico(arbol, ESCANEOS, "FROM_ESPERADOS")
     claves = sorted(_literal(k) for k in froms.keys) if isinstance(froms, ast.Dict) and None not in froms.keys else None
-    trivy = _literal(_valor_unico(escaneos, "DOCKERFILES_TRIVY"))
+    trivy = _literal(_valor_unico(arbol, ESCANEOS, "DOCKERFILES_TRIVY"))
     if claves != sorted(DOCKERFILES_C4) or not isinstance(trivy, dict) or sorted(trivy) != sorted(DOCKERFILES_C4):
         motivos.append(f"C4 FROM_ESPERADOS o DOCKERFILES_TRIVY no cubren exactamente los Dockerfiles: {ESCANEOS}")
-    exactas = _literal(_valor_unico(escaneos, "VERSIONES_EXACTAS"))
+    exactas = _literal(_valor_unico(arbol, ESCANEOS, "VERSIONES_EXACTAS"))
     if not isinstance(exactas, dict) or not all(isinstance(f, dict) for f in exactas.values()):
         motivos.append(f"C4 VERSIONES_EXACTAS no es un literal de imagen a paquetes: {ESCANEOS}")
         exactas = {}
@@ -3105,7 +3350,7 @@ def _reglas_c4(arbol, motivos):
     for nombre in NOMBRES_FORMAS_C4:
         if reales.get(nombre) is None or reales[nombre] != copia[nombre]:
             motivos.append(f"C4 forma cerrada de e) distinta de la copia: {nombre}")
-    if _literal(_valor_unico(escaneos, "CONTROL_COMPARADOR")) != CONTROL_COMPARADOR_C4:
+    if _literal(_valor_unico(arbol, ESCANEOS, "CONTROL_COMPARADOR")) != CONTROL_COMPARADOR_C4:
         motivos.append(f"C4 pares del comparador de e) distintos de la copia: {ESCANEOS}")
     funciones = [n for n in escaneos.body if isinstance(n, ast.FunctionDef) and n.name == "comprobar_versiones_exactas"]
     if (len(funciones) != 1 or not _lecturas(funciones[0], "CONTROL_COMPARADOR")
@@ -3119,7 +3364,7 @@ def _reglas_c4(arbol, motivos):
     condiciones = sorted(ast.unparse(c.args[1]) for f in seccion_f for c in ast.walk(f)
                          if isinstance(c, ast.Call) and _nombre_llamada(c) == "negativo" and len(c.args) >= 3
                          and ast.unparse(c.args[2]) == "control_escritores")
-    if (_literal(_valor_unico(escaneos, "ESCRITOR_LOG")) != ESCRITOR_LOG_C4
+    if (_literal(_valor_unico(arbol, ESCANEOS, "ESCRITOR_LOG")) != ESCRITOR_LOG_C4
             or condiciones != sorted(CONDICIONES_LOG_C4)):
         motivos.append(f"C4 f) sin la lista blanca literal de escritores de log: {ESCANEOS}")
 
@@ -3318,8 +3563,8 @@ def _reglas_overrides(arbol, motivos):
             motivos.append(f"overrides: {nombre} distinta de la copia: {ESCANEOS}")
     # Las claves, sobre los literales del árbol: una entrada de
     # OVERRIDES_MOTIVO sin su override (o al revés) no se evaluaría nunca.
-    spa_arbol = _literal(_valor_unico(escaneos, "OVERRIDES_SPA"))
-    motivo_arbol = _literal(_valor_unico(escaneos, "OVERRIDES_MOTIVO"))
+    spa_arbol = _literal(_valor_unico(arbol, ESCANEOS, "OVERRIDES_SPA"))
+    motivo_arbol = _literal(_valor_unico(arbol, ESCANEOS, "OVERRIDES_MOTIVO"))
     if not isinstance(spa_arbol, dict) or not isinstance(motivo_arbol, dict) or set(spa_arbol) != set(motivo_arbol):
         motivos.append("overrides: claves de OVERRIDES_SPA y OVERRIDES_MOTIVO distintas")
     # La copia se ejecuta en un espacio de nombres con solo re (version lo
@@ -3410,14 +3655,13 @@ def _reglas_sbom(arbol, motivos):
     (si se separan, el CI publicaría otro directorio o ninguno) y
     SBOM_PUBLICABLES es IMAGENES de la batería más "spa" (una imagen nueva sin
     su SBOM, o uno de más, no pasa en silencio)."""
-    escaneos = _modulo(arbol, ESCANEOS)
-    ejecutor = _modulo(arbol, EJECUTAR_CI)
-    dir_escaneos = _valor_unico(escaneos, "DIR_SBOM")
-    dir_ejecutor = _valor_unico(ejecutor, "DIR_SBOM_ESCANEOS")
+    dir_escaneos = _valor_unico(arbol, ESCANEOS, "DIR_SBOM")
+    dir_ejecutor = _valor_unico(arbol, EJECUTAR_CI, "DIR_SBOM_ESCANEOS")
     if dir_escaneos is None or dir_ejecutor is None or ast.dump(dir_escaneos) != ast.dump(dir_ejecutor):
         motivos.append("copia distinta de verificar_escaneos.py: DIR_SBOM")
-    imagenes = _literal(_valor_unico(escaneos, "IMAGENES"))
-    if not isinstance(imagenes, tuple) or _literal(_valor_unico(ejecutor, "SBOM_PUBLICABLES")) != (*imagenes, "spa"):
+    imagenes = _literal(_valor_unico(arbol, ESCANEOS, "IMAGENES"))
+    publicables = _literal(_valor_unico(arbol, EJECUTAR_CI, "SBOM_PUBLICABLES"))
+    if not isinstance(imagenes, tuple) or publicables != (*imagenes, "spa"):
         motivos.append("SBOM_PUBLICABLES distinta de IMAGENES mas spa")
 
 
@@ -3554,16 +3798,24 @@ def _modulo(arbol, ruta):
         return ast.Module(body=[], type_ignores=[])
 
 
-def _valor_unico(modulo, nombre):
-    """El valor de NOMBRE = ... si es la única ligadura del nombre en todo el
-    módulo (una segunda asignación, un +=, un for o una asignación dentro de
-    una función lo cambiarían sin tocar la línea) y está en el nivel del
-    módulo. Si no, None."""
-    ligaduras = [n for n in ast.walk(modulo) if isinstance(n, ast.Name) and n.id == nombre
-                 and not isinstance(n.ctx, ast.Load)]
+def _valor_con_ligaduras(modulo, ligaduras, nombre):
+    """La decisión de _valor_unico con las ligaduras del nombre ya reunidas.
+    Aparte para que control_ligaduras la aplique también a un índice sin
+    multiplicidad."""
     asignaciones = [n for n in modulo.body if isinstance(n, ast.Assign) and len(n.targets) == 1
                     and isinstance(n.targets[0], ast.Name) and n.targets[0].id == nombre]
     return asignaciones[0].value if len(ligaduras) == 1 and len(asignaciones) == 1 else None
+
+
+def _valor_unico(arbol, ruta, nombre):
+    """El valor de NOMBRE = ... si es la única ligadura del nombre en todo el
+    módulo del fichero RUTA del árbol (una segunda asignación, un +=, un for o
+    una asignación dentro de una función lo cambiarían sin tocar la línea) y
+    está en el nivel del módulo. Si no, None. Las ligaduras salen del índice
+    por contenido (_indice_ligaduras) y no de un ast.walk por llamada; por eso
+    entra la ruta y no el módulo, que podría ser el vacío nuevo de _modulo.
+    Las asignaciones se siguen leyendo de modulo.body."""
+    return _valor_con_ligaduras(_modulo(arbol, ruta), _ligaduras_fichero(arbol, ruta).get(nombre, ()), nombre)
 
 
 def _literal(nodo):
@@ -3597,17 +3849,16 @@ def _reglas_auditoria(arbol, motivos):
     """R2 a R6 de la auditoría (C5.3b). Límite declarado, como en
     _reglas_plazo: las lecturas o escrituras por getattr, globals() o un
     atributo de _literales no las ve el AST."""
-    literales = _modulo(arbol, LITERALES)
     auditar = _modulo(arbol, AUDITAR)
     # R2: el registro, literal en literales_dependencias.py, y en
     # auditar_dependencias.py sacado de ahí y de ningún otro sitio.
-    valor = _valor_unico(literales, "REGISTRO_NPM")
+    valor = _valor_unico(arbol, LITERALES, "REGISTRO_NPM")
     if valor is None:
         motivos.append("ausente o duplicada: REGISTRO_NPM en literales_dependencias.py")
     elif _literal(valor) != REGISTRO_NPM_LITERAL:
         motivos.append(f"REGISTRO_NPM distinto del literal: {LITERALES}")
-    valor = _valor_unico(auditar, "REGISTRO_NPM")
-    carga = _valor_unico(auditar, "_literales")
+    valor = _valor_unico(arbol, AUDITAR, "REGISTRO_NPM")
+    carga = _valor_unico(arbol, AUDITAR, "_literales")
     if valor is None:
         motivos.append("ausente o duplicada: REGISTRO_NPM")
     elif ast.unparse(valor) != ORIGEN_REGISTRO or carga is None or ast.unparse(carga) != CARGA_LITERALES:
@@ -3616,7 +3867,7 @@ def _reglas_auditoria(arbol, motivos):
     # enteras (type() y no ==: una lista con los mismos valores no es el
     # literal).
     for nombre, esperado in (("OPCIONES_PIP_AUDIT", OPCIONES_PIP_LITERAL), ("FICHEROS_PIP", FICHEROS_PIP_LITERAL)):
-        valor = _valor_unico(auditar, nombre)
+        valor = _valor_unico(arbol, AUDITAR, nombre)
         if valor is None:
             motivos.append(f"ausente o duplicada: {nombre}")
             continue
@@ -3625,7 +3876,7 @@ def _reglas_auditoria(arbol, motivos):
             motivos.append(f"{nombre} distinta del literal: {AUDITAR}")
     # R5: GUION_PIP con ast.parse. La instalación es resultado["instalar"] y
     # la auditoría, resultado["auditorias"], una sola vez cada una.
-    valor = _valor_unico(auditar, "GUION_PIP")
+    valor = _valor_unico(arbol, AUDITAR, "GUION_PIP")
     guion = ast.Module(body=[], type_ignores=[])
     if valor is None:
         motivos.append("ausente o duplicada: GUION_PIP")
@@ -5531,6 +5782,963 @@ def control_frontera(arbol):
     return ok
 
 
+# Autoprueba del índice de ligaduras (paso 1 del plan verificar-ci-rapido
+# v3.1), en cada ejecución. Módulo literal escrito a mano: UNICO tiene una
+# sola ligadura (la lectura de LECTURA es Load y no cuenta); DOBLE, dos
+# asignaciones; AUMENTADO, EN_FOR y EN_FUNCION, una asignación de nivel de
+# módulo y otra ligadura (un +=, un for, una asignación dentro de una
+# función). En esos tres solo la multiplicidad del índice decide el None.
+RUTA_LIGADURAS = "autoprueba/ligaduras.py"
+MODULO_LIGADURAS = (b"UNICO = 'valor unico'\n"
+                    b"LECTURA = UNICO\n"
+                    b"DOBLE = 'primera'\n"
+                    b"DOBLE = 'segunda'\n"
+                    b"AUMENTADO = 'base'\n"
+                    b"AUMENTADO += 'resto'\n"
+                    b"EN_FOR = 'antes del for'\n"
+                    b"for EN_FOR in ('a', 'b'):\n"
+                    b"    pass\n"
+                    b"EN_FUNCION = 'nivel de modulo'\n"
+                    b"\n"
+                    b"\n"
+                    b"def cambia():\n"
+                    b"    global EN_FUNCION\n"
+                    b"    EN_FUNCION = 'dentro de la funcion'\n")
+# Oráculo literal, escrito a mano: no sale del código que se prueba.
+ESPERADO_LIGADURAS = (("UNICO", "valor unico"), ("DOBLE", None), ("AUMENTADO", None), ("EN_FOR", None),
+                      ("EN_FUNCION", None))
+NOMBRES_MULTIPLICIDAD = ("AUMENTADO", "EN_FOR", "EN_FUNCION")
+# T y T': la misma ruta y solo una ligadura distinta (el for liga OTRO o
+# VALOR). Con la misma ruta, una caché con la ruta como clave los cruzaría.
+LIGADURAS_T = (b"VALOR = 'a'\n"
+               b"for OTRO in ():\n"
+               b"    pass\n")
+LIGADURAS_T_PRIMA = (b"VALOR = 'a'\n"
+                     b"for VALOR in ():\n"
+                     b"    pass\n")
+ESPERADO_T = ("a", None, "a", None)
+# Fichero ausente del árbol y contenidos que no se analizan (sintaxis rota y
+# bytes que no son UTF-8): para cualquier nombre, None y el índice vacío
+# constante, como el módulo vacío de _modulo.
+NO_ANALIZABLES = (b"UNICO = (\n", b"\xff\xfe")
+
+
+def _valor_directo(modulo, nombre):
+    """El _valor_unico de antes del índice, con su ast.walk por llamada. Solo
+    para el control de control_ligaduras: comprueba que el oráculo literal
+    describe de verdad los módulos de prueba."""
+    ligaduras = [n for n in ast.walk(modulo) if isinstance(n, ast.Name) and n.id == nombre
+                 and not isinstance(n.ctx, ast.Load)]
+    asignaciones = [n for n in modulo.body if isinstance(n, ast.Assign) and len(n.targets) == 1
+                    and isinstance(n.targets[0], ast.Name) and n.targets[0].id == nombre]
+    return asignaciones[0].value if len(ligaduras) == 1 and len(asignaciones) == 1 else None
+
+
+def control_ligaduras():
+    """Autoprueba del índice de ligaduras de _valor_unico, sin el árbol real.
+    Control: el recorrido directo de antes da los valores literales en los
+    tres módulos de prueba; si no, el oráculo no los describe y la prueba no
+    dice nada (SIN CONCLUSION). Sensibilidad: el oráculo distingue un índice
+    sin multiplicidad (con una ligadura por nombre, AUMENTADO, EN_FOR y
+    EN_FUNCION darían su valor y no None); si no, la prueba no vería ese
+    defecto (SIN CONCLUSION). Prueba: _valor_unico con el índice real da los
+    valores literales, T y T' no se cruzan aunque se alternen con la misma
+    ruta (es lo que detecta una caché con la ruta como clave), y un fichero
+    ausente o no analizable da None con el índice vacío; si no, FALLA (es un
+    defecto demostrado del código, no una prueba sin valor). Devuelve True
+    solo si todo PASA: si no, bateria() no da por buenos los mutantes ni los
+    casos de YAML."""
+    nombres = tuple(nombre for nombre, _ in ESPERADO_LIGADURAS)
+    esperado = dict(ESPERADO_LIGADURAS)
+    try:
+        # Control, con ast.parse propio y no el de la caché.
+        directo = tuple((nombre, _literal(_valor_directo(ast.parse(MODULO_LIGADURAS.decode("utf-8")), nombre)))
+                        for nombre in nombres)
+        directo_t = tuple(_literal(_valor_directo(ast.parse(c.decode("utf-8")), "VALOR"))
+                          for c in (LIGADURAS_T, LIGADURAS_T_PRIMA, LIGADURAS_T, LIGADURAS_T_PRIMA))
+        control = directo == ESPERADO_LIGADURAS and directo_t == ESPERADO_T
+        # Prueba, con el índice real.
+        arbol = {RUTA_LIGADURAS: MODULO_LIGADURAS}
+        con_indice = tuple((nombre, _literal(_valor_unico(arbol, RUTA_LIGADURAS, nombre))) for nombre in nombres)
+        arbol_t, arbol_t_prima = {RUTA_LIGADURAS: LIGADURAS_T}, {RUTA_LIGADURAS: LIGADURAS_T_PRIMA}
+        con_indice_t = tuple(_literal(_valor_unico(a, RUTA_LIGADURAS, "VALOR"))
+                             for a in (arbol_t, arbol_t_prima, arbol_t, arbol_t_prima))
+        vacios = [({}, RUTA_LIGADURAS)] + [({RUTA_LIGADURAS: c}, RUTA_LIGADURAS) for c in NO_ANALIZABLES]
+        sin_indice = all(_valor_unico(a, r, "UNICO") is None and _ligaduras_fichero(a, r) is _INDICE_VACIO
+                         for a, r in vacios)
+        prueba = con_indice == ESPERADO_LIGADURAS and con_indice_t == ESPERADO_T and sin_indice
+        # Sensibilidad: un índice sin multiplicidad (una ligadura por
+        # nombre) sobre el mismo módulo. Se construye aparte, con ast.parse
+        # y ast.walk propios: si saliera del índice real, un defecto de la
+        # caché estropearía también la variante y la prueba no lo vería.
+        modulo = ast.parse(MODULO_LIGADURAS.decode("utf-8"))
+        completo = {}
+        for nodo in ast.walk(modulo):
+            if isinstance(nodo, ast.Name) and not isinstance(nodo.ctx, ast.Load):
+                completo.setdefault(nodo.id, []).append(nodo)
+        variante = {nombre: _literal(_valor_con_ligaduras(modulo, completo.get(nombre, [])[:1], nombre))
+                    for nombre in NOMBRES_MULTIPLICIDAD}
+        sensible = all(variante[nombre] != esperado[nombre] for nombre in NOMBRES_MULTIPLICIDAD)
+    except Exception:  # noqa: BLE001
+        # Cualquier fallo de la propia autoprueba: SIN CONCLUSION, no un PASA.
+        control, sensible, prueba = False, False, False
+    p(("PASA  " if control else "SIN CONCLUSION ") + "control del indice de ligaduras: el recorrido directo da los "
+      "valores literales del modulo de prueba y de T y T'")
+    p(("PASA  " if sensible else "SIN CONCLUSION ") + "sensibilidad del indice de ligaduras: el oraculo distingue "
+      "un indice sin multiplicidad")
+    if not (control and sensible):
+        p("SIN CONCLUSION indice de ligaduras: el control o la sensibilidad fallo")
+        return False
+    p(("PASA  " if prueba else "FALLA ") + "indice de ligaduras: _valor_unico da los valores literales, T y T' "
+      "no se cruzan en la cache y un fichero ausente o no analizable da None")
+    return prueba
+
+
+# Autoprueba del índice de _reglas_medida (paso 2 del plan verificar-ci-rapido
+# v3.1), en cada ejecución. Los módulos de prueba son bytes literales escritos
+# a mano: así verificar_ci.py no tiene ningún def de nivel de módulo con un
+# nombre de FUNCIONES_MEDIDA o FUNCIONES_COPIA ni ningún p() que empiece por
+# MEDIDA, que la propia regla le reprocharía. La ruta está en tests/security/
+# (una fuera la filtraría la regla) y no existe en el árbol real.
+RUTA_MEDIDA = "tests/security/medida_prueba.py"
+# Una sentencia por línea y sin líneas en blanco: los números de línea de los
+# motivos son los de esta lista. La clase C va antes que g, porque solo así un
+# índice ordenado por línea da otro orden que ast.walk (sus llamadas están un
+# nivel más abajo y ast.walk las da después de las de g).
+MODULO_MEDIDA = (b'def publicar_medida(nombre, valores):\n'
+                 b'    p(f"MEDIDA {nombre} " + "x")\n'
+                 b'def intervalo_mediana(m):\n'
+                 b'    return 1\n'
+                 b'def intervalo_mediana(m):\n'
+                 b'    return 1\n'
+                 b'def veredicto_control(a):\n'
+                 b'    return 0\n'
+                 b'def resumen_muestras(m):\n'
+                 b'    return {"k_ok": m}\n'
+                 b'class C:\n'
+                 b'    def publicar_medida(self):\n'
+                 b'        p("MEDIDA en clase")\n'
+                 b'        publicar_medida("n_ok", x)\n'
+                 b'def g():\n'
+                 b'    p("MEDIDA fuera")\n'
+                 b'    p("MEDIDA fuera")\n'
+                 b'    print("   MEDIDA sangrada")\n'
+                 b'    solo_terminal("MEDIDA" if x else "y")\n'
+                 b'    x.p("MEDIDA atributo")\n'
+                 b'    publicar_medida("n_ok", {"k_ok": 1})\n'
+                 b'    publicar_medida("n_mal", {"k_ok": 1})\n'
+                 b'    publicar_medida(n, {"k_ok": 1})\n'
+                 b'    publicar_medida("n_ok", {"k_mal": 1})\n'
+                 b'    publicar_medida("n_ok", x)\n'
+                 b'    publicar_medida("n_ok")\n'
+                 b'    x.publicar_medida("n_mal", {})\n')
+# La referencia de prueba: las listas literales y las 16 funciones, con la
+# misma firma que en el módulo. intervalo_mediana está dos veces y la última
+# decide: con "return 1" las dos copias del módulo son iguales y con
+# "return 2" son distintas. Es el par de REFERENCIA con la batería fija: una
+# caché de volcados de referencia con la ruta como clave los cruzaría.
+REFERENCIA_MEDIDA_COMUN = (b'NOMBRES_MEDIDA = ["n_ok"]\n'
+                           b'CLAVES_MEDIDA = ["k_ok"]\n'
+                           b'def publicar_medida(nombre, valores):\n'
+                           b'    p(f"MEDIDA {nombre} " + "x")\n'
+                           b'def resumen_muestras(m):\n'
+                           b'    return {"k_ok": m}\n'
+                           b'def intervalo_mediana(m):\n'
+                           b'    return 1\n'
+                           b'def resumen_pareado(m):\n'
+                           b'    return {"k_ok": m}\n'
+                           b'def intervalo_mediana_99(a):\n'
+                           b'    return 0\n'
+                           b'def resumen_pareado_99(m):\n'
+                           b'    return {"k_ok": m}\n'
+                           b'def veredicto_entre_caminos(a):\n'
+                           b'    return 0\n'
+                           b'def veredicto_camino_422(a):\n'
+                           b'    return 0\n'
+                           b'def veredicto_control(a):\n'
+                           b'    return 1\n'
+                           b'def decidir_parada(a):\n'
+                           b'    return 0\n'
+                           b'def clasificar_colgada(a):\n'
+                           b'    return 0\n'
+                           b'def condicion_fin(a):\n'
+                           b'    return 0\n'
+                           b'def clasificar_orden_n(a):\n'
+                           b'    return 0\n'
+                           b'def evaluar_vigilancia(a):\n'
+                           b'    return 0\n'
+                           b'def peticiones_abiertas(a):\n'
+                           b'    return 0\n'
+                           b'def ventana_navegacion(a):\n'
+                           b'    return 0\n')
+REFERENCIA_MEDIDA_1 = REFERENCIA_MEDIDA_COMUN + (b'def intervalo_mediana(m):\n'
+                                                 b'    return 1\n')
+REFERENCIA_MEDIDA_2 = REFERENCIA_MEDIDA_COMUN + (b'def intervalo_mediana(m):\n'
+                                                 b'    return 2\n')
+# Oráculos literales, escritos a mano a partir de los textos de los motivos:
+# no salen del código que se prueba. Con la referencia que termina en
+# "return 2", 13 motivos: primero las copias en el orden del cuerpo; después
+# las llamadas en el orden de ast.walk (las de g, y luego las de la clase C,
+# un nivel más abajo). La llamada de la línea 2 está dentro de publicar_medida;
+# la de la 18 empieza por espacios; las de las líneas 20 y 27 son atributos.
+ESPERADO_MEDIDA_2 = (
+    "MEDIDA con una copia distinta de ejecutar_ci.py: intervalo_mediana: tests/security/medida_prueba.py",
+    "MEDIDA con una copia distinta de ejecutar_ci.py: intervalo_mediana: tests/security/medida_prueba.py",
+    "copia de un veredicto distinta de ejecutar_ci.py: veredicto_control: tests/security/medida_prueba.py",
+    "MEDIDA fuera de publicar_medida: tests/security/medida_prueba.py",
+    "MEDIDA fuera de publicar_medida: tests/security/medida_prueba.py",
+    "MEDIDA fuera de publicar_medida: tests/security/medida_prueba.py",
+    "MEDIDA con un nombre fuera de NOMBRES_MEDIDA: tests/security/medida_prueba.py: n_mal",
+    "MEDIDA con un nombre no literal: tests/security/medida_prueba.py:23",
+    "MEDIDA con una clave fuera de CLAVES_MEDIDA: tests/security/medida_prueba.py: k_mal",
+    "MEDIDA con unas claves no literales: tests/security/medida_prueba.py:25",
+    "MEDIDA con una llamada fuera de forma: tests/security/medida_prueba.py:26",
+    "MEDIDA fuera de publicar_medida: tests/security/medida_prueba.py",
+    "MEDIDA con unas claves no literales: tests/security/medida_prueba.py:14",
+)
+# Con la referencia que termina en "return 1", los mismos sin las dos copias
+# de intervalo_mediana.
+ESPERADO_MEDIDA_1 = (
+    "copia de un veredicto distinta de ejecutar_ci.py: veredicto_control: tests/security/medida_prueba.py",
+    "MEDIDA fuera de publicar_medida: tests/security/medida_prueba.py",
+    "MEDIDA fuera de publicar_medida: tests/security/medida_prueba.py",
+    "MEDIDA fuera de publicar_medida: tests/security/medida_prueba.py",
+    "MEDIDA con un nombre fuera de NOMBRES_MEDIDA: tests/security/medida_prueba.py: n_mal",
+    "MEDIDA con un nombre no literal: tests/security/medida_prueba.py:23",
+    "MEDIDA con una clave fuera de CLAVES_MEDIDA: tests/security/medida_prueba.py: k_mal",
+    "MEDIDA con unas claves no literales: tests/security/medida_prueba.py:25",
+    "MEDIDA con una llamada fuera de forma: tests/security/medida_prueba.py:26",
+    "MEDIDA fuera de publicar_medida: tests/security/medida_prueba.py",
+    "MEDIDA con unas claves no literales: tests/security/medida_prueba.py:14",
+)
+# T y T' (la batería cambia y la referencia no): la misma ruta, y el p() pasa
+# de g a publicar_medida. Con la misma ruta, una caché del índice con la ruta
+# como clave los cruzaría.
+MEDIDA_T = (b'def publicar_medida(nombre, valores):\n'
+            b'    pass\n'
+            b'def g():\n'
+            b'    p("MEDIDA t")\n')
+MEDIDA_T_PRIMA = (b'def publicar_medida(nombre, valores):\n'
+                  b'    p("MEDIDA t")\n'
+                  b'def g():\n'
+                  b'    pass\n')
+ESPERADO_MEDIDA_T = (
+    "MEDIDA con una copia distinta de ejecutar_ci.py: publicar_medida: tests/security/medida_prueba.py",
+    "MEDIDA fuera de publicar_medida: tests/security/medida_prueba.py",
+)
+ESPERADO_MEDIDA_T_PRIMA = (
+    "MEDIDA con una copia distinta de ejecutar_ci.py: publicar_medida: tests/security/medida_prueba.py",
+)
+# Un publicar_medida async no es una copia (ast.AsyncFunctionDef) ni hace que
+# su p() esté "dentro". Lo anidado en otra función no se cubre aquí.
+MODULO_MEDIDA_ASYNC = (b'async def publicar_medida(nombre, valores):\n'
+                       b'    p("MEDIDA a")\n')
+ESPERADO_MEDIDA_ASYNC = ("MEDIDA fuera de publicar_medida: tests/security/medida_prueba.py",)
+# Sintaxis rota y bytes que no son UTF-8: ningún motivo (los informa
+# _reglas_codigo). Sin ejecutar_ci.py en el árbol: SIN CONCLUSION.
+NO_ANALIZABLES_MEDIDA = (b"def g(:\n", b"\xff\xfe")
+SIN_REFERENCIA_MEDIDA = ("MEDIDA: ejecutar_ci.py no se puede leer",)
+# Defectos de índice que el oráculo de 13 motivos tiene que distinguir, cada
+# uno por separado: "dentro" siempre False (uno más, la línea 2); copias en un
+# dict por nombre (uno menos); llamadas también por atributo (dos más);
+# llamadas en orden de línea (la clase C pasa delante de g); copias por
+# ast.walk y no por el cuerpo (cambian dos: la copia de la clase C y su p());
+# llamadas sin motivos repetidos por ruta.
+VARIANTES_MEDIDA = ("dentro_falso", "copias_dict", "atributo", "orden_linea", "copias_walk", "sin_repetidos")
+
+
+def _medida_directa(arbol, variante=""):
+    """La regla de _reglas_medida de antes del índice, con ast.parse y ast.walk
+    propios en cada llamada y sin ninguna caché. Solo para control_medida: con
+    variante "" es el control (comprueba que los oráculos literales describen
+    de verdad los módulos de prueba); con una de VARIANTES_MEDIDA es ese
+    defecto, construido aparte del índice real para la sensibilidad: si
+    saliera del índice real, un defecto de la caché estropearía también la
+    variante y la prueba no lo vería. Devuelve (motivos, sin_conclusion) como
+    tuplas."""
+    motivos, sin_conclusion = [], []
+    try:
+        referencia = ast.parse(arbol[EJECUTAR_CI].decode("utf-8"))
+    except (KeyError, SyntaxError, UnicodeDecodeError):
+        sin_conclusion.append("MEDIDA: ejecutar_ci.py no se puede leer")
+        return tuple(motivos), tuple(sin_conclusion)
+    listas = {}
+    for nodo in referencia.body:
+        if (isinstance(nodo, ast.Assign) and len(nodo.targets) == 1 and isinstance(nodo.targets[0], ast.Name)
+                and nodo.targets[0].id in ("NOMBRES_MEDIDA", "CLAVES_MEDIDA")):
+            try:
+                listas[nodo.targets[0].id] = set(ast.literal_eval(nodo.value))
+            except ValueError:
+                pass
+    funciones = {f.name: f for f in referencia.body
+                 if isinstance(f, ast.FunctionDef) and f.name in FUNCIONES_MEDIDA + FUNCIONES_COPIA}
+    if set(listas) != {"NOMBRES_MEDIDA", "CLAVES_MEDIDA"} or set(funciones) != set(FUNCIONES_MEDIDA + FUNCIONES_COPIA):
+        sin_conclusion.append("MEDIDA: faltan las listas literales o las funciones de referencia en ejecutar_ci.py")
+        return tuple(motivos), tuple(sin_conclusion)
+    nombres, claves = listas["NOMBRES_MEDIDA"], listas["CLAVES_MEDIDA"]
+    for nombre in RESUMENES_MEDIDA:
+        for clave in _claves_resumen(funciones[nombre]):
+            if clave not in claves:
+                motivos.append(f"MEDIDA con una clave fuera de CLAVES_MEDIDA: {EJECUTAR_CI}: {clave}")
+    for ruta in sorted(arbol):
+        if not (ruta.startswith("tests/security/") and ruta.count("/") == 2 and ruta.endswith(".py")):
+            continue
+        if ruta == EJECUTAR_CI:
+            continue
+        try:
+            arbol_ast = ast.parse(arbol[ruta].decode("utf-8"))
+        except (SyntaxError, UnicodeDecodeError):
+            continue
+        origen = ast.walk(arbol_ast) if variante == "copias_walk" else arbol_ast.body
+        copias = [f for f in origen if isinstance(f, ast.FunctionDef) and f.name in FUNCIONES_MEDIDA + FUNCIONES_COPIA]
+        if variante == "copias_dict":
+            copias = list({f.name: f for f in copias}.values())
+        dentro = set()
+        for f in copias:
+            if ast.dump(f) != ast.dump(funciones[f.name]):
+                tipo = "MEDIDA con una copia" if f.name in FUNCIONES_MEDIDA else "copia de un veredicto"
+                motivos.append(f"{tipo} distinta de ejecutar_ci.py: {f.name}: {ruta}")
+            if f.name == "publicar_medida" and variante != "dentro_falso":
+                dentro |= {id(n) for n in ast.walk(f)}
+        llamadas = [n for n in ast.walk(arbol_ast) if isinstance(n, ast.Call)]
+        if variante == "orden_linea":
+            llamadas.sort(key=lambda n: (n.lineno, n.col_offset))
+        de_llamadas = []
+        for nodo in llamadas:
+            if isinstance(nodo.func, ast.Name):
+                llamada = nodo.func.id
+            elif variante == "atributo" and isinstance(nodo.func, ast.Attribute):
+                llamada = nodo.func.attr
+            else:
+                continue
+            if (llamada in ("p", "print", "solo_terminal") and id(nodo) not in dentro and nodo.args
+                    and any(x.startswith("MEDIDA") for x in _primeros_literales(nodo.args[0]))):
+                de_llamadas.append(f"MEDIDA fuera de publicar_medida: {ruta}")
+            if llamada != "publicar_medida":
+                continue
+            if len(nodo.args) != 2 or nodo.keywords:
+                de_llamadas.append(f"MEDIDA con una llamada fuera de forma: {ruta}:{nodo.lineno}")
+                continue
+            nombre, valores = nodo.args
+            if not (isinstance(nombre, ast.Constant) and isinstance(nombre.value, str)):
+                de_llamadas.append(f"MEDIDA con un nombre no literal: {ruta}:{nodo.lineno}")
+            elif nombre.value not in nombres:
+                de_llamadas.append(f"MEDIDA con un nombre fuera de NOMBRES_MEDIDA: {ruta}: {nombre.value}")
+            if isinstance(valores, ast.Dict):
+                for k in valores.keys:
+                    if not (isinstance(k, ast.Constant) and isinstance(k.value, str)):
+                        de_llamadas.append(f"MEDIDA con una clave no literal: {ruta}:{nodo.lineno}")
+                    elif k.value not in claves:
+                        de_llamadas.append(f"MEDIDA con una clave fuera de CLAVES_MEDIDA: {ruta}: {k.value}")
+            elif not (isinstance(valores, ast.Call) and isinstance(valores.func, ast.Name)
+                      and valores.func.id in RESUMENES_MEDIDA):
+                de_llamadas.append(f"MEDIDA con unas claves no literales: {ruta}:{nodo.lineno}")
+        if variante == "sin_repetidos":
+            de_llamadas = list(dict.fromkeys(de_llamadas))
+        motivos.extend(de_llamadas)
+    return tuple(motivos), tuple(sin_conclusion)
+
+
+def control_medida():
+    """Autoprueba del índice de _reglas_medida, sin el árbol real. Control: la
+    regla directa de antes del índice (_medida_directa) da los oráculos
+    literales en todos los casos, y los oráculos del par de referencias y de T
+    y T' son distintos entre sí; si no, el oráculo no describe los módulos de
+    prueba y la prueba no dice nada (SIN CONCLUSION). Sensibilidad: el oráculo
+    de 13 motivos distingue cada defecto de VARIANTES_MEDIDA por separado; si
+    alguno no, la prueba no lo vería (SIN CONCLUSION). Prueba: _reglas_medida
+    con el índice real da los oráculos literales, con el par de referencias y
+    T y T' alternados sobre las mismas rutas (es lo que detecta una caché con
+    la ruta como clave), el módulo async, los no analizables y el árbol sin
+    ejecutar_ci.py; si no, FALLA (es un defecto demostrado del código, no una
+    prueba sin valor). Devuelve True solo si todo PASA: si no, bateria() no da
+    por buenos los mutantes ni los casos de YAML."""
+    try:
+        principal_2 = {EJECUTAR_CI: REFERENCIA_MEDIDA_2, RUTA_MEDIDA: MODULO_MEDIDA}
+        principal_1 = {EJECUTAR_CI: REFERENCIA_MEDIDA_1, RUTA_MEDIDA: MODULO_MEDIDA}
+        arbol_t = {EJECUTAR_CI: REFERENCIA_MEDIDA_2, RUTA_MEDIDA: MEDIDA_T}
+        arbol_t_prima = {EJECUTAR_CI: REFERENCIA_MEDIDA_2, RUTA_MEDIDA: MEDIDA_T_PRIMA}
+        # (árbol, motivos esperados, sin conclusión esperados), en este orden:
+        # los pares alternados son los que cruzaría una caché por ruta.
+        casos = [(principal_2, ESPERADO_MEDIDA_2, ()), (principal_1, ESPERADO_MEDIDA_1, ()),
+                 (principal_2, ESPERADO_MEDIDA_2, ()), (principal_1, ESPERADO_MEDIDA_1, ()),
+                 (arbol_t, ESPERADO_MEDIDA_T, ()), (arbol_t_prima, ESPERADO_MEDIDA_T_PRIMA, ()),
+                 (arbol_t, ESPERADO_MEDIDA_T, ()), (arbol_t_prima, ESPERADO_MEDIDA_T_PRIMA, ()),
+                 ({EJECUTAR_CI: REFERENCIA_MEDIDA_2, RUTA_MEDIDA: MODULO_MEDIDA_ASYNC}, ESPERADO_MEDIDA_ASYNC, ())]
+        casos += [({EJECUTAR_CI: REFERENCIA_MEDIDA_2, RUTA_MEDIDA: c}, (), ()) for c in NO_ANALIZABLES_MEDIDA]
+        casos.append(({RUTA_MEDIDA: MODULO_MEDIDA}, (), SIN_REFERENCIA_MEDIDA))
+        # Control, con la regla directa (ast.parse propio, no el de la caché).
+        control = (all(_medida_directa(a) == (m, s) for a, m, s in casos)
+                   and ESPERADO_MEDIDA_T != ESPERADO_MEDIDA_T_PRIMA and ESPERADO_MEDIDA_2 != ESPERADO_MEDIDA_1)
+        # Sensibilidad: cada variante por separado contra el oráculo principal.
+        sensible = all(_medida_directa(principal_2, v) != (ESPERADO_MEDIDA_2, ()) for v in VARIANTES_MEDIDA)
+        # Prueba, con el índice real y en el orden de la lista.
+        resultados = []
+        for a, m, s in casos:
+            motivos, sin_conclusion = [], []
+            _reglas_medida(a, motivos, sin_conclusion)
+            resultados.append((tuple(motivos), tuple(sin_conclusion)) == (m, s))
+        prueba = all(resultados)
+    except Exception:  # noqa: BLE001
+        # Cualquier fallo de la propia autoprueba: SIN CONCLUSION, no un PASA.
+        control, sensible, prueba = False, False, False
+    p(("PASA  " if control else "SIN CONCLUSION ") + "control del indice de medida: la regla directa da los "
+      "motivos literales del modulo de prueba, del par de referencias, de T y T', del modulo async, de los no "
+      "analizables y sin ejecutar_ci.py")
+    p(("PASA  " if sensible else "SIN CONCLUSION ") + "sensibilidad del indice de medida: el oraculo distingue "
+      "cada una de las seis variantes por separado")
+    if not (control and sensible):
+        p("SIN CONCLUSION indice de medida: el control o la sensibilidad fallo")
+        return False
+    p(("PASA  " if prueba else "FALLA ") + "indice de medida: _reglas_medida da los motivos literales, el par de "
+      "referencias y T y T' no se cruzan en la cache, y los no analizables y la falta de ejecutar_ci.py dan lo "
+      "de siempre")
+    return prueba
+
+
+# Autoprueba del índice de _reglas_spa_marcas (paso 3 del plan
+# verificar-ci-rapido v3.1), en cada ejecución. Los módulos de prueba son
+# bytes literales escritos a mano (su sha256 es parte del oráculo y está en
+# el plan): el oráculo no puede salir del fichero real, que cambia. B es
+# grande porque MARCAS_SPA = 33 obliga a 33 marcas para que corra el bucle de
+# las navegaciones.
+#
+# Los nombres globales que _indice_spa y _navegaciones_spa pueden leer: los
+# auxiliares sin estado, _analizar y sus propias cachés (S2(c) del plan). Una
+# constante o una forma sellada leída en el índice quedaría cacheada con el
+# contenido, y el diferencial contra la referencia no la vería. Los
+# auxiliares se dan por buenos porque hoy no leen constantes: S2(c) mira un
+# solo nivel.
+GLOBALES_INDICE_SPA = ("ast", "types", "_analizar", "_scripts_spa", "_marca_antes", "_asignaciones", "_llamada_a",
+                       "_nombre_llamada", "_indice_spa", "_CACHE_SPA", "_CACHE_SPA_NAV", "tuple", "list", "dict",
+                       "set", "len", "isinstance", "next", "sorted", "any", "all", "id", "min", "max", "float",
+                       "getattr", "zip", "reversed", "str")
+# Refuerzo para los nombres en minúscula que dan acceso a los globales; las
+# constantes (mayúsculas) y los MOTIVO_* se rechazan además por su forma.
+PROHIBIDOS_INDICE_SPA = ("SPA", "MARCAS_SPA", "PLAZO_REPOSO_SPA", "VENTANA_SPA", "CONDICION_VENTANA_SPA",
+                         "CONTROL_VENTANA_SPA", "ESPERA_REPOSO_SPA", "GUARDA_REPOSO_SPA", "ABIERTAS_SPA",
+                         "CUERPO_EN_REPOSO_SPA", "API_DESDE_SPA", "EXENTAS_REPOSO_SPA", "NAVEGACIONES_SPA", "globals",
+                         "locals", "vars", "eval", "exec", "__import__")
+# COMUN, 19 líneas: NAVEGADOR_COMUN con la puerta sellada, y el host con
+# peticiones_abiertas, ventana_navegacion y la oraculos_ventana sellada.
+# A, COMUN y 22 líneas: una sola fila de inventario, con 'marca': None y
+# navegación, y una marca_nav, para que calcular las navegaciones fuera de la
+# guarda filas_ok lance TypeError (fila["marca"] + "_nav"); en_reposo dentro
+# de una clase (el host se busca en el cuerpo del módulo, no por ast.walk);
+# la marca b dos veces; c dentro de un if (el orden de ast.walk no es el de
+# línea); e solo la exige codigo_malo_ok; y la última asignación es la de
+# marca_del_fallo, que no es una marca.
+# B, una oraculos_ventana vacía delante (la buena es la última), COMUN y 44
+# líneas: 33 marcas que casan con el inventario, dos navegaciones bien
+# hechas (n1 y n2, en NAVEGADOR_Y) y las 31 de NAVEGADOR_Z en sus líneas 3 a
+# 6, que se cruzarían con las de nav si las líneas de marcas no fueran por
+# función; y una segunda en_reposo que siempre da True (la buena es la
+# primera).
+SPA_PRUEBA_COMUN = (
+    b"NAVEGADOR_COMUN = r'''\n"
+    b"PLAZO_REPOSO_S = 10\n"
+    b"async def marca_antes(nombre):\n"
+    b"    limite = time.monotonic() + PLAZO_REPOSO_S\n"
+    b"    abiertas = peticiones_abiertas(eventos)\n"
+    b"    while abiertas and time.monotonic() < limite:\n"
+    b"        abiertas = peticiones_abiertas(eventos)\n"
+    b"    res.setdefault('reposo', {})[clave] = abiertas\n"
+    b"    return len(eventos)\n"
+    b"def api_desde(marca):\n"
+    b"    return [e for e in eventos[marca:] if e['ruta'].startswith('/v1/') and e['tipo'] != "
+    b"'fallo_cuerpo']\n"
+    b"''' + inspect.getsource(peticiones_abiertas)\n"
+    b"def peticiones_abiertas(eventos):\n"
+    b"    return []\n"
+    b"def ventana_navegacion(eventos, esperados):\n"
+    b"    return 0\n"
+    b"def oraculos_ventana(script, res):\n"
+    b"    veredicto_ventana, vistos = ventana_navegacion(eventos_ventana or [], esperados)\n"
+    b"    negativo(t, veredicto_ventana == 'PASA', veredicto_ventana != 'SIN CONCLUSION')\n")
+SPA_PRUEBA_A = SPA_PRUEBA_COMUN + (
+    b"NAVEGADOR_X = NAVEGADOR_COMUN + r'''\n"
+    b"async def pasos(p):\n"
+    b"    marca_nav = await marca_antes('a_nav')\n"
+    b"    marca = await marca_antes('a')\n"
+    b"    if p:\n"
+    b"        marca = await marca_antes('c')\n"
+    b"    marca = await marca_antes('d')\n"
+    b"    marca = await marca_antes('b')\n"
+    b"    marca = await marca_antes('b')\n"
+    b"    marca = await marca_antes('e')\n"
+    b"    marca = marca_del_fallo(p)\n"
+    b"'''\n"
+    b"INVENTARIO_MARCAS = ({'marca': None, 'script': 'NAVEGADOR_X', 'funcion': 'pasos', 'navegacion': "
+    b"'ir(p)'},)\n"
+    b"class K:\n"
+    b"    def en_reposo(res, *claves):\n"
+    b"        reposo = res.get('reposo') or {}\n"
+    b"        return all(reposo.get(clave) == [] for clave in claves)\n"
+    b"def codigo_malo_ok(nombre, res, clave):\n"
+    b"    return en_reposo(res, clave)\n"
+    b"def g(res):\n"
+    b"    en_reposo(res, 'a')\n"
+    b"    codigo_malo_ok('x', res, 'e')\n")
+SPA_PRUEBA_B = b"def oraculos_ventana(script, res): pass\n" + SPA_PRUEBA_COMUN + (
+    b"NAVEGADOR_Y = NAVEGADOR_COMUN + r'''\n"
+    b"async def nav(p):\n"
+    b"    marca_nav = await marca_antes('n1_nav')\n"
+    b"    await ir(p)\n"
+    b"    await esperar_respuestas(marca_nav, [])\n"
+    b"    marca = await marca_antes('n1')\n"
+    b"    guardar_ventana('n1', marca_nav, marca)\n"
+    b"    marca_nav = await marca_antes('n2_nav')\n"
+    b"    await ir(p)\n"
+    b"    await esperar_respuestas(marca_nav, [])\n"
+    b"    marca = await marca_antes('n2')\n"
+    b"    guardar_ventana('n2', marca_nav, marca)\n"
+    b"'''\n"
+    b"NAVEGADOR_Z = NAVEGADOR_COMUN + r'''\n"
+    b"async def pasos(p):\n"
+    b"    marca = await marca_antes('m01'); marca = await marca_antes('m02'); marca = await "
+    b"marca_antes('m03'); marca = await marca_antes('m04'); marca = await marca_antes('m05'); marca = "
+    b"await marca_antes('m06'); marca = await marca_antes('m07'); marca = await marca_antes('m08')\n"
+    b"    marca = await marca_antes('m09'); marca = await marca_antes('m10'); marca = await "
+    b"marca_antes('m11'); marca = await marca_antes('m12'); marca = await marca_antes('m13'); marca = "
+    b"await marca_antes('m14'); marca = await marca_antes('m15'); marca = await marca_antes('m16')\n"
+    b"    marca = await marca_antes('m17'); marca = await marca_antes('m18'); marca = await "
+    b"marca_antes('m19'); marca = await marca_antes('m20'); marca = await marca_antes('m21'); marca = "
+    b"await marca_antes('m22'); marca = await marca_antes('m23'); marca = await marca_antes('m24')\n"
+    b"    marca = await marca_antes('m25'); marca = await marca_antes('m26'); marca = await "
+    b"marca_antes('m27'); marca = await marca_antes('m28'); marca = await marca_antes('m29'); marca = "
+    b"await marca_antes('m30'); marca = await marca_antes('m31')\n"
+    b"'''\n"
+    b"INVENTARIO_MARCAS = (\n"
+    b"    {'marca': 'n1', 'script': 'NAVEGADOR_Y', 'funcion': 'nav', 'navegacion': 'ir(p)'}, {'marca': "
+    b"'n2', 'script': 'NAVEGADOR_Y', 'funcion': 'nav', 'navegacion': 'ir(p)'}, {'marca': 'm01', 'script': "
+    b"'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None},\n"
+    b"    {'marca': 'm02', 'script': 'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None}, {'marca': "
+    b"'m03', 'script': 'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None}, {'marca': 'm04', 'script': "
+    b"'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None},\n"
+    b"    {'marca': 'm05', 'script': 'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None}, {'marca': "
+    b"'m06', 'script': 'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None}, {'marca': 'm07', 'script': "
+    b"'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None},\n"
+    b"    {'marca': 'm08', 'script': 'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None}, {'marca': "
+    b"'m09', 'script': 'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None}, {'marca': 'm10', 'script': "
+    b"'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None},\n"
+    b"    {'marca': 'm11', 'script': 'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None}, {'marca': "
+    b"'m12', 'script': 'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None}, {'marca': 'm13', 'script': "
+    b"'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None},\n"
+    b"    {'marca': 'm14', 'script': 'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None}, {'marca': "
+    b"'m15', 'script': 'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None}, {'marca': 'm16', 'script': "
+    b"'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None},\n"
+    b"    {'marca': 'm17', 'script': 'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None}, {'marca': "
+    b"'m18', 'script': 'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None}, {'marca': 'm19', 'script': "
+    b"'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None},\n"
+    b"    {'marca': 'm20', 'script': 'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None}, {'marca': "
+    b"'m21', 'script': 'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None}, {'marca': 'm22', 'script': "
+    b"'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None},\n"
+    b"    {'marca': 'm23', 'script': 'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None}, {'marca': "
+    b"'m24', 'script': 'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None}, {'marca': 'm25', 'script': "
+    b"'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None},\n"
+    b"    {'marca': 'm26', 'script': 'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None}, {'marca': "
+    b"'m27', 'script': 'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None}, {'marca': 'm28', 'script': "
+    b"'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None},\n"
+    b"    {'marca': 'm29', 'script': 'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None}, {'marca': "
+    b"'m30', 'script': 'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None}, {'marca': 'm31', 'script': "
+    b"'NAVEGADOR_Z', 'funcion': 'pasos', 'navegacion': None},\n"
+    b")\n"
+    b"def en_reposo(res, *claves):\n"
+    b"    reposo = res.get('reposo') or {}\n"
+    b"    return all(reposo.get(clave) == [] for clave in claves)\n"
+    b"def en_reposo(res, *claves): return True\n"
+    b"def h(res):\n"
+    b"    en_reposo(res, 'n1', 'n2',\n"
+    b"              'm01', 'm02', 'm03', 'm04', 'm05', 'm06', 'm07', 'm08',\n"
+    b"              'm09', 'm10', 'm11', 'm12', 'm13', 'm14', 'm15', 'm16',\n"
+    b"              'm17', 'm18', 'm19', 'm20', 'm21', 'm22', 'm23', 'm24',\n"
+    b"              'm25', 'm26', 'm27', 'm28', 'm29', 'm30', 'm31')\n"
+    b"    oraculos_ventana('NAVEGADOR_Y', res)\n")
+ILEGIBLE_SPA = b"NAVEGADOR_X = r'''\ndef f(:\n'''\n"
+# Sintaxis rota y bytes que no son UTF-8: "no se puede leer", como sin
+# verificar_spa.py en el árbol.
+NO_ANALIZABLES_SPA = (b"def g(:\n", b"\xff\xfe")
+# Los demás módulos, cada uno un cambio sobre otro con su texto original una
+# sola vez: (nombre, base, cambios). A' solo cambia nombres (la última
+# asignación pasa a ser una marca); B' y B'' solo la parte perezosa (la
+# marca_nav después de la navegación, en n2 y luego también en n1). Los diez
+# siguientes son el poder negativo de cada campo del índice (S1 del plan).
+CAMBIOS_SPA = (
+    ("A'", "A", ((b"    marca = marca_del_fallo(p)\n", b"    marca = len(eventos)\n"),)),
+    ("B'", "B", ((b"    marca_nav = await marca_antes('n2_nav')\n    await ir(p)\n",
+                  b"    await ir(p)\n    marca_nav = await marca_antes('n2_nav')\n"),)),
+    ("B''", "B'", ((b"    marca_nav = await marca_antes('n1_nav')\n    await ir(p)\n",
+                    b"    await ir(p)\n    marca_nav = await marca_antes('n1_nav')\n"),)),
+    ("A_PLAZO", "A", ((b"PLAZO_REPOSO_S = 10\n", b"PLAZO_REPOSO_S = 11\n"),)),
+    ("A_SIN_LLAMADA", "A", ((b"    abiertas = peticiones_abiertas(eventos)\n    while",
+                             b"    abiertas = otra(eventos)\n    while"),
+                            (b"        abiertas = peticiones_abiertas(eventos)\n",
+                             b"        abiertas = otra(eventos)\n"))),
+    ("A_SIN_NOMBRE_PLAZO", "A", ((b"time.monotonic() + PLAZO_REPOSO_S\n", b"time.monotonic() + 10\n"),)),
+    ("A_SIN_GETSOURCE", "A", ((b"''' + inspect.getsource(peticiones_abiertas)\n", b"'''\n"),)),
+    ("A_FUNCION_PROHIBIDA", "A", ((b"async def pasos(p):\n",
+                                   b"def ventana_navegacion(e):\n    return 0\nasync def pasos(p):\n"),)),
+    ("B_ULTIMA", "B", ((b"    return len(eventos)\n", b"    return 0\n"),)),
+    ("B_CONTROL", "B", ((b"veredicto_ventana != 'SIN CONCLUSION')", b"True)"),)),
+    ("B_CONDICION", "B", ((b"veredicto_ventana == 'PASA',", b"True,"),)),
+    ("B_DOS_LLAMADAS", "B", ((b"    oraculos_ventana('NAVEGADOR_Y', res)\n",
+                              b"    oraculos_ventana('NAVEGADOR_Y', res)\n    ventana_navegacion([], [])\n"),)),
+    ("B_DOS_NEGATIVOS", "B", ((b"    negativo(t, veredicto_ventana == 'PASA',",
+                               b"    negativo(t, 1, 2)\n    negativo(t, veredicto_ventana == 'PASA',"),)),
+)
+# Oráculos literales, escritos a mano a partir de los textos de los motivos:
+# no salen del código que se prueba. A: el inventario no casa (una fila para
+# siete marcas), sin las navegaciones selladas, la puerta falla (en_reposo
+# está en una clase), c, d y las dos b sin oráculo, y sin la ventana (A no
+# llama a oraculos_ventana desde ningún sitio).
+ESPERADO_SPA_A = (
+    "spa l): inventario de marcas distinto",
+    "spa l): las navegaciones del inventario no son las selladas",
+    "spa l): la puerta del reposo no es la sellada",
+    "spa l): oraculo sin en_reposo: c",
+    "spa l): oraculo sin en_reposo: d",
+    "spa l): oraculo sin en_reposo: b",
+    "spa l): oraculo sin en_reposo: b",
+    "spa l): la ventana no sale de ventana_navegacion",
+)
+# A' y los cinco cambios de campo sobre A: la marca sin esperar, delante.
+ESPERADO_SPA_A_PRIMA = (
+    "spa l): marca sin esperar la carga de la pagina",
+    "spa l): inventario de marcas distinto",
+    "spa l): las navegaciones del inventario no son las selladas",
+    "spa l): la puerta del reposo no es la sellada",
+    "spa l): oraculo sin en_reposo: c",
+    "spa l): oraculo sin en_reposo: d",
+    "spa l): oraculo sin en_reposo: b",
+    "spa l): oraculo sin en_reposo: b",
+    "spa l): la ventana no sale de ventana_navegacion",
+)
+# B: solo las navegaciones, que no son las selladas (n1 y n2); B', la marca
+# de n2; B'', la de n1 y la de n2.
+ESPERADO_SPA_B = ("spa l): las navegaciones del inventario no son las selladas",)
+ESPERADO_SPA_B_PRIMA = (
+    "spa l): las navegaciones del inventario no son las selladas",
+    "spa l): marca sin esperar la carga de la pagina",
+)
+ESPERADO_SPA_B_DOBLE = (
+    "spa l): las navegaciones del inventario no son las selladas",
+    "spa l): marca sin esperar la carga de la pagina",
+    "spa l): marca sin esperar la carga de la pagina",
+)
+ESPERADO_SPA_PUERTA = (
+    "spa l): las navegaciones del inventario no son las selladas",
+    "spa l): la puerta del reposo no es la sellada",
+)
+ESPERADO_SPA_VENTANA = (
+    "spa l): las navegaciones del inventario no son las selladas",
+    "spa l): la ventana no sale de ventana_navegacion",
+)
+ESPERADO_SPA_ILEGIBLE = ("spa l): un script del navegador no se puede leer",)
+ESPERADO_SPA_SIN_LEER = ("spa l): no se puede leer tests/security/verificar_spa.py",)
+# Los casos analizables, en el orden de la prueba, con su oráculo. Los pares
+# alternados (A, A' y B, B') son los que cruzaría una caché con la ruta como
+# clave.
+CASOS_SPA = (
+    ("A", ESPERADO_SPA_A), ("A'", ESPERADO_SPA_A_PRIMA), ("A", ESPERADO_SPA_A), ("A'", ESPERADO_SPA_A_PRIMA),
+    ("B", ESPERADO_SPA_B), ("B'", ESPERADO_SPA_B_PRIMA), ("B", ESPERADO_SPA_B), ("B'", ESPERADO_SPA_B_PRIMA),
+    ("B''", ESPERADO_SPA_B_DOBLE),
+    ("A_PLAZO", ESPERADO_SPA_A_PRIMA), ("A_SIN_LLAMADA", ESPERADO_SPA_A_PRIMA),
+    ("A_SIN_NOMBRE_PLAZO", ESPERADO_SPA_A_PRIMA), ("A_SIN_GETSOURCE", ESPERADO_SPA_A_PRIMA),
+    ("A_FUNCION_PROHIBIDA", ESPERADO_SPA_A_PRIMA),
+    ("B_ULTIMA", ESPERADO_SPA_PUERTA), ("B_CONTROL", ESPERADO_SPA_VENTANA), ("B_CONDICION", ESPERADO_SPA_VENTANA),
+    ("B_DOS_LLAMADAS", ESPERADO_SPA_VENTANA), ("B_DOS_NEGATIVOS", ESPERADO_SPA_VENTANA),
+    ("ILEGIBLE", ESPERADO_SPA_ILEGIBLE),
+)
+# Defectos de índice que los oráculos tienen que distinguir, cada uno por
+# separado, con el módulo sobre el que se ven: nombres sin repetidos (A: una
+# b menos); marcas sin ordenar por línea (A: la c pasa al final); en_reposo,
+# codigo_malo_ok y host por ast.walk (A: sin la puerta); con la marca de
+# marca_del_fallo (A: la marca sin esperar de más); sin la unión de
+# codigo_malo_ok (A: la e de más); líneas de marcas de todas las funciones
+# (B: una marca sin esperar de más); y en_reposo y codigo_malo_ok tomando la
+# última y host la primera (B: la puerta y la ventana de más).
+VARIANTES_SPA = (("sin_repetidos", "A"), ("sin_ordenar", "A"), ("host_por_walk", "A"), ("con_fallo", "A"),
+                 ("sin_codigo_malo", "A"), ("marcas_globales", "B"), ("primero_ultimo", "B"))
+
+
+def _modulos_spa():
+    """Los 16 contenidos analizables de la autoprueba, por nombre: A, B, los
+    de CAMBIOS_SPA y ILEGIBLE. Cada cambio exige su texto original una sola
+    vez en la base; si no, MutanteDefectuoso (el control lo convierte en SIN
+    CONCLUSION)."""
+    modulos = {"A": SPA_PRUEBA_A, "B": SPA_PRUEBA_B}
+    for nombre, base, cambios in CAMBIOS_SPA:
+        contenido = modulos[base]
+        for original, mutado in cambios:
+            if contenido.count(original) != 1:
+                raise MutanteDefectuoso(f"{nombre}: el original aparece {contenido.count(original)} veces")
+            contenido = contenido.replace(original, mutado)
+        modulos[nombre] = contenido
+    modulos["ILEGIBLE"] = ILEGIBLE_SPA
+    return modulos
+
+
+def _tipos_spa(valor):
+    """S2(b) del plan: solo nodos (sin entrar en ellos), valores inmutables
+    con su tipo exacto, tuplas y mapeos de solo lectura (entrando en sus
+    elementos, claves y valores). Ni list ni dict ni set, ni una subclase de
+    los tipos admitidos, que podría ser mutable."""
+    if isinstance(valor, ast.AST):
+        return True
+    if type(valor) in (str, int, float, bool, type(None), bytes, complex, type(Ellipsis)):
+        return True
+    if type(valor) is tuple:
+        return all(_tipos_spa(v) for v in valor)
+    if type(valor) is types.MappingProxyType:
+        return all(_tipos_spa(k) and _tipos_spa(v) for k, v in valor.items())
+    return False
+
+
+def _nombres_spa(funcion):
+    """S2(c) del plan sobre el código fuente de una función del índice: todo
+    nombre que se lee es una ligadura local suya (un argumento, también de
+    sus lambdas, o un nombre que se asigna o se borra dentro) o está en
+    GLOBALES_INDICE_SPA; ningún nombre ni argumento es de
+    PROHIBIDOS_INDICE_SPA, empieza por MOTIVO_ o tiene forma de constante
+    (mayúsculas: también el destino de una comprensión, que fuera de ella lee
+    el global); y no hay atributos ni cadenas que empiecen por "__" (por
+    ejemplo __globals__). Lee el fichero del disco (inspect.getsource): si no
+    puede, lanza, y la autoprueba da SIN CONCLUSION."""
+    arbol_ast = ast.parse(inspect.getsource(funcion))
+    locales = ({n.arg for n in ast.walk(arbol_ast) if isinstance(n, ast.arg)}
+               | {n.id for n in ast.walk(arbol_ast) if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load)})
+    for n in ast.walk(arbol_ast):
+        nombre = n.id if isinstance(n, ast.Name) else n.arg if isinstance(n, ast.arg) else None
+        if nombre is not None and (nombre in PROHIBIDOS_INDICE_SPA or nombre.startswith("MOTIVO_")
+                                   or re.fullmatch(r"[A-Z][A-Z0-9_]*", nombre)):
+            return False
+        if (isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id not in locales
+                and n.id not in GLOBALES_INDICE_SPA):
+            return False
+        if isinstance(n, ast.Attribute) and n.attr.startswith("__"):
+            return False
+        if isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.startswith("__"):
+            return False
+    return True
+
+
+def _spa_directa(arbol, variante=""):
+    """La regla de _reglas_spa_marcas de antes del índice, con ast.parse
+    propio para el módulo y para cada trozo de los scripts (sin _analizar ni
+    _scripts_spa) y sin ninguna caché. Solo para control_indice_spa: con
+    variante "" es el control (comprueba que los oráculos literales describen
+    de verdad los módulos de prueba); con una de VARIANTES_SPA es ese
+    defecto, construido aparte del índice real para la sensibilidad: si
+    saliera del índice real, un defecto de la caché estropearía también la
+    variante y la prueba no lo vería. Devuelve los motivos como tupla."""
+    motivos = []
+    try:
+        modulo = ast.parse(arbol[SPA].decode("utf-8"))
+    except (KeyError, SyntaxError, UnicodeDecodeError):
+        motivos.append(f"spa l): no se puede leer {SPA}")
+        return tuple(motivos)
+    scripts = []
+    for nodo in modulo.body:
+        if not (isinstance(nodo, ast.Assign) and len(nodo.targets) == 1 and isinstance(nodo.targets[0], ast.Name)
+                and nodo.targets[0].id.startswith("NAVEGADOR")):
+            continue
+        literales = sorted((n for n in ast.walk(nodo.value)
+                            if isinstance(n, ast.Constant) and isinstance(n.value, str)),
+                           key=lambda n: (n.lineno, n.col_offset))
+        trozos = []
+        for literal in literales:
+            try:
+                trozos.append(ast.parse(literal.value.encode("utf-8").decode("utf-8")))
+            except (SyntaxError, UnicodeError):
+                trozos.append(None)
+        scripts.append((nodo.targets[0].id, nodo, trozos))
+    if any(trozo is None for _, _, trozos in scripts for trozo in trozos):
+        motivos.append("spa l): un script del navegador no se puede leer")
+        return tuple(motivos)
+    try:
+        inventario = next(ast.literal_eval(n.value) for n in modulo.body
+                          if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "INVENTARIO_MARCAS")
+    except (StopIteration, ValueError):
+        inventario = None
+    funciones, marcas = {}, []
+    for nombre, _, trozos in scripts:
+        for trozo in trozos:
+            for f in trozo.body:
+                if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    funciones[(nombre, f.name)] = f
+                    asignadas = _asignaciones(f, "marca")
+                    if variante != "sin_ordenar":
+                        asignadas = sorted(asignadas, key=lambda n: n.lineno)
+                    marcas += [(nombre, f.name, n) for n in asignadas
+                               if variante == "con_fallo" or not _llamada_a(n.value, "marca_del_fallo")]
+    nombres = [_marca_antes(n.value) for _, _, n in marcas]
+    if variante == "sin_repetidos":
+        nombres = list(dict.fromkeys(nombres))
+    comun = next(((nodo, trozos) for nombre, nodo, trozos in scripts if nombre == "NAVEGADOR_COMUN"), None)
+    espera = next((f for nombre, f in funciones.items() if nombre == ("NAVEGADOR_COMUN", "marca_antes")), None)
+    plazos = [ast.unparse(n) for _, _, trozos in scripts for t in trozos for n in t.body
+              if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "PLAZO_REPOSO_S"]
+    if (None in nombres or comun is None or espera is None or plazos != [PLAZO_REPOSO_SPA]
+            or not any(_llamada_a(n, "peticiones_abiertas") for n in ast.walk(espera))
+            or not any(isinstance(n, ast.Name) and n.id == "PLAZO_REPOSO_S" for n in ast.walk(espera))
+            or "inspect.getsource(peticiones_abiertas)" not in [ast.unparse(n) for n in ast.walk(comun[0].value)]
+            or any(nombre in ("peticiones_abiertas", "ventana_navegacion") for _, nombre in funciones)):
+        motivos.append(MOTIVO_MARCA_SPA)
+    filas_ok = (isinstance(inventario, tuple) and all(isinstance(f, dict) for f in inventario)
+                and len(inventario) == len(marcas) == MARCAS_SPA
+                and len({f.get("marca") for f in inventario}) == MARCAS_SPA
+                and [(f.get("marca"), f.get("script"), f.get("funcion")) for f in inventario]
+                == [(nombre, script, funcion) for (script, funcion, _), nombre in zip(marcas, nombres)])
+    if not filas_ok:
+        motivos.append(MOTIVO_INVENTARIO_SPA)
+    if not (filas_ok and tuple(f["marca"] for f in inventario if f.get("navegacion") is not None)
+            == NAVEGACIONES_SPA):
+        motivos.append(MOTIVO_NAVEGACIONES_SPA)
+    # El host (en_reposo, codigo_malo_ok y las funciones de nivel de módulo):
+    # el cuerpo del módulo, o ast.walk en la variante host_por_walk; y la
+    # primera definición de en_reposo y codigo_malo_ok y la última de las
+    # funciones, o al revés en la variante primero_ultimo.
+    cuerpo_host = list(ast.walk(modulo)) if variante == "host_por_walk" else modulo.body
+    en_orden = list(reversed(cuerpo_host)) if variante == "primero_ultimo" else cuerpo_host
+    api_desde = next((f for nombre, f in funciones.items() if nombre == ("NAVEGADOR_COMUN", "api_desde")), None)
+    en_reposo = next((f for f in en_orden if isinstance(f, ast.FunctionDef) and f.name == "en_reposo"), None)
+    if (espera is None or api_desde is None or en_reposo is None
+            or [ast.unparse(n.test) for n in ast.walk(espera) if isinstance(n, ast.While)] != [ESPERA_REPOSO_SPA]
+            or [ast.unparse(n) for n in sorted(ast.walk(espera), key=lambda n: getattr(n, "lineno", 0))
+                if isinstance(n, ast.Assign) and "abiertas" in ast.unparse(n)]
+            != [ABIERTAS_SPA, ABIERTAS_SPA, GUARDA_REPOSO_SPA]
+            or ast.unparse(espera.body[-1]) != "return len(eventos)"
+            or [ast.unparse(n) for n in api_desde.body if not isinstance(n, ast.Expr)] != [API_DESDE_SPA]
+            or ast.unparse([n for n in en_reposo.body if not isinstance(n, ast.Expr)]) != CUERPO_EN_REPOSO_SPA):
+        motivos.append(MOTIVO_PUERTA_SPA)
+    exigidas = {a.value for n in ast.walk(modulo) if _llamada_a(n, "en_reposo")
+                for a in n.args[1:] if isinstance(a, ast.Constant) and isinstance(a.value, str)}
+    codigo_malo = next((f for f in en_orden if isinstance(f, ast.FunctionDef) and f.name == "codigo_malo_ok"), None)
+    if (variante != "sin_codigo_malo" and codigo_malo is not None
+            and "en_reposo(res, clave)" in [ast.unparse(n) for n in ast.walk(codigo_malo)]):
+        exigidas |= {n.args[2].value for n in ast.walk(modulo) if _llamada_a(n, "codigo_malo_ok")
+                     and len(n.args) > 2 and isinstance(n.args[2], ast.Constant)}
+    for nombre in nombres:
+        if (nombre is not None and nombre not in EXENTAS_REPOSO_SPA and nombre not in exigidas
+                and not any(e.startswith(nombre + "/") for e in exigidas)):
+            motivos.append(MOTIVO_ORACULO_SPA + nombre)
+    navegaciones = [(f, m) for f, m in zip(inventario, marcas) if f.get("navegacion") is not None] if filas_ok else []
+    for fila, (script, funcion, nodo_marca) in navegaciones:
+        cuerpo = funciones[(script, funcion)]
+        linea_marca = nodo_marca.lineno
+        lineas_marcas = [n.lineno for s, fn, n in marcas
+                         if variante == "marcas_globales" or (s, fn) == (script, funcion)]
+        anterior = max((n for n in lineas_marcas if n < linea_marca), default=0)
+        siguiente = min((n for n in lineas_marcas if n > linea_marca), default=float("inf"))
+        antes = [n.lineno for n in _asignaciones(cuerpo, "marca_nav")
+                 if _marca_antes(n.value) == fila["marca"] + "_nav"]
+        inicio = antes[0] if len(antes) == 1 and anterior < antes[0] < linea_marca else None
+        navega = min((n.lineno for n in ast.walk(cuerpo) if isinstance(n, ast.Call)
+                      and ast.unparse(n) == fila["navegacion"] and inicio is not None and n.lineno > inicio),
+                     default=None)
+        esperas = [n.lineno for n in ast.walk(cuerpo) if _llamada_a(n, "esperar_respuestas") and n.args
+                   and ast.unparse(n.args[0]) == "marca_nav"]
+        guardadas = [n.lineno for n in ast.walk(cuerpo) if _llamada_a(n, "guardar_ventana") and len(n.args) >= 3
+                     and isinstance(n.args[0], ast.Constant) and n.args[0].value == fila["marca"]
+                     and [ast.unparse(a) for a in n.args[1:3]] == ["marca_nav", "marca"]]
+        if (navega is None or not navega < linea_marca or not any(navega <= n < linea_marca for n in esperas)
+                or not any(linea_marca <= n < siguiente for n in guardadas)):
+            motivos.append(MOTIVO_MARCA_SPA)
+    host = {}
+    for f in cuerpo_host:
+        if isinstance(f, ast.FunctionDef):
+            if variante == "primero_ultimo":
+                host.setdefault(f.name, f)
+            else:
+                host[f.name] = f
+    oraculos = host.get("oraculos_ventana")
+    uso = oraculos is not None and "peticiones_abiertas" in host and "ventana_navegacion" in host
+    if uso:
+        veredictos = [ast.unparse(n) for n in ast.walk(oraculos) if isinstance(n, ast.Assign)
+                      and "veredicto_ventana" in ast.unparse(n.targets[0])]
+        llamadas = [n for n in ast.walk(modulo) if _llamada_a(n, "ventana_navegacion")]
+        dentro = {id(n) for n in ast.walk(oraculos)}
+        lineas = [n for n in ast.walk(oraculos) if _llamada_a(n, "negativo")]
+        uso = (veredictos == [VENTANA_SPA] and len(llamadas) == 1 and id(llamadas[0]) in dentro
+               and len(lineas) == 1 and len(lineas[0].args) >= 3
+               and ast.unparse(lineas[0].args[1]) == CONDICION_VENTANA_SPA
+               and CONTROL_VENTANA_SPA in [ast.unparse(n) for n in ast.walk(lineas[0].args[2])])
+    if uso and isinstance(inventario, tuple):
+        llamados = {n.args[0].value for n in ast.walk(modulo) if _llamada_a(n, "oraculos_ventana") and n.args
+                    and isinstance(n.args[0], ast.Constant)}
+        uso = all(f.get("script") in llamados for f in inventario
+                  if isinstance(f, dict) and f.get("navegacion") is not None)
+    if not uso:
+        motivos.append(MOTIVO_VENTANA_SPA)
+    return tuple(motivos)
+
+
+def control_indice_spa():
+    """Autoprueba del índice de _reglas_spa_marcas, sin el árbol real.
+    Control: la regla directa de antes del índice (_spa_directa) da los
+    oráculos literales en los 23 casos, y los de A y A', B y B', B' y B'' y B
+    y B'' son distintos entre sí; si no, el oráculo no describe los módulos de
+    prueba y la prueba no dice nada (SIN CONCLUSION). Sensibilidad: el
+    oráculo de su módulo distingue cada defecto de VARIANTES_SPA por
+    separado; si alguno no, la prueba no lo vería (SIN CONCLUSION). Prueba:
+    _reglas_spa_marcas con el índice real da los oráculos literales, con A y
+    A' y B y B' alternados en la misma ruta (es lo que detecta una caché con
+    la ruta como clave), los diez cambios de campo, el script ilegible, los no
+    analizables y el árbol sin verificar_spa.py; y el índice solo tiene sus
+    campos (S2(a)), tipos inmutables (S2(b)) y los nombres globales de su
+    lista (S2(c)). Si no, FALLA (es un defecto demostrado del código, no una
+    prueba sin valor). Devuelve True solo si todo PASA: si no, bateria() no da
+    por buenos los mutantes ni los casos de YAML."""
+    try:
+        modulos = _modulos_spa()
+        casos = [({SPA: modulos[nombre]}, esperado) for nombre, esperado in CASOS_SPA]
+        casos += [({SPA: c}, ESPERADO_SPA_SIN_LEER) for c in NO_ANALIZABLES_SPA]
+        casos.append(({}, ESPERADO_SPA_SIN_LEER))
+        # Control, con la regla directa (ast.parse propio, no el de la caché).
+        control = (all(_spa_directa(a) == e for a, e in casos)
+                   and ESPERADO_SPA_A != ESPERADO_SPA_A_PRIMA and ESPERADO_SPA_B != ESPERADO_SPA_B_PRIMA
+                   and ESPERADO_SPA_B_PRIMA != ESPERADO_SPA_B_DOBLE and ESPERADO_SPA_B != ESPERADO_SPA_B_DOBLE)
+        # Sensibilidad: cada variante por separado contra el oráculo de su
+        # módulo.
+        oraculos_base = {"A": ESPERADO_SPA_A, "B": ESPERADO_SPA_B}
+        sensible = all(_spa_directa({SPA: modulos[base]}, v) != oraculos_base[base] for v, base in VARIANTES_SPA)
+        # Prueba, con el índice real y en el orden de la lista.
+        resultados = []
+        for a, e in casos:
+            motivos = []
+            _reglas_spa_marcas(a, motivos)
+            resultados.append(tuple(motivos) == e)
+        # S2(a) y S2(b): los campos y los tipos del índice de los 16
+        # contenidos analizables, y los de la parte perezosa de los 8 B (los
+        # que tienen filas_ok).
+        for nombre, contenido in modulos.items():
+            indice = _indice_spa(contenido)
+            resultados.append(tuple(indice) == (("ilegible",) if nombre == "ILEGIBLE" else CAMPOS_SPA))
+            resultados.append(type(indice) is types.MappingProxyType and _tipos_spa(indice))
+            if nombre.startswith("B"):
+                navegaciones = _navegaciones_spa(contenido)
+                resultados.append(type(navegaciones) is tuple and _tipos_spa(navegaciones))
+        # S2(c): los nombres del código de las dos funciones del índice.
+        resultados += [_nombres_spa(_indice_spa), _nombres_spa(_navegaciones_spa),
+                       not set(GLOBALES_INDICE_SPA) & set(PROHIBIDOS_INDICE_SPA)]
+        prueba = all(resultados)
+    except Exception:  # noqa: BLE001
+        # Cualquier fallo de la propia autoprueba: SIN CONCLUSION, no un PASA.
+        control, sensible, prueba = False, False, False
+    p(("PASA  " if control else "SIN CONCLUSION ") + "control del indice de marcas de la spa: la regla directa da los "
+      "motivos literales de A, A', B, B', B'', de las diez variantes de campo, del script ilegible, de los no "
+      "analizables y sin verificar_spa.py")
+    p(("PASA  " if sensible else "SIN CONCLUSION ") + "sensibilidad del indice de marcas de la spa: el oraculo "
+      "distingue cada una de las siete variantes por separado")
+    if not (control and sensible):
+        p("SIN CONCLUSION indice de marcas de la spa: el control o la sensibilidad fallo")
+        return False
+    p(("PASA  " if prueba else "FALLA ") + "indice de marcas de la spa: _reglas_spa_marcas da los motivos literales, "
+      "A y A' y B y B' no se cruzan en la cache, los no analizables y la falta de verificar_spa.py dan lo de "
+      "siempre, y el indice solo tiene los campos, los tipos y los nombres de sus listas")
+    return prueba
+
+
 def guarda_publicada(arbol):
     """S2: lo que publica publicar_bateria de la copia de ejecutar_ci.py del
     árbol con el token sintético en la línea 1. El módulo se ejecuta solo
@@ -5604,8 +6812,27 @@ def bateria(arbol):
     control_fr = control_frontera(arbol)
     if not control_fr:
         mal = True
+    # El índice de ligaduras lo usa _valor_unico dentro de revisar(), por el
+    # que pasa cada mutante. No hay una lista de los mutantes que dependen de
+    # esas reglas (y sacarla del código sería derivar el oráculo de lo que se
+    # prueba), así que, si su autoprueba no pasa, ninguno se da por bueno, ni
+    # tampoco los casos de YAML, que también pasan por revisar().
+    control_lig = control_ligaduras()
+    if not control_lig:
+        mal = True
+    # Lo mismo con el índice de _reglas_medida (paso 2), que también se usa
+    # dentro de revisar() en cada mutante y en cada caso de YAML.
+    control_med = control_medida()
+    if not control_med:
+        mal = True
+    # Y con el índice de _reglas_spa_marcas (paso 3): también se usa dentro de
+    # revisar() en cada mutante y en cada caso de YAML.
+    control_spa = control_indice_spa()
+    if not control_spa:
+        mal = True
     for n, aplicar, esperado in MUTANTES:
-        if (not control or (n == 79 and not control_k6) or (n in MUTANTES_K5 and not control_k5)
+        if (not control or not control_lig or not control_med or not control_spa or (n == 79 and not control_k6)
+                or (n in MUTANTES_K5 and not control_k5)
                 or (n in MUTANTES_EJECUCION and not control_ej) or (n in MUTANTES_AUDITORIA and not control_aud)
                 or (n in MUTANTES_REGISTRO and not control_reg) or (n in MUTANTES_OVERRIDES and not control_ov)
                 or (n in MUTANTES_FRONTERA and not control_fr)):
@@ -5672,7 +6899,7 @@ def bateria(arbol):
             p(f"FALLA mutante {n}: no sale {esperado!r} (salen {motivos_m})")
             mal = True
     for nombre, aplicar in FUERA_DEL_SUBCONJUNTO:
-        if not control:
+        if not control or not control_lig or not control_med or not control_spa:
             p(f"SIN CONCLUSION yaml {nombre}: el control positivo fallo")
             continue
         copia = dict(arbol)
