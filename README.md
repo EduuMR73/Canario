@@ -191,12 +191,12 @@ El CI no se debilita para dejarlos pasar: `veredicto` sigue en rojo mientras hay
 
 | Job | Línea literal del log | Run | Causa | Arreglo previsto | Fecha límite |
 |---|---|---|---|---|---|
-| `escaneos` (caddy) | `FALLA e) caddy: CVE-2026-97044 golang.org/x/net v0.60.0 -> 0.64.0`, `FALLA e) caddy: CVE-2026-<id> stdlib v1.27.3 -> forma desconocida` con 97044, 97048, 97049 y 97053, y `FALLA e) caddy: CVE-2026-97050 stdlib v1.27.3 -> 1.27.5` | [51045291024](https://github.com/EduuMR73/Canario/actions/runs/51045291024) | [H] CVE de Go en la imagen de upstream de Caddy, que aparecieron en los runs del CI el 16/12/2026, salvo CVE-2026-97050, que apareció el 17/12/2026. El 22/12/2026 la última versión de Caddy era la 2.11.9, la que ya se usa: todavía no hay una imagen corregida. | Subir a la primera imagen de Caddy elegible con x/net 0.64.0 o posterior y un Go corregido. [Issue #3](https://github.com/EduuMR73/Canario/issues/3); la "forma desconocida" del filtro, en el [issue #5](https://github.com/EduuMR73/Canario/issues/5) | 27/12/2026 (revisión: depende de upstream) |
+| `escaneos` (caddy) | `FALLA e) caddy: CVE-2026-97044 golang.org/x/net v0.60.0 -> 0.64.0`, `FALLA e) caddy: CVE-2026-<id> stdlib v1.27.3 -> 1.26.12, 1.27.5` con 97044, 97048, 97049 y 97053, y `FALLA e) caddy: CVE-2026-97050 stdlib v1.27.3 -> 1.27.5` | [51045291024](https://github.com/EduuMR73/Canario/actions/runs/51045291024) | [H] CVE de Go en la imagen de upstream de Caddy, que aparecieron en los runs del CI el 16/12/2026, salvo CVE-2026-97050, que apareció el 17/12/2026. El 22/12/2026 la última versión de Caddy era la 2.11.9, la que ya se usa: todavía no hay una imagen corregida. | Subir a la primera imagen de Caddy elegible con x/net 0.64.0 o posterior y un Go corregido. [Issue #3](https://github.com/EduuMR73/Canario/issues/3) | 27/12/2026 (revisión: depende de upstream) |
 | `escaneos` (mailpit) | Las mismas que caddy, con `golang.org/x/net v0.62.0` y `stdlib v1.27.4` | [51045291024](https://github.com/EduuMR73/Canario/actions/runs/51045291024) | [H] Lo mismo que en caddy, en la imagen de upstream de Mailpit (solo desarrollo). La 1.35.1, del 13/12/2026, ya pide x/net 0.65.0 y cumple los 14 días el 27/12; falta comprobar con qué Go está compilada. | Subir a la 1.35.1 o posterior si su Go está corregido. [Issue #3](https://github.com/EduuMR73/Canario/issues/3) | 27/12/2026 |
 | `escaneos` (postgres, krb5) | `FALLA e) postgres: CVE-2026-137717 krb5-libs 1.22.3-r0 -> 1.22.4-r0` y la misma con CVE-2026-144713 | [51045291024](https://github.com/EduuMR73/Canario/actions/runs/51045291024) | [H] La imagen trae `krb5-libs` 1.22.3-r0. CVE-2026-137717 faltó en tres runs del 18/12/2026, como el [50305593292](https://github.com/EduuMR73/Canario/actions/runs/50305593292), y volvió a salir; probablemente cambió la base de Trivy, no la imagen. El log del CI no guarda la fecha de esa base ([modelo de amenazas](docs/threat-model.md), 6.17). PostgreSQL llega a krb5 antes de autenticar, para quien ya esté en la red `data` (modelo de amenazas, 8); está sin comprobar si estas dos CVE se pueden explotar aquí. | Bloque PD: `krb5-libs` 1.22.4-r0 o posterior, que cierra las dos. La que ofrece Alpine el 22/12/2026 es la 1.22.5-r0, del 19/12, que cumple los 14 días el 02/01/2027: antes, entra con la excepción de seguridad y su motivo, o la línea sigue en rojo. CVE-2026-144713, en el [issue #13](https://github.com/EduuMR73/Canario/issues/13) | 27/12/2026 |
 | `escaneos` (busybox) | `FALLA e) <imagen>: <paquete> instalada es exactamente 1.37.0-r32 (1.37.0-r35)` en caddy, postgres y mailpit, y `1.37.0-r31 (1.37.0-r34)` en redis, con busybox, busybox-binsh y ssl_client | [51045291024](https://github.com/EduuMR73/Canario/actions/runs/51045291024) | [H] La línea no nombra ninguna CVE, pero las revisiones nuevas son arreglos de seguridad de Alpine (CVE-2025-60876, CVE-2026-38753, CVE-2026-38754, CVE-2026-38755 y CVE-2026-124747). La imagen construida en el CI ya los instala; lo que se quedó atrás es la versión exacta que espera la batería. Una imagen construida antes del 17/12/2026 no los lleva todos. | Bloque PD: actualizar las versiones exactas. Las revisiones nuevas son del 17/12/2026 y cumplen los 14 días el 31/12 | 31/12/2026 |
 
-Las 29 líneas FALLA de la batería `escaneos` en el run 51045291024, copiadas literalmente del log. El lanzador del CI añade otras dos por el mismo fallo (`FALLA escaneos: codigo de salida 1` y `FALLA escaneos: la ultima linea no es RESULTADO GLOBAL: OK`): 31 en total. Las tres de "ninguna vulnerabilidad HIGH,CRITICAL" son el resumen de cada imagen y se cierran con sus CVE. Son las únicas admitidas, cada una hasta la fecha límite de su fila; pasada la fecha, se arregla o se vuelve a decidir por escrito. Cualquier otra línea, o un SIN CONCLUSION, se para y se estudia antes de fusionar.
+Las 29 líneas FALLA de la batería `escaneos`. 21 están copiadas literalmente del log del run 51045291024. Las otras 8, las de `stdlib` con dos versiones arregladas (`1.26.12, 1.27.5`), salían en ese run como `-> forma desconocida`: cambian porque la batería admite ahora la lista de versiones que da Trivy ([issue #5](https://github.com/EduuMR73/Canario/issues/5)), no porque haya cambiado la imagen. El lanzador del CI añade otras dos por el mismo fallo (`FALLA escaneos: codigo de salida 1` y `FALLA escaneos: la ultima linea no es RESULTADO GLOBAL: OK`): 31 en total. Las tres de "ninguna vulnerabilidad HIGH,CRITICAL" son el resumen de cada imagen y se cierran con sus CVE. Son las únicas admitidas, cada una hasta la fecha límite de su fila; pasada la fecha, se arregla o se vuelve a decidir por escrito. Cualquier otra línea, o un SIN CONCLUSION, se para y se estudia antes de fusionar.
 
 ```text
 FALLA e) caddy: busybox instalada es exactamente 1.37.0-r32 (1.37.0-r35)
@@ -213,21 +213,21 @@ FALLA e) mailpit: busybox-binsh instalada es exactamente 1.37.0-r32 (1.37.0-r35)
 FALLA e) mailpit: ssl_client instalada es exactamente 1.37.0-r32 (1.37.0-r35)
 FALLA e) caddy: ninguna vulnerabilidad HIGH,CRITICAL con arreglo sin declarar en el VEX
 FALLA e) caddy: CVE-2026-97044 golang.org/x/net v0.60.0 -> 0.64.0
-FALLA e) caddy: CVE-2026-97044 stdlib v1.27.3 -> forma desconocida
-FALLA e) caddy: CVE-2026-97048 stdlib v1.27.3 -> forma desconocida
-FALLA e) caddy: CVE-2026-97049 stdlib v1.27.3 -> forma desconocida
+FALLA e) caddy: CVE-2026-97044 stdlib v1.27.3 -> 1.26.12, 1.27.5
+FALLA e) caddy: CVE-2026-97048 stdlib v1.27.3 -> 1.26.12, 1.27.5
+FALLA e) caddy: CVE-2026-97049 stdlib v1.27.3 -> 1.26.12, 1.27.5
 FALLA e) caddy: CVE-2026-97050 stdlib v1.27.3 -> 1.27.5
-FALLA e) caddy: CVE-2026-97053 stdlib v1.27.3 -> forma desconocida
+FALLA e) caddy: CVE-2026-97053 stdlib v1.27.3 -> 1.26.12, 1.27.5
 FALLA e) postgres: ninguna vulnerabilidad HIGH,CRITICAL con arreglo sin declarar en el VEX
 FALLA e) postgres: CVE-2026-137717 krb5-libs 1.22.3-r0 -> 1.22.4-r0
 FALLA e) postgres: CVE-2026-144713 krb5-libs 1.22.3-r0 -> 1.22.4-r0
 FALLA e) mailpit: ninguna vulnerabilidad HIGH,CRITICAL con arreglo sin declarar en el VEX
 FALLA e) mailpit: CVE-2026-97044 golang.org/x/net v0.62.0 -> 0.64.0
-FALLA e) mailpit: CVE-2026-97044 stdlib v1.27.4 -> forma desconocida
-FALLA e) mailpit: CVE-2026-97048 stdlib v1.27.4 -> forma desconocida
-FALLA e) mailpit: CVE-2026-97049 stdlib v1.27.4 -> forma desconocida
+FALLA e) mailpit: CVE-2026-97044 stdlib v1.27.4 -> 1.26.12, 1.27.5
+FALLA e) mailpit: CVE-2026-97048 stdlib v1.27.4 -> 1.26.12, 1.27.5
+FALLA e) mailpit: CVE-2026-97049 stdlib v1.27.4 -> 1.26.12, 1.27.5
 FALLA e) mailpit: CVE-2026-97050 stdlib v1.27.4 -> 1.27.5
-FALLA e) mailpit: CVE-2026-97053 stdlib v1.27.4 -> forma desconocida
+FALLA e) mailpit: CVE-2026-97053 stdlib v1.27.4 -> 1.26.12, 1.27.5
 ```
 
 Respecto a la lista anterior (run 49750996562, del 16/12/2026) ya no salen las cuatro líneas de CVE-2026-97047 desde el 21/12/2026, sin que hayan cambiado las versiones de x/net ni de Go: no se da por arreglada, y si vuelve, se para y se estudia. Entran CVE-2026-97050 en caddy y mailpit, CVE-2026-137717 (ya conocida, fuera de la lista) y CVE-2026-144713, nueva el 22/12/2026. Las de busybox ya se conocían, pero no estaban en la lista. `npm_audit` volvió a verde con parse5 8.1.1 (issue #10).

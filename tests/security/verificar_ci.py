@@ -24,7 +24,7 @@ C7 + SBOM: las subidas de artefactos (upload-artifact por SHA, un junit por
 job en los 19 jobs de JOBS_JUNIT y el SBOM en escaneos, cada campo literal,
 ninguna en vigilancia.yml ni en control-token.yml y ninguna descarga) y las
 copias de DIR_SBOM y de IMAGENES más spa en ejecutar_ci.py.
-Después aplica 473 mutantes, cada
+Después aplica 477 mutantes, cada
 uno sobre una copia en memoria, y exige que salga
 su motivo literal entre los motivos (o entre los SIN CONCLUSION, en los
 mutantes de la firma y de los prefijos) (plan del CI, v3 §5.1 a v9, y oleada 1). Los de ejecución (MUTANTES_EJECUCION) se miden con
@@ -139,7 +139,12 @@ su sitio: ruff". 466 a 472, los de la ronda 2: 466 a 469, estáticos (overwrite
 e include-hidden-files en with, env en el paso de subida y otro name de
 paso); 470 a 472, de ejecución, la exención de la línea del filtro en el
 junit (por prefijo, cualquier SIN CONCLUSION o sin el filtro saltado). 473,
-de ejecución, el saneado sin el literal de metadata.component.name.
+de ejecución, el saneado sin el literal de metadata.component.name. 474 a
+477, los de la lista de versiones arregladas de e) (plan Q4 v2.1, §4),
+estáticos y de _reglas_c4, por la copia de FORMAS_C4 comparada por AST:
+PATRON_ARREGLADAS relajado (474), la arreglada con la forma de una sola versión
+(475), la instalada con la forma de la lista (476) y campo_cerrado con match
+en vez de fullmatch (477).
 Además, 6 casos de YAML fuera del subconjunto que se admite tienen que dar SIN
 CONCLUSION.
 
@@ -1257,7 +1262,7 @@ _CACHE_MEDIDA = {}
 # Paso 3 del plan verificar-ci-rapido v3.1: _reglas_spa_marcas hacía cuatro
 # ast.walk del módulo entero de verificar_spa.py y, en cada navegación, cuatro
 # recorridos de su función con ast.unparse de cada llamada, en cada revisar()
-# y en cada mutante, aunque solo 11 de los 473 tocan ese fichero. El índice de
+# y en cada mutante, aunque solo 11 de los 477 tocan ese fichero. El índice de
 # _indice_spa (y la parte de las navegaciones, _navegaciones_spa, que solo se
 # calcula con el inventario bien formado) se calcula una vez por contenido.
 # Clave, el contenido en bytes, como _CACHE_AST: nunca la ruta (no cambia
@@ -3204,12 +3209,32 @@ OPCIONES_APK_PROHIBIDAS = ("-X", "--repository", "--repositories-file", "--allow
 COMPOSE_PRODUCCION = "compose.produccion.yaml"
 REDIS_PRODUCCION_C4 = "  redis:\n    build: !reset null\n    image: canario-redis\n    pull_policy: never\n"
 # - copias literales de las formas cerradas de las líneas publicables de e),
-#   comparadas por AST (como las del filtro, mutante 270);
-NOMBRES_FORMAS_C4 = ("PATRON_ID_AVISO", "PATRON_PAQUETE", "PATRON_VERSION", "FORMA_DESCONOCIDA_E")
-FORMAS_C4 = ('PATRON_ID_AVISO = re.compile(r"CVE-[0-9]{4}-[0-9]{4,7}|GHSA(-[23456789cfghjmpqrvwx]{4}){3}")\n'
-             'PATRON_PAQUETE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+/-]{0,127}")\n'
-             'PATRON_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+~:_-]{0,63}")\n'
-             'FORMA_DESCONOCIDA_E = "forma desconocida"\n')
+#   comparadas por AST (como las del filtro, mutante 270), con las dos
+#   funciones que las aplican enteras: un patrón intacto no protege nada si la
+#   función usa otro o si solo mira el principio del campo;
+NOMBRES_FORMAS_C4 = ("PATRON_ID_AVISO", "PATRON_PAQUETE", "PATRON_VERSION", "PATRON_ARREGLADAS", "FORMA_DESCONOCIDA_E",
+                     "campo_cerrado", "linea_tupla")
+FORMAS_C4 = r'''PATRON_ID_AVISO = re.compile(r"CVE-[0-9]{4}-[0-9]{4,7}|GHSA(-[23456789cfghjmpqrvwx]{4}){3}")
+PATRON_PAQUETE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+/-]{0,127}")
+PATRON_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+~:_-]{0,63}")
+PATRON_ARREGLADAS = re.compile(r"v?[0-9][A-Za-z0-9.+~:_-]{0,63}(, v?[0-9][A-Za-z0-9.+~:_-]{0,63}){0,7}")
+FORMA_DESCONOCIDA_E = "forma desconocida"
+
+
+def campo_cerrado(patron, valor):
+    """El valor si casa entero con su forma cerrada; si no, FORMA_DESCONOCIDA_E.
+    Así solo llega al log publicado lo que tiene la forma esperada."""
+    return valor if isinstance(valor, str) and patron.fullmatch(valor) else FORMA_DESCONOCIDA_E
+
+
+def linea_tupla(nombre, tupla):
+    """El texto de la línea FALLA de una vulnerabilidad con arreglo sin
+    declarar: '<imagen>: <CVE o GHSA> <paquete> <instalada> -> <arreglada>',
+    cada campo por su forma cerrada. nombre es una de IMAGENES (literal)."""
+    aviso, paquete, instalada, arreglada = tupla
+    return (f"e) {nombre}: {campo_cerrado(PATRON_ID_AVISO, aviso)} {campo_cerrado(PATRON_PAQUETE, paquete)} "
+            f"{campo_cerrado(PATRON_VERSION, instalada)} -> {campo_cerrado(PATRON_ARREGLADAS, arreglada)}")
+'''
 # - los pares de control del comparador de e), copia literal, y que e) los usa;
 CONTROL_COMPARADOR_C4 = {
     "alpine": (("1.37.0-r31", "1.37.0-r32", "<"), ("1.37.0-r32", "1.37.0-r31", ">"),
@@ -5452,6 +5477,26 @@ MUTANTES = [
     (473, en_fichero(EJECUTAR_CI, '    if componentes[0].get("name") != NOMBRE_METADATA_SBOM.get(nombre):\n'
                                   '        return "metadata.component.name distinto del literal", 0, None\n', ""),
      "FALLA sbom: una ruta del anfitrion en metadata.component.name da SIN CONCLUSION y ningun fichero"),
+    # 474 a 477 (plan Q4 v2.1, §4), estáticos: la lista de versiones arregladas
+    # de e). Los mata la comparación por AST con la copia de FORMAS_C4. 474: la
+    # forma de la lista relajada, que publicaría cualquier texto.
+    (474, en_fichero(ESCANEOS, 'PATRON_ARREGLADAS = re.compile(r"v?[0-9][A-Za-z0-9.+~:_-]{0,63}'
+                               '(, v?[0-9][A-Za-z0-9.+~:_-]{0,63}){0,7}")',
+                     'PATRON_ARREGLADAS = re.compile(r".+")'),
+     "C4 forma cerrada de e) distinta de la copia: PATRON_ARREGLADAS"),
+    # 475: la arreglada con la forma de una sola versión (el defecto de antes).
+    (475, en_fichero(ESCANEOS, "{campo_cerrado(PATRON_ARREGLADAS, arreglada)}",
+                     "{campo_cerrado(PATRON_VERSION, arreglada)}"),
+     "C4 forma cerrada de e) distinta de la copia: linea_tupla"),
+    # 476: la instalada con la forma de la lista. El original lleva las llaves
+    # y la flecha porque la llamada sola sale también en la tabla exacta.
+    (476, en_fichero(ESCANEOS, "{campo_cerrado(PATRON_VERSION, instalada)} -> ",
+                     "{campo_cerrado(PATRON_ARREGLADAS, instalada)} -> "),
+     "C4 forma cerrada de e) distinta de la copia: linea_tupla"),
+    # 477: match en vez de fullmatch, con lo que bastaría un principio válido
+    # para publicar el campo entero.
+    (477, en_fichero(ESCANEOS, "patron.fullmatch(valor)", "patron.match(valor)"),
+     "C4 forma cerrada de e) distinta de la copia: campo_cerrado"),
 ]
 # Los mutantes cuyo motivo esperado sale como SIN CONCLUSION, no como motivo.
 MUTANTES_SIN_CONCLUSION = {93, 264, 265}
@@ -6780,8 +6825,8 @@ def bateria(arbol):
         for motivo in sin_conclusion:
             p(f"SIN CONCLUSION control: {motivo}")
     numeros = [n for n, _, _ in MUTANTES]
-    if numeros != list(range(1, 474)):
-        p(f"FALLA la lista de mutantes no es 1-473: {numeros}")
+    if numeros != list(range(1, 478)):
+        p(f"FALLA la lista de mutantes no es 1-477: {numeros}")
         mal = True
     control_k5 = control_k5_estatico(arbol) and control_k5_ejecucion(arbol)
     if not control_k5:
