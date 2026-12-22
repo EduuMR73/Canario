@@ -39,7 +39,10 @@ Qué prueba:
      (INSTALADAS_BASE); redis con USER 999:1000 (el usuario redis de su
      /etc/passwd) y mailpit con USER 10003:10003 (sin cuenta en /etc/passwd);
      cada vulnerabilidad con arreglo sin declarar, en su propia línea FALLA
-     publicable, con cada campo validado por una forma cerrada;
+     publicable, con cada campo validado por una forma cerrada (la versión
+     arreglada puede ser una lista de una a ocho, como la da Trivy); control:
+     la línea con listas válidas y no válidas y oráculos literales, y si
+     falla, el detalle por CVE no se publica (SIN CONCLUSION);
      que Trivy informa para cada imagen la familia y la versión del sistema
      operativo de una tabla literal y que esa versión tiene soporte (EOSL);
      el control de "ninguna HIGH o CRITICAL con arreglo sin declarar" de cada
@@ -819,11 +822,19 @@ ORDEN_COMPARADOR = {
 # por vulnerabilidad con arreglo sin declarar, y la versión instalada en la
 # tabla exacta): lo que no casa sale como FORMA_DESCONOCIDA_E, como los
 # códigos de ruff en ejecutar_ci.py. Así ninguna cadena libre de Trivy o de la
-# imagen llega al log publicado. verificar_ci.py guarda copias literales y las
-# compara por AST.
+# imagen llega al log publicado. verificar_ci.py guarda copias literales de
+# estas formas, de campo_cerrado y de linea_tupla, y las compara por AST.
 PATRON_ID_AVISO = re.compile(r"CVE-[0-9]{4}-[0-9]{4,7}|GHSA(-[23456789cfghjmpqrvwx]{4}){3}")
 PATRON_PAQUETE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+/-]{0,127}")
 PATRON_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+~:_-]{0,63}")
+# La versión arreglada tiene su propia forma: Trivy une con ", " las de cada
+# rama con arreglo ("1.26.12, 1.27.5" en stdlib de Go), y con la forma de una
+# sola versión se perdía el dato. De una a ocho (el máximo visto en una salida
+# real es cinco), separadas exactamente por coma y un espacio, y cada una
+# empieza por cifra, con v opcional, para que una palabra suelta no llegue al
+# log público. La versión instalada sigue con PATRON_VERSION: es una sola, y
+# ahí una lista no tiene sentido.
+PATRON_ARREGLADAS = re.compile(r"v?[0-9][A-Za-z0-9.+~:_-]{0,63}(, v?[0-9][A-Za-z0-9.+~:_-]{0,63}){0,7}")
 FORMA_DESCONOCIDA_E = "forma desconocida"
 
 TEMPORAL = None
@@ -1886,6 +1897,7 @@ def seccion_e():
     # vulnerabilidad del sistema con arreglo" signifique algo en cada imagen.
     controles_so = controles_sistema()
     control_soporte = control_eosl()
+    control_forma = control_linea_tupla()
 
     # VEX: forma y vigencia de cada declaración.
     documento = json_de(VEX)
@@ -2001,9 +2013,15 @@ def seccion_e():
         # cerrada (linea_tupla): el log publicado dice qué falla sin dejar
         # pasar texto libre de Trivy. Solo con el control cumplido, como el
         # negativo. Riesgo declarado (T1592, marginal): son datos públicos.
+        # Si falla el control de la forma (control_linea_tupla), no se sabe qué
+        # dejaría pasar linea_tupla: no se llama y sale SIN CONCLUSION. La FALLA
+        # del negativo de arriba no depende de ese control y se sigue viendo.
         if control_grave:
-            for tupla in con_arreglo:
-                pasa(False, linea_tupla(nombre, tupla))
+            if con_arreglo and not control_forma:
+                sinc(f"e) {nombre}: detalle por CVE sin publicar, fallo el control de la forma")
+            else:
+                for tupla in con_arreglo:
+                    pasa(False, linea_tupla(nombre, tupla))
         negativo(f"e) {nombre}: ningun secreto en la imagen", not secretos_img, control_secreto, str(secretos_img))
         p(f"   {nombre} ({so.get('Family', '?')} {so.get('Name', '')}): sin arreglo publicado {len(sin_arreglo)}"
           + (f" -> {sorted({c for c, _, _ in sin_arreglo})}" if sin_arreglo else ""))
@@ -2171,7 +2189,41 @@ def linea_tupla(nombre, tupla):
     cada campo por su forma cerrada. nombre es una de IMAGENES (literal)."""
     aviso, paquete, instalada, arreglada = tupla
     return (f"e) {nombre}: {campo_cerrado(PATRON_ID_AVISO, aviso)} {campo_cerrado(PATRON_PAQUETE, paquete)} "
-            f"{campo_cerrado(PATRON_VERSION, instalada)} -> {campo_cerrado(PATRON_VERSION, arreglada)}")
+            f"{campo_cerrado(PATRON_VERSION, instalada)} -> {campo_cerrado(PATRON_ARREGLADAS, arreglada)}")
+
+
+def control_linea_tupla():
+    """Control de la línea publicable de cada CVE: linea_tupla, la real, con
+    tuplas sintéticas y oráculos escritos a mano. Las listas de versiones
+    arregladas que da Trivy salen enteras, y lo que no tiene esa forma no llega
+    al log. Publica una sola línea y devuelve si se cumple; si no, e) no publica
+    el detalle por CVE."""
+    # Las dos primeras y la de cinco versiones son muestras reales de Trivy; la
+    # de ocho es el límite de la forma.
+    casos = [
+        (("CVE-2026-97044", "stdlib", "v1.27.3", "1.26.12, 1.27.5"),
+         "e) caddy: CVE-2026-97044 stdlib v1.27.3 -> 1.26.12, 1.27.5"),
+        (("CVE-2026-97050", "stdlib", "v1.27.3", "1.27.5"),
+         "e) caddy: CVE-2026-97050 stdlib v1.27.3 -> 1.27.5"),
+        (("CVE-2026-140097", "vite", "8.3.4", "8.3.7, 8.2.5, 8.1.7, 7.3.8, 6.4.6"),
+         "e) caddy: CVE-2026-140097 vite 8.3.4 -> 8.3.7, 8.2.5, 8.1.7, 7.3.8, 6.4.6"),
+        (("CVE-2026-97044", "stdlib", "v1.27.3", "1.1.1, 1.2.2, 1.3.3, 1.4.4, 1.5.5, 1.6.6, 1.7.7, 1.8.8"),
+         "e) caddy: CVE-2026-97044 stdlib v1.27.3 -> 1.1.1, 1.2.2, 1.3.3, 1.4.4, 1.5.5, 1.6.6, 1.7.7, 1.8.8"),
+        # La instalada es una sola versión: una lista ahí no se publica.
+        (("CVE-2026-97044", "stdlib", "v1.27.3, v1.27.4", "1.27.5"),
+         "e) caddy: CVE-2026-97044 stdlib forma desconocida -> 1.27.5"),
+    ]
+    # Coma final, sin espacio, dos espacios, salto de línea al final, una palabra
+    # detrás de una versión, una palabra sola y nueve versiones. La cadena vacía
+    # y None son solo defensa: graves_con_arreglo no los da.
+    no_validas = ("1.26.12, ", "1.26.12,1.27.5", "1.26.12,  1.27.5", "1.26.12, 1.27.5\n", "1.26.12, texto", "texto",
+                  "1.1.1, 1.2.2, 1.3.3, 1.4.4, 1.5.5, 1.6.6, 1.7.7, 1.8.8, 1.9.9", "", None)
+    casos += [(("CVE-2026-97044", "stdlib", "v1.27.3", arreglada),
+               "e) caddy: CVE-2026-97044 stdlib v1.27.3 -> forma desconocida") for arreglada in no_validas]
+    cumplido = all(linea_tupla("caddy", tupla) == esperada for tupla, esperada in casos)
+    pasa(cumplido, "e) control: la linea de cada CVE publica enteras las listas de versiones arregladas "
+                   "y nada con otra forma")
+    return cumplido
 
 
 def bloques_bd(texto):
