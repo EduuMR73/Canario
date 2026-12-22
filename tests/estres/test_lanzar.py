@@ -7875,5 +7875,408 @@ class OrigenGitAlArrancar(unittest.TestCase):
         self.assertTrue(L.PATRON_HEAD.fullmatch(head), head)
 
 
+class GuardaDeL3(GuardaSinProcesos, unittest.TestCase):
+    """F3: la banda de guarda de L3 y sus controles C1 a C5, con la frontera
+    F0 = 1800000000 (múltiplo de 60). El CSV sintético es una L3 correcta: 300/s
+    durante 300 s desde F0, 200 IPs en reparto circular, sin envíos a 1000 ms o
+    menos de una frontera, 5 ms por petición y, en cada par IP-ventana, 60 veces
+    404 y el resto 429. Los límites de la guarda van escritos aquí (1000 y
+    59000), no salen de lanzar.py."""
+
+    F0 = 1800000000
+    F0_MS = 1800000000000
+    IPS = [f"198.18.0.{i + 1}" for i in range(200)]
+    LINEA_ALCANCE = "   L3 con guarda no acredita el limitador en [F - 1 s, F + 1 s]"
+    FASES = [{"nombre": "carga", "desde_s": 0, "hasta_s": 300}]
+    # Con las 87 peticiones de este par en 404, el oráculo da FALLA.
+    PAR_ROTO = ("198.18.0.1", 30000001)
+    MOTIVO_ROTO = ("1 pares IP-ventana con mas de 60 aceptadas no ambiguas "
+                   "(ejemplo (('198.18.0.1', 30000001), 87))")
+    MOTIVO_C1 = "guarda C1: 1 inicios a 0.95 s o menos de una frontera de minuto"
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        lineas, vistas = [CABECERA_L3B], collections.Counter()
+        for i in range(90000):
+            decision = cls.F0_MS + i * 10 // 3
+            resto = decision % 60000
+            if resto <= 1000 or resto >= 59000:
+                lineas.append(f"omitida_guarda_ms,{decision},{decision}.000000,,,,seguimiento,,seguimiento_ips,,,")
+                continue
+            ip = cls.IPS[i % 200]
+            par = (ip, decision // 60000)
+            vistas[par] += 1
+            estado = 404 if vistas[par] <= 60 else 429
+            lineas.append(f"http_req_duration,{decision + 5},5.000000,1{estado},false,POST,seguimiento,HTTP/1.1,"
+                          f"seguimiento_ips,{estado},ip={ip}&ruta=seguimiento&fase=carga,")
+            if estado == 429:
+                lineas.append(f"retry_after_s,{decision + 5},30.000000,,,,seguimiento,,seguimiento_ips,,ip={ip},")
+        for s in range(300):
+            lineas.append(f"http_req_duration,{cls.F0_MS + s * 1000 + 5},5.000000,1405,false,POST,sonda_salud,HTTP/1.1,"
+                          "sonda_salud,405,ruta=sonda_salud&fase=carga,")
+        cls.texto_csv = "\n".join(lineas) + "\n"
+        with tempfile.TemporaryDirectory() as d:
+            ruta = pathlib.Path(d) / "k6.csv"
+            ruta.write_text(cls.texto_csv, encoding="utf-8", newline="")
+            cls.base = L.leer_csv_fases(ruta)
+
+    # --- montaje --------------------------------------------------------------
+    def fila(self, inicio, dur=5.0, estado=404, ip="198.18.0.1"):
+        return {"inicio": inicio, "fin": inicio + dur / 1000, "dur": dur, "estado": estado, "nombre": "seguimiento",
+                "escenario": "seguimiento_ips", "proto": "HTTP/1.1", "error_code": "1404", "ip": ip, "fase": "carga",
+                "etapa": None}
+
+    def datos(self, roto=False, c1=False):
+        """La L3 correcta; roto: el limitador no corta en PAR_ROTO; c1: una
+        petición de más (503, no toca al oráculo) a 0,5 s de una frontera."""
+        filas = self.base["filas"]
+        if roto:
+            filas = [{**f, "estado": 404} if (f["ip"], f["inicio"] // 60) == self.PAR_ROTO else f for f in filas]
+        if c1:
+            filas = [*filas, self.fila(self.F0 + 60.5, estado=503)]
+        return {**self.base, "filas": filas}
+
+    def analizar(self, datos=None, modo="l3", rep=1, parches=()):
+        """analizar_repeticion_fases con el CSV sintético (datos None) o con
+        datos ya leídos. Devuelve (dict de la repetición, líneas impresas)."""
+        lineas = []
+        ej = types.SimpleNamespace(eventos=types.SimpleNamespace(copia=lambda: []), mantenimientos=[], reinicios={},
+                                   d2=True)
+        k6 = {"registro": "T0_MS=1800000000000", "codigo": 0, "oom": False, "sin_conclusion": [], "desfase": 0.0,
+              "motivo_desfase": None, "inicio_vm": self.F0 - 10.0, "fin_vm": self.F0 + 310.0, "k6_id": ID_K6}
+        vigilancia = {"fallos": [], "muertes": [], "reinicios": 0, "etiquetados": {}, "eventos": []}
+        with tempfile.TemporaryDirectory() as d, contextlib.ExitStack() as pila:
+            salida = pathlib.Path(d)
+            (salida / "k6.csv").write_text(self.texto_csv if datos is None else "", encoding="utf-8", newline="")
+            pila.enter_context(mock.patch.object(L, "p", lineas.append))
+            pila.enter_context(mock.patch.object(L, "evaluar_vigilancia", lambda *a: vigilancia))
+            pila.enter_context(mock.patch.object(L, "cpu_en_ventana",
+                                                 lambda *a: {"k6": {"media": 10.0, "maxima": 20.0}}))
+            if datos is not None:
+                pila.enter_context(mock.patch.object(L, "leer_csv_fases", lambda ruta: datos))
+            for parche in parches:
+                pila.enter_context(parche)
+            res = L.analizar_repeticion_fases(ej, modo, rep, salida, salida, k6, self.FASES, self.F0, [],
+                                              salida / "stats_pila.txt", [], self.F0 - 60.0, [], True, self.F0 + 400.0,
+                                              {"carga": self.IPS})
+        return res, lineas
+
+    def agregar(self, repeticiones):
+        lineas = []
+        with mock.patch.object(L, "p", lineas.append):
+            finales = L.agregar_fases("l3", repeticiones, 3)
+        return finales["l3"], lineas
+
+    def pares_base(self):
+        return {(ip, w): {"peticiones": [(w * 60 + 2.0, 404, False)] * 60 + [(w * 60 + 40.0, 429, False)] * 27}
+                for ip in self.IPS for w in range(30000000, 30000005)}
+
+    def incumplidos(self, propias=None, omitidas=None, descartadas=0, pares=None):
+        """Los controles (C1 a C5) que incumple la L3 correcta con un solo dato
+        cambiado; con ninguno cambiado tiene que ser []."""
+        if propias is None:
+            propias = [f for f in self.base["filas"] if f["escenario"] == "seguimiento_ips"]
+        motivos, _ = L.controles_guarda_l3(propias, self.base["omitidas"] if omitidas is None else omitidas,
+                                           descartadas, self.pares_base() if pares is None else pares, self.F0)
+        return [m.split(":")[0].removeprefix("guarda ") for m in motivos]
+
+    def exigir_control(self):
+        if self.incumplidos() != []:
+            self.fail(f"SIN CONCLUSION: la L3 correcta incumple {self.incumplidos()}")
+
+    # --- control positivo -----------------------------------------------------
+    def test_control_positivo_una_l3_correcta_pasa_c1_a_c5(self):
+        res, lineas = self.analizar()
+        self.assertEqual(res["comun"], [])
+        self.assertEqual(res["partes"]["l3"]["validez"], [])
+        self.assertEqual(res["veredictos"]["l3"], ("PASA", []))
+        self.assertIn("   controles de la guarda (C1 a C5): PASA []", lineas)
+        # 5 fronteras con 301 llegadas en [F, F + 1000] y 300 en [F - 1000, F - 1].
+        self.assertEqual(len(self.base["omitidas"]), 3005)
+        self.assertEqual(self.base["ilegibles"], 0)
+        self.assertIn("   informacion (guarda): 0 inicios a mas de 0.95 s y hasta 1.0 s de una frontera; 3005 "
+                      "omisiones (se esperan unas 3000)", lineas)
+        self.assertTrue(any("sobre 300/s programados (la guarda omitio 3005 llegadas)" in x for x in lineas), lineas)
+        self.assertFalse(any("ofrecidos" in x or "ATENCION" in x for x in lineas))
+        self.assertIn(self.LINEA_ALCANCE, lineas)
+        self.exigir_control()
+
+    # --- 1, 2 y 15: constantes, escenarios y l3.js -----------------------------
+    def test_1_la_constante_y_los_vectores_de_l3_js(self):
+        self.assertEqual(L.GUARDA_L3_S, 1.0)
+        js = (DIR_ESTRES / "l3.js").read_text(encoding="utf-8")
+        self.assertIn("const GUARDA_S = 1.0;", js)
+        for vector in ("[1799999999000, true]", "[1799999999001, true]", "[1800000000000, true]",
+                       "[1800000000999, true]", "[1800000001000, true]", "[1799999998999, false]",
+                       "[1800000001001, false]", "[1800000030000, false]"):
+            self.assertIn(vector, js)
+        self.assertIn("console.error('CONTROL_GUARDA');", js)
+        self.assertIn("exec.test.abort(`CONTROL_GUARDA", js)
+        # El control compara de verdad y la métrica se llama como la lee lanzar.py.
+        self.assertIn("if (enGuarda(ms) !== omite) {", js)
+        self.assertIn("new Trend('omitida_guarda_ms')", js)
+
+    def test_2_solo_seguimiento_ips_de_l3_lleva_la_guarda(self):
+        tasas = L.tasas_de(0.0196)
+        l6 = L.plan_ips("l6", 1)[1]
+        l3 = L.escenarios_l3(L.plan_ips("l3", 1)[1])
+        # Control: en L3 la lleva seguimiento_ips, y solo él (la sonda no).
+        self.assertEqual([(e["nombre"], e.get("guarda_frontera")) for e in l3],
+                         [("seguimiento_ips", True), ("sonda_salud", None)])
+        for nombre, escenarios in (("l3b", L.escenarios_l3b(tasas, L.plan_ips("l3b", 1, 3402)[1])),
+                                   ("l6 fase 1", L.escenarios_l6_fase1(l6)),
+                                   ("l6 fase 2", L.escenarios_l6_fase2(l6, 300)),
+                                   ("l7", L.escenarios_l7(tasas, L.plan_ips("l7", 1)[1]))):
+            with self.subTest(nombre):
+                self.assertTrue(escenarios)
+                self.assertEqual([e["nombre"] for e in escenarios if "guarda_frontera" in e], [])
+        # El campo llega a ejecucion.json como booleano.
+        ej = types.SimpleNamespace(id_a=None, id_b=None, contrasena="Estres-x", texto_humo="Humo")
+        texto, _ = L.preparar_datos_k6(ej, "l3", l3, [], self.FASES, 0)
+        self.assertIs(json.loads(texto)["escenarios"][0]["guarda_frontera"], True)
+
+    def test_15_l3_js_lee_el_reloj_una_vez_para_decidir_y_anotar(self):
+        js = (DIR_ESTRES / "l3.js").read_text(encoding="utf-8")
+        inicio = js.index("export function seguimiento_ip(")
+        cuerpo = js[inicio:js.index("\n}\n", inicio)]
+        self.assertEqual(cuerpo.count("Date.now()"), 1)
+        self.assertIn("const ahora = Date.now();", cuerpo)
+        # Solo decide si el escenario lleva el campo, y omite dentro de la banda, no fuera.
+        self.assertIn("if (guardaFrontera[exec.scenario.name]) {", cuerpo)
+        self.assertIn("if (enGuarda(ahora)) {", cuerpo)
+        self.assertIn("omitidaGuarda.add(ahora", cuerpo)
+        # La omisión sale antes de enviar.
+        self.assertLess(cuerpo.index("return;"), cuerpo.index("enviar("))
+
+    # --- 3 a 7 y 14: los controles ----------------------------------------------
+    def test_3_c1_inicios_en_la_banda_interior(self):
+        self.exigir_control()
+        base = [f for f in self.base["filas"] if f["escenario"] == "seguimiento_ips"]
+        frontera = 1800000060
+        for desfase, esperado in ((0.96, []), (-0.96, []), (0.95, ["C1"]), (-0.95, ["C1"]), (0.94, ["C1"]),
+                                  (-0.94, ["C1"]), (0.0, ["C1"])):
+            with self.subTest(desfase=desfase):
+                self.assertEqual(self.incumplidos(propias=[*base, self.fila(frontera + desfase)]), esperado)
+
+    def test_4_c2_omisiones_fuera_de_la_banda(self):
+        self.exigir_control()
+        for decision, esperado in ((1800000061000, []), (1800000059000, []), (1800000061001, ["C2"]),
+                                   (1800000058999, ["C2"])):
+            with self.subTest(decision=decision):
+                self.assertEqual(self.incumplidos(omitidas=[*self.base["omitidas"], decision]), esperado)
+
+    def test_5_c3_omisiones_por_lado_y_por_frontera(self):
+        # 250 a cada lado de las 4 fronteras interiores; el recuento (C4) se cuadra con descartadas.
+        def omitidas(antes=250, despues=250, frontera_corta=None):
+            todas = []
+            for k in (1, 2, 3, 4):
+                f_ms = 1800000000000 + 60000 * k
+                a, d = (antes, despues) if frontera_corta in (None, k) else (250, 250)
+                todas += [f_ms - 1 - i for i in range(a)] + [f_ms + i for i in range(d)]
+            return todas
+
+        def c3(lista):
+            return "C3" in self.incumplidos(omitidas=lista)
+        if c3(omitidas()):
+            self.fail("SIN CONCLUSION: 250 omisiones por lado incumplen C3")
+        for k in (1, 2, 3, 4):
+            self.assertTrue(c3(omitidas(antes=249, frontera_corta=k)), k)
+            self.assertTrue(c3(omitidas(despues=249, frontera_corta=k)), k)
+        # Solo a la derecha, 3000 en total: el total no basta.
+        derecha = omitidas(antes=0, despues=750)
+        self.assertEqual(len(derecha), 3000)
+        self.assertTrue(c3(derecha))
+        # Los bordes: F - 1000 cuenta antes y F + 1000 después; F cuenta después.
+        bordes = [f + d for f in (1800000060000, 1800000120000, 1800000180000, 1800000240000)
+                  for d in [-1000] * 250 + [0] * 125 + [1000] * 125]
+        self.assertFalse(c3(bordes))
+
+    def test_6_c4_recuento_de_llegadas(self):
+        self.exigir_control()
+        propias = [f for f in self.base["filas"] if f["escenario"] == "seguimiento_ips"]
+        self.assertEqual(len(propias) + len(self.base["omitidas"]), 90000)
+        self.assertEqual(self.incumplidos(propias=propias[:-1]), ["C4"])     # 89999
+        self.assertEqual(self.incumplidos(descartadas=1), [])                # 90001
+        self.assertEqual(self.incumplidos(descartadas=2), ["C4"])            # 90002
+        # Una fila de estado 0 y una de 503 cuentan como lanzadas.
+        for estado in (0, 503):
+            self.assertEqual(self.incumplidos(propias=[*propias[:-1], {**propias[-1], "estado": estado}]), [])
+
+    def test_6_c4_los_descartes_salen_del_csv(self):
+        descartes = {"seguimiento_ips": [1800000010.0, 1800000011.0], "sonda_salud": [1800000010.0]}
+        res, _ = self.analizar({**self.base, "descartes": descartes})
+        self.assertEqual([f["motivo"] for f in res["partes"]["l3"]["validez"]],
+                         [("guarda C4: 86995 lanzadas + 3005 omitidas + 2 descartadas = 90002, se esperaban 90000 o "
+                           "90001")])
+
+    def test_7_c5_pares_con_respuestas_suficientes(self):
+        # Control: 60 x 404 y 27 x 429 en los 1000 pares.
+        self.exigir_control()
+        self.assertEqual(len(self.pares_base()), 1000)
+        pares = self.pares_base()
+        del pares[("198.18.0.7", 30000002)]
+        self.assertEqual(self.incumplidos(pares=pares), ["C5"])
+        # Un par sin peticiones (el que abre una ambigua en la ventana siguiente) no cuenta.
+        pares[("198.18.0.7", 30000002)] = {"peticiones": []}
+        self.assertEqual(self.incumplidos(pares=pares), ["C5"])
+        de_mas = {**self.pares_base(), ("198.18.0.7", 30000005): {"peticiones": []}}
+        self.assertEqual(self.incumplidos(pares=de_mas), [])
+        # Son exactamente 1000: con uno de más, también falla.
+        de_mas[("198.18.0.7", 30000005)] = {"peticiones": [(1800000302.0, 404, False)] * 61}
+        self.assertEqual(self.incumplidos(pares=de_mas), ["C5"])
+        pares = self.pares_base()
+        pares[("198.18.0.7", 30000002)] = {"peticiones": [(1800000122.0, 404, False)] * 60}
+        self.assertEqual(self.incumplidos(pares=pares), ["C5"])
+        # Los 503 no cuentan como respuestas: no prueban que el limitador contara.
+        pares[("198.18.0.7", 30000002)]["peticiones"] += [(1800000162.0, 503, False)] * 27
+        self.assertEqual(self.incumplidos(pares=pares), ["C5"])
+
+    def test_14_c5_no_cuenta_las_ambiguas(self):
+        self.exigir_control()
+        for ambigua, esperado in ((False, []), (True, ["C5"])):
+            with self.subTest(ambigua=ambigua):
+                pares = self.pares_base()
+                pares[("198.18.0.7", 30000002)] = {"peticiones": [(1800000122.0, 404, False)] * 60
+                                                   + [(1800000178.0, 429, ambigua)]}
+                self.assertEqual(self.incumplidos(pares=pares), esperado)
+
+    # --- 8 y 9: precedencia (E5) y la línea ATENCION ------------------------------
+    def test_8_el_limitador_roto_con_la_guarda_correcta_es_falla(self):
+        res, lineas = self.analizar(self.datos(roto=True))
+        self.assertEqual(res["partes"]["l3"]["validez"], [])
+        self.assertEqual(res["veredictos"]["l3"], ("FALLA", []))
+        self.assertEqual(res["partes"]["l3"]["detalle"]["texto"], self.MOTIVO_ROTO)
+        self.assertFalse(any("ATENCION" in x for x in lineas))
+        self.assertIn(self.LINEA_ALCANCE, lineas)
+
+    def test_9_la_validez_gana_a_la_falla_y_la_linea_atencion_la_dice(self):
+        res, lineas = self.analizar(self.datos(roto=True, c1=True))
+        self.assertEqual(res["partes"]["l3"]["resultado"], "FALLA")
+        self.assertEqual(res["veredictos"]["l3"], ("SIN CONCLUSION", [self.MOTIVO_C1]))
+        self.assertEqual([x for x in lineas if "ATENCION" in x],
+                         ["   ATENCION: el oraculo de L3 dio FALLA en la repeticion 1 y queda en SIN CONCLUSION por "
+                          + "validez: " + self.MOTIVO_ROTO + "; validez: " + self.MOTIVO_C1])
+        # Control: con C1 incumplido y el oráculo en PASA no hay nada que avisar.
+        res, lineas = self.analizar(self.datos(c1=True))
+        self.assertEqual(res["partes"]["l3"]["resultado"], "PASA")
+        self.assertEqual(res["veredictos"]["l3"], ("SIN CONCLUSION", [self.MOTIVO_C1]))
+        self.assertFalse(any("ATENCION" in x for x in lineas))
+
+    def test_9_la_linea_atencion_en_el_veredicto_final(self):
+        c1 = self.analizar(self.datos(c1=True), rep=1)[0]
+        sana_1, sana_2 = self.analizar(self.base, rep=1)[0], self.analizar(self.base, rep=2)[0]
+        rota_3 = self.analizar(self.datos(roto=True), rep=3)[0]
+        # Control: con las tres válidas, la FALLA de la 3 es el final y no hay línea.
+        final, lineas = self.agregar([sana_1, sana_2, rota_3])
+        self.assertEqual(final, ("FALLA", []))
+        self.assertFalse(any("ATENCION" in x for x in lineas))
+        self.assertIn(self.LINEA_ALCANCE, lineas)
+        # La validez de la 1 deja el final sin concluir; la línea nombra la 3.
+        final, lineas = self.agregar([c1, sana_2, rota_3])
+        self.assertEqual(final, ("SIN CONCLUSION", [self.MOTIVO_C1]))
+        self.assertEqual([x for x in lineas if "ATENCION" in x],
+                         ["   ATENCION: el oraculo de L3 dio FALLA en la repeticion 3 y queda en SIN CONCLUSION por "
+                          + "validez: " + self.MOTIVO_ROTO + "; validez: " + self.MOTIVO_C1])
+        self.assertIn(self.LINEA_ALCANCE, lineas)
+
+    # --- 10 a 13: lectura, alineación, PARADA y guarda fuera de L3 -------------------
+    def test_10_leer_csv_fases_lee_las_omisiones(self):
+        def leer(valor):
+            fila = f"omitida_guarda_ms,1799999999000,{valor},,,,seguimiento,,seguimiento_ips,,,"
+            with tempfile.TemporaryDirectory() as d:
+                ruta = pathlib.Path(d) / "k6.csv"
+                ruta.write_text(CABECERA_L3B + "\n" + fila + "\n", encoding="utf-8", newline="")
+                return L.leer_csv_fases(ruta)
+        datos = leer("1799999999000.000000")
+        self.assertEqual((datos["omitidas"], datos["ilegibles"]), ([1799999999000], 0))
+        self.assertIs(type(datos["omitidas"][0]), int)
+        for valor in ("x", "", "1799999999000.500000"):
+            with self.subTest(valor=valor):
+                datos = leer(valor)
+                self.assertEqual((datos["omitidas"], datos["ilegibles"]), ([], 1))
+                self.assertEqual(datos["motivos_ilegibles"], {"omitida_guarda_ms: campo que no se puede convertir": 1})
+
+    def test_11_la_alineacion_de_l3_usa_la_primera_decision(self):
+        def alineacion(desde_ms):
+            """La L3 correcta sin las decisiones anteriores a F0 + desde_ms."""
+            filas = [f for f in self.base["filas"] if f["inicio"] > self.F0 + desde_ms / 1000 - 0.0005]
+            omitidas = [x for x in self.base["omitidas"] if x >= self.F0_MS + desde_ms]
+            res, lineas = self.analizar({**self.base, "filas": filas, "omitidas": omitidas})
+            return ([x for x in lineas if "alineacion con la frontera" in x],
+                    [f["motivo"] for f in res["partes"]["l3"]["validez"] if f["motivo"].startswith("alineacion")])
+        # El primer envío llega a 1,00 s: el desfase tiene que ser el de la omisión.
+        primer_envio = min(f["inicio"] for f in self.base["filas"] if f["escenario"] == "seguimiento_ips")
+        self.assertAlmostEqual(primer_envio, 1800000001.003, places=5)
+        lineas, motivos = alineacion(10)
+        self.assertEqual(lineas, ["   alineacion con la frontera: la carga empieza 0.01 s despues de lo programado"])
+        self.assertEqual(motivos, [])
+        self.assertEqual(alineacion(3500)[1], [("alineacion con la frontera: la carga empieza 3.50 s respecto a lo "
+                                                "programado (debe estar entre 0 y 3.0 s)")])
+
+    def test_11_l3b_se_alinea_con_su_primera_peticion(self):
+        parametro = inspect.signature(L.analizar_carga_por_ip).parameters["primera_decision"]
+        self.assertIs(parametro.default, inspect.Parameter.empty)
+        lineas = []
+        with mock.patch.object(L, "p", lineas.append):
+            for primera in (None, self.F0 + 0.01):
+                L.analizar_carga_por_ip([self.fila(self.F0 + 1.0)], self.base, "seguimiento_ips", 404, 60, 60, self.F0,
+                                        ["198.18.0.1"], [], primera)
+        self.assertEqual([x for x in lineas if "alineacion" in x],
+                         ["   alineacion con la frontera: la carga empieza 1.00 s despues de lo programado",
+                          "   alineacion con la frontera: la carga empieza 0.01 s despues de lo programado"])
+
+        class Visto(Exception):
+            pass
+
+        def espia(*argumentos):
+            raise Visto(argumentos[-1])
+        with mock.patch.object(L, "analizar_carga_por_ip", espia), self.assertRaises(Visto) as contexto:
+            L.analizar_l3b([], {**self.base, "omitidas": [self.F0_MS]}, self.F0, self.F0, [], set(), [], None,
+                           {"ataque": []}, [], True)
+        self.assertEqual(contexto.exception.args, (None,))
+
+    def test_12_control_guarda_en_el_registro_de_k6_es_parada(self):
+        def ejecutar(registro):
+            with tempfile.TemporaryDirectory() as d, contextlib.ExitStack() as pila:
+                EventosPorRepeticion.parches_fases(self, pila, [], lambda ej, rep: None,
+                                                   k6=lambda *a: {"registro": registro})
+                return L.ejecutar_repeticion_fases(EventosPorRepeticion.ej_fases(self, d, []), "l2", 1, 1)
+        if ejecutar("T0_MS=1800000000000") != {"analizada": True}:
+            self.fail("SIN CONCLUSION: el control sin CONTROL_GUARDA no llega al análisis")
+        with self.assertRaises(L.Parada) as contexto:
+            ejecutar('level=error msg="CONTROL_GUARDA" source=console')
+        self.assertIn("CONTROL_GUARDA", str(contexto.exception))
+        self.assertNotIn("421", str(contexto.exception))
+
+    def test_13_una_omision_fuera_de_l3_es_fallo_de_validez(self):
+        def parte(detalle):
+            return {"resultado": "PASA", "validez": [], "control_ataque": None, "detalle": detalle}
+        l7 = {"l7": parte({"cpu_api": 50.0, "huecos_h4": []})}
+        casos = (("l3b", mock.patch.object(L, "analizar_l3b", lambda *a: {"l3b-a": parte({}), "l3b-b": parte({})}),
+                  ["l3b-a", "l3b-b"]),
+                 ("l7", mock.patch.object(L, "analizar_l7", lambda *a: (l7, [])), ["l7"]))
+        for modo, parche, nombres in casos:
+            with self.subTest(modo):
+                sin, _ = self.analizar({**self.base, "omitidas": []}, modo=modo, parches=[parche])
+                self.assertEqual(sin["veredictos"], {n: ("PASA", []) for n in nombres})
+                con, _ = self.analizar({**self.base, "omitidas": [1800000000000]}, modo=modo, parches=[parche])
+                motivo = f"1 llegadas omitidas por la guarda de L3 en {modo}, que no la lleva"
+                self.assertEqual(con["veredictos"], {n: ("SIN CONCLUSION", [motivo]) for n in nombres})
+
+    def test_la_informacion_separa_las_ambiguas_por_duracion(self):
+        # F = 1800000060. Una aceptada de 1,2 s lanzada a F - 1,1 (esperable) y otra de
+        # 0,9 s lanzada a F - 0,8 (la guarda no la habría dejado salir).
+        propias = [self.fila(1800000058.9, dur=1200.0), self.fila(1800000059.2, dur=900.0),
+                   self.fila(1800000061.02, dur=5.0), self.fila(1800000060.97, dur=5.0)]
+        _, informacion = L.controles_guarda_l3(propias, [], 0, {}, self.F0)
+        self.assertEqual(informacion, [
+            ("informacion (guarda): 1 inicios a mas de 0.95 s y hasta 1.0 s de una frontera; 0 omisiones (se esperan "
+             "unas 3000)"),
+            ("informacion (guarda): aceptadas ambiguas: 1 de mas de 1.0 s (esperables) y 1 de 1.0 s o menos (fallo del "
+             "instrumento)"),
+        ])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -35,6 +35,12 @@
 // recibe 5 respuestas 503 seguidas con Retry-After 5: imprime RELLENO_PARADO y
 // llama a exec.test.abort (k6 sale con 108). El lanzador decide los veredictos;
 // aquí solo se mide y se anota.
+//
+// Banda de guarda (F3). Solo con guarda_frontera (el escenario seguimiento_ips
+// de L3), las llegadas a GUARDA_S o menos de una frontera de minuto no se envían:
+// así ninguna respuesta corta cruza la frontera y deja de saberse en qué
+// ventana del limitador contó. Cada omisión se anota en omitida_guarda_ms. L3
+// con guarda no acredita el limitador dentro de la banda.
 
 import http from 'k6/http';
 import exec from 'k6/execution';
@@ -80,6 +86,8 @@ function escenario(e) {
   exigir(Number.isInteger(e.duracion_s) && e.duracion_s > 0, `${e.nombre}: duracion_s`);
   exigir(Number.isInteger(e.inicio_s) && e.inicio_s >= 0, `${e.nombre}: inicio_s`);
   exigir(Number.isInteger(e.vus) && e.vus > 0, `${e.nombre}: vus`);
+  // Ausente o booleano: un "true" escrito como texto apagaría la guarda en silencio.
+  exigir(e.guarda_frontera === undefined || typeof e.guarda_frontera === 'boolean', `${e.nombre}: guarda_frontera`);
   // El relleno no trae lista de IPs: cada iteración calcula la suya (ipRelleno).
   if (e.funcion !== 'denuncia_relleno') {
     exigir(Number.isInteger(e.n_ips) && e.n_ips > 0, `${e.nombre}: n_ips`);
@@ -101,6 +109,7 @@ function escenario(e) {
 const escenarios = {};
 const ips = {};
 const etiquetarIp = {};
+const guardaFrontera = {};
 for (const e of datos.escenarios) {
   exigir(escenarios[e.nombre] === undefined, `${e.nombre}: repetido`);
   escenarios[e.nombre] = escenario(e);
@@ -115,6 +124,9 @@ for (const e of datos.escenarios) {
   exigir(ips[e.nombre].length === e.n_ips, `${e.nombre}: ips.json trae ${ips[e.nombre].length} IPs y se esperaban ${e.n_ips}`);
   exigir(ips[e.nombre].every((ip) => IPV4.test(ip)), `${e.nombre}: ips no IPv4`);
   etiquetarIp[e.nombre] = e.etiquetar_ip === true;
+  // Sin el campo no hay guarda: seguimiento_ip también la usan las víctimas de
+  // L3b y de L7, que no cambian.
+  guardaFrontera[e.nombre] = e.guarda_frontera === true;
 }
 
 export const options = {
@@ -141,6 +153,10 @@ const retryAfter503 = new Trend('retry_after_503_s');
 // resumen.json y da el fin de la última petición del relleno sin CSV (plan B);
 // el humo, con CSV, lo compara al milisegundo con el fin máximo del CSV.
 const finRelleno = new Trend('fin_relleno_ms');
+// L3 (F3): la hora de la decisión (Date.now()) de cada llegada que omite la
+// guarda. El lanzador comprueba con ella que solo se omite dentro de la banda y
+// que lanzadas, omitidas y descartadas suman todas las llegadas programadas.
+const omitidaGuarda = new Trend('omitida_guarda_ms');
 
 // IPs del relleno (D-L6-1): 100.64.0.0/10 sin .0 ni .255 de cada /24, un
 // millón por repetición. La misma fórmula que ip_relleno de lanzar.py; los
@@ -164,6 +180,28 @@ const VECTORES_IP = [
   [253, 1, '100.64.0.254'],
   [254, 1, '100.64.1.1'],
   [0, 2, '100.79.97.3'],
+];
+
+// Banda de guarda de L3, en segundos a cada lado de la frontera de minuto: el
+// mismo valor que GUARDA_L3_S de lanzar.py. La frontera es el múltiplo de 60 000 ms
+// del reloj de la VM, el mismo con el que el limitador cambia de ventana. Los dos
+// extremos quedan dentro de la banda.
+const GUARDA_S = 1.0;
+function enGuarda(ms) {
+  const resto = ms % 60000;
+  return resto <= GUARDA_S * 1000 || resto >= 60000 - GUARDA_S * 1000;
+}
+// Literales, no calculados con GUARDA_S: si la constante o la función cambian,
+// setup() lo ve. La frontera es 1800000000000.
+const VECTORES_GUARDA = [
+  [1799999999000, true],
+  [1799999999001, true],
+  [1800000000000, true],
+  [1800000000999, true],
+  [1800000001000, true],
+  [1799999998999, false],
+  [1800000001001, false],
+  [1800000030000, false],
 ];
 
 const BASE32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -195,6 +233,17 @@ export function setup() {
     if (ipRelleno(i, rep) !== ip || !fueraDeRango) {
       console.error('CONTROL_IP');
       exec.test.abort(`CONTROL_IP: ipRelleno(${i}, ${rep}) no da ${ip}`);
+    }
+  }
+  // Control de enGuarda con vectores literales, solo si algún escenario la usa:
+  // con la guarda mal, la medida no es la programada. El lanzador convierte
+  // CONTROL_GUARDA en PARADA.
+  if (Object.values(guardaFrontera).includes(true)) {
+    for (const [ms, omite] of VECTORES_GUARDA) {
+      if (enGuarda(ms) !== omite) {
+        console.error('CONTROL_GUARDA');
+        exec.test.abort(`CONTROL_GUARDA: enGuarda(${ms}) no da ${omite}`);
+      }
     }
   }
   // S10: control de que el Host de produccion llega a la API. Sin el Host
@@ -279,7 +328,21 @@ function enviar(metodo, url, cuerpo, p) {
 
 export function seguimiento_ip(datosSetup) {
   const p = parametros(datos.host_api, 'seguimiento', datosSetup.t0, true, etiquetarIp[exec.scenario.name]);
-  enviar('POST', `${BASE}/v1/seguimiento`, JSON.stringify({ codigo: codigoInexistente() }), p);
+  const cuerpo = JSON.stringify({ codigo: codigoInexistente() });
+  // La guarda se decide con todo ya construido y justo antes de enviar, para que
+  // entre la decisión y el inicio de la petición pase lo menos posible.
+  if (guardaFrontera[exec.scenario.name]) {
+    // Una sola lectura del reloj para decidir y anotar: con dos, una decisión en
+    // el borde de la banda podría anotarse 1 ms fuera de ella.
+    const ahora = Date.now();
+    if (enGuarda(ahora)) {
+      // Ni se envía ni se reenvía. El reparto circular de IPs no cambia:
+      // iterationInTest avanza igual.
+      omitidaGuarda.add(ahora, { name: 'seguimiento' });
+      return;
+    }
+  }
+  enviar('POST', `${BASE}/v1/seguimiento`, cuerpo, p);
 }
 
 // Login con un email que no existe en la empresa A: solo consume la regla

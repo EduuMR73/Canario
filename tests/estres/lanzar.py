@@ -3351,6 +3351,28 @@ N_IPS_ATAQUE_CONGELADO = 3402
 # 200 IPs de L3 a 1,5 peticiones por segundo cada una: 300/s.
 IPS_L3 = 200
 TASA_POR_IP_L3 = 1.5
+# Banda de guarda de L3 (F3), en segundos a cada lado de cada frontera de minuto:
+# l3.js no envía ahí, para que las respuestas cortas no crucen la frontera y
+# queden ambiguas. El valor se fijó en el commit 6dd9e14, conociendo los p99 de
+# la L3 del 04/12: cubre el más alto (657 ms), no el máximo. Es el GUARDA_S de
+# l3.js.
+GUARDA_L3_S = 1.0
+# Controles de la guarda (controles_guarda_l3), todos literales. Banda interior
+# sin ningún inicio: 0,05 s más estrecha que la guarda, porque l3.js decide con
+# Date.now() y aquí el inicio se reconstruye como fin - duración.
+BANDA_INTERIOR_L3_S = 0.95
+# Omisiones mínimas a cada lado de cada frontera interior (lo ideal es 300): sin
+# el mínimo por lado pasaría una guarda de un solo lado o de una sola frontera.
+MIN_OMISIONES_LADO_L3 = 250
+FRONTERAS_INTERIORES_L3 = 4
+# Llegadas programadas: 300/s durante 300 s, con o sin la del último instante.
+LLEGADAS_L3 = (90000, 90001)
+# 200 IPs por 5 ventanas. En cada par, 61 respuestas 404 o 429 no ambiguas: una
+# más que el límite, para que un limitador roto tenga ocasión de verse.
+PARES_L3 = 1000
+MIN_RESPUESTAS_PAR_L3 = 61
+# Lo que L3 deja de medir con la guarda: sale siempre junto a su resultado.
+TEXTO_ALCANCE_L3 = "L3 con guarda no acredita el limitador en [F - 1 s, F + 1 s]"
 IPS_CONTROL_L3B = 10
 # Peticiones por IP y ventana de 300 s del ataque de L3b (límite de acceso: 10).
 PETICIONES_POR_IP_L3B = 9
@@ -4103,9 +4125,12 @@ def escenarios_pico(tasas):
 
 def escenarios_l3(ips):
     """L3: 200 IPs a 1,5/s cada una, 300 s, seguimiento inexistente, con 600
-    VUs (2 s de holgura, mayor que el SLO de 0,5 s) y la sonda de salud."""
+    VUs (2 s de holgura, mayor que el SLO de 0,5 s) y la sonda de salud. Es el
+    único escenario con guarda_frontera: las víctimas de L3b y de L7 usan la
+    misma función de l3.js y no deben cambiar."""
     return [{"nombre": "seguimiento_ips", "funcion": "seguimiento_ip", "ruta": "seguimiento", "ips": ips["carga"],
-             "etiquetar_ip": True, **tramo(len(ips["carga"]) * TASA_POR_IP_L3, 300, 0, TOPE_VUS)},
+             "etiquetar_ip": True, "guarda_frontera": True,
+             **tramo(len(ips["carga"]) * TASA_POR_IP_L3, 300, 0, TOPE_VUS)},
             {"nombre": "sonda_salud", "funcion": "sonda_salud", "ruta": "sonda_salud",
              "ips": [ip_de_indice(INDICE_IP_SONDA)], "etiquetar_ip": False, **tramo(1, 300, 0, VUS_SONDA)}]
 
@@ -4231,13 +4256,17 @@ def leer_csv_fases(ruta, desviar=None):
     retry_after_503_s (los 503 del cliente legítimo de L6, con el Retry-After
     TAL CUAL como etiqueta, porque el oráculo compara el texto literal "5").
 
+    Y "omitidas": la hora de cada decisión de la guarda de L3 (métrica
+    omitida_guarda_ms), en ms enteros. k6 la escribe con seis decimales; un
+    valor que no es un entero exacto no es un Date.now() y la fila es ilegible.
+
     desviar (L6): función que recibe cada fila ya validada y devuelve True si
     la consume (el agregador en streaming del relleno, unas 675 000 peticiones
     que no caben como dicts en memoria). Las filas consumidas no se guardan;
     un error de conversión dentro de desviar cuenta como fila ilegible, igual
     que en el resto."""
     filas, descartes, retry, checks = [], collections.defaultdict(list), [], []
-    retry_503 = []
+    retry_503, omitidas = [], []
     ilegibles = 0
     motivos = collections.Counter()
     # Una ultima linea sin salto final puede estar cortada (k6 muerto a medias): cuenta
@@ -4288,13 +4317,18 @@ def leer_csv_fases(ruta, desviar=None):
                     retry.append(float(fila["metric_value"]))
                 elif metrica == "retry_after_503_s":
                     retry_503.append((int(fila["timestamp"]) / 1000, etiquetas_extra(fila.get("extra_tags")).get("ra")))
+                elif metrica == "omitida_guarda_ms":
+                    decision = float(fila["metric_value"])
+                    if not decision.is_integer():
+                        raise ValueError("omitida_guarda_ms no es un entero de ms")
+                    omitidas.append(int(decision))
                 elif metrica == "checks":
                     checks.append((fila["check"], float(fila["metric_value"])))
             except (ValueError, TypeError, KeyError):
                 ilegibles += 1
                 motivos[f"{metrica}: campo que no se puede convertir"] += 1
     return {"filas": filas, "descartes": dict(descartes), "retry": retry, "checks": checks, "ilegibles": ilegibles,
-            "motivos_ilegibles": dict(motivos), "retry_503": retry_503}
+            "motivos_ilegibles": dict(motivos), "retry_503": retry_503, "omitidas": omitidas}
 
 
 def leer_t0(registro_k6):
@@ -4478,8 +4512,8 @@ def conciliar_503(intervalos_503, marcas_eventos, tolerancia_s=2.0):
 
 
 # --- conciliación con n (tanda 3 del bloque 1, anexo A) -----------------------
-# Rutas de k6 que hashean (literal): fases.js:198-203 (login_email) y
-# l3.js:287-288 (login_ataque lleva la etiqueta login_email). login_empresa NO
+# Rutas de k6 que hashean (literal): fases.js:198-203 (login_email) y la función
+# login_ataque de l3.js (lleva la etiqueta login_email). login_empresa NO
 # entra: es el nombre de una función de l1.js, cuya etiqueta es 'login', y L1
 # no concilia 503.
 RUTAS_HASH = ("login_email",)
@@ -7102,6 +7136,11 @@ def ejecutar_repeticion_fases(ej, modo, rep, n_reps):
                 # pagina del denunciante) no se cumple: el montaje no es el de produccion.
                 raise Parada("el control de setup() de k6 falla (421 con el Host de produccion, POST /salud distinto "
                              "de 405 o, en L3b, GET /seguimiento distinto de 200): ver k6_salida.txt")
+            if "CONTROL_GUARDA" in k6["registro"]:
+                # F3: los vectores literales de enGuarda fallan en k6: la banda que se
+                # aplicaria no es la declarada y no se mide nada.
+                raise Parada("el control de la guarda de L3 en setup() de k6 falla (CONTROL_GUARDA: enGuarda no da lo "
+                             "esperado con los vectores literales): ver k6_salida.txt")
             time.sleep(3)
             time.sleep(REPOSO_S)
             fin_reposo_vm = hora_motor_ahora()
@@ -7135,7 +7174,8 @@ def analizar_repeticion_fases(ej, modo, rep, salida_rep, salida_k6, k6, fases, f
     comun = []
     if not csv_k6.is_file():
         comun.append(fallo("k6 no dejo el CSV"))
-        datos = {"filas": [], "descartes": {}, "retry": [], "checks": [], "ilegibles": 0, "motivos_ilegibles": {}}
+        datos = {"filas": [], "descartes": {}, "retry": [], "checks": [], "ilegibles": 0, "motivos_ilegibles": {},
+                 "omitidas": []}
     else:
         datos = leer_csv_fases(csv_k6)
     insuficientes = set(PATRON_INSUFICIENTES.findall(k6["registro"]))
@@ -7143,6 +7183,11 @@ def analizar_repeticion_fases(ej, modo, rep, salida_rep, salida_k6, k6, fases, f
     if t0 is not None and k6["desfase"] is not None:
         cpu = cpu_en_ventana([salida_k6 / "stats.txt", stats_ruta], k6["desfase"], t0, t0 + fases[-1]["hasta_s"])
     comun += validez_generador(k6, t0, datos, insuficientes, cpu, es_http=modo in MODOS_PRODUCCION)
+    if modo != "l3" and datos["omitidas"]:
+        # F3: la guarda es solo de L3. Si l3.js ignorara el campo guarda_frontera, las
+        # víctimas de L3b o de L7 perderían peticiones sin que se viera.
+        comun.append(fallo(f"{len(datos['omitidas'])} llegadas omitidas por la guarda de L3 en {modo}, que no la "
+                           "lleva"))
     desde = k6["inicio_vm"] if k6["inicio_vm"] is not None else t_ini
     # PY-19 (hipótesis declarada): si el memory.events del cgroup padre es
     # jerárquico, un OOM de la sonda del login de B (--memory 64m) subiría su
@@ -7202,6 +7247,10 @@ def analizar_repeticion_fases(ej, modo, rep, salida_rep, salida_k6, k6, fases, f
                                               vig["muertes"])
         motivos = veredictos[n][1]
         p(f"   repeticion {rep}, {n}: {veredictos[n][0]}" + (f" ({'; '.join(motivos)})" if motivos else ""))
+        if n == "l3":
+            p(f"   {TEXTO_ALCANCE_L3}")
+            if parte["resultado"] == "FALLA" and veredictos[n][0] != "FALLA":
+                p(linea_atencion_l3(rep, veredictos[n], parte["detalle"]))
     # H4 por repetición (B4, PY-4): con el veredicto COMPLETO de L7 de esta
     # repetición, que ya incluye comun, la validez de la parte y las muertes.
     if modo == "l7" and "l7" in veredictos:
@@ -7392,17 +7441,26 @@ def filas_de_ip(filas, escenario):
             for f in filas if f["escenario"] == escenario and f["ip"] is not None]
 
 
-def analizar_carga_por_ip(filas, datos, escenario, aceptado, limite, ventana_s, frontera, esperadas, fallos):
+def analizar_carga_por_ip(filas, datos, escenario, aceptado, limite, ventana_s, frontera, esperadas, fallos,
+                          primera_decision):
     """El oráculo por IP y ventana (C1, J2, J3, E7, H11) de L3 y L3b, con sus
     controles de validez (J2, alineación y conjunto de IPs, PY-3), que se
-    añaden a fallos. Devuelve (veredicto, texto, pares)."""
+    añaden a fallos. Devuelve (veredicto, texto, pares).
+
+    primera_decision (segundos; obligatorio, sin valor por defecto): L3 pasa la
+    más temprana entre su primera petición y su primera omisión. Su carga
+    empieza en la frontera, dentro de la guarda, y el primer envío llega 1 s
+    después: alinear con él ocultaría hasta 1 s de retraso. Con None (L3b, sin
+    guarda) se alinea con la primera petición."""
     propias = filas_de_ip(filas, escenario)
     pares = contar_por_ip_ventana(propias, ventana_s, aceptado)
     ok, motivos = control_l3(pares, limite)
     p(f"   control positivo (J2): {'PASA' if ok else 'SIN CONCLUSION'} {motivos}")
     if not ok:
         fallos.append(fallo("J2: " + "; ".join(motivos)))
-    alineada, texto_alineacion = evaluar_alineacion(min((f["inicio"] for f in propias), default=None), frontera)
+    if primera_decision is None:
+        primera_decision = min((f["inicio"] for f in propias), default=None)
+    alineada, texto_alineacion = evaluar_alineacion(primera_decision, frontera)
     p(f"   alineacion con la frontera: {texto_alineacion}")
     if not alineada:
         fallos.append(fallo("alineacion con la frontera: " + texto_alineacion))
@@ -7484,11 +7542,87 @@ def informar_503(filas, salida_rep, log_api_completo, sonda=None):
       + (f"; anomalas: {vs['anomalas'][:5]}" if vs["anomalas"] else ""))
 
 
+def controles_guarda_l3(propias, omitidas, descartadas, pares, frontera):
+    """Controles de validez de la banda de guarda de L3 (F3), C1 a C5. Pura.
+
+    propias: todas las filas de seguimiento_ips, también las de estado 0 y 503;
+    omitidas: ms enteros de cada decisión de la guarda; descartadas: cuántas
+    iteraciones descartó k6; pares: los de analizar_carga_por_ip; frontera: la
+    del arranque de la carga, en segundos. Devuelve (motivos, informacion): los
+    motivos son fallos de validez y ganan a una FALLA del oráculo (E5), porque
+    si la guarda no actuó como se declara no se sabe en qué ventana cuenta cada
+    aceptada. La información no toca ningún veredicto."""
+    motivos = []
+    # C1. round a 6 decimales: con marcas de 1,8e9 s la resta deja ruido por
+    # debajo del microsegundo, y 0,95 exacto tiene que contar como dentro.
+    distancias = [round(abs(f["inicio"] - round(f["inicio"] / 60) * 60), 6) for f in propias]
+    dentro = sum(1 for d in distancias if d <= BANDA_INTERIOR_L3_S)
+    if dentro:
+        motivos.append(f"guarda C1: {dentro} inicios a {BANDA_INTERIOR_L3_S} s o menos de una frontera de minuto")
+    # C2, en ms enteros y sin tolerancia: es el mismo valor con el que decidió l3.js.
+    guarda_ms = int(GUARDA_L3_S * 1000)
+    fuera = sum(1 for ms_ in omitidas if min(ms_ % 60000, 60000 - ms_ % 60000) > guarda_ms)
+    if fuera:
+        motivos.append(f"guarda C2: {fuera} omisiones a mas de {guarda_ms} ms de una frontera de minuto")
+    # C3. Por lado y por frontera: un total no distingue una guarda de un solo lado.
+    escasos = []
+    for k in range(1, FRONTERAS_INTERIORES_L3 + 1):
+        f_ms = round(frontera * 1000) + 60000 * k
+        antes = sum(1 for ms_ in omitidas if f_ms - guarda_ms <= ms_ < f_ms)
+        despues = sum(1 for ms_ in omitidas if f_ms <= ms_ <= f_ms + guarda_ms)
+        if antes < MIN_OMISIONES_LADO_L3 or despues < MIN_OMISIONES_LADO_L3:
+            escasos.append(f"frontera {k}: {antes} antes y {despues} despues")
+    if escasos:
+        motivos.append(f"guarda C3: menos de {MIN_OMISIONES_LADO_L3} omisiones en algun lado ({'; '.join(escasos)})")
+    # C4. Ninguna llegada programada se pierde sin anotar.
+    total = len(propias) + len(omitidas) + descartadas
+    if total not in LLEGADAS_L3:
+        motivos.append(f"guarda C4: {len(propias)} lanzadas + {len(omitidas)} omitidas + {descartadas} descartadas = "
+                       f"{total}, se esperaban {LLEGADAS_L3[0]} o {LLEGADAS_L3[1]}")
+    # C5. Las ambiguas no cuentan: no se sabe en qué ventana cayeron (n429 las incluye).
+    respuestas = [sum(1 for _, estado_, ambigua in x["peticiones"] if estado_ in (404, 429) and not ambigua)
+                  for x in pares.values() if x["peticiones"]]
+    cortos = sum(1 for n in respuestas if n < MIN_RESPUESTAS_PAR_L3)
+    if len(respuestas) != PARES_L3 or cortos:
+        motivos.append(f"guarda C5: {len(respuestas)} pares IP-ventana con peticiones (se esperaban {PARES_L3}) y "
+                       f"{cortos} con menos de {MIN_RESPUESTAS_PAR_L3} respuestas 404 o 429 no ambiguas")
+    borde = sum(1 for d in distancias if BANDA_INTERIOR_L3_S < d <= GUARDA_L3_S)
+    ambiguas = [f["dur"] for f in propias
+                if f["estado"] == 404 and ventana_de_peticion(f["inicio"], f["fin"], VENTANA_SEGUIMIENTO_S)[1]]
+    largas = sum(1 for dur in ambiguas if dur > guarda_ms)
+    informacion = [
+        (f"informacion (guarda): {borde} inicios a mas de {BANDA_INTERIOR_L3_S} s y hasta {GUARDA_L3_S} s de una "
+         f"frontera; {len(omitidas)} omisiones (se esperan unas 3000)"),
+        (f"informacion (guarda): aceptadas ambiguas: {largas} de mas de {GUARDA_L3_S} s (esperables) y "
+         f"{len(ambiguas) - largas} de {GUARDA_L3_S} s o menos (fallo del instrumento)"),
+    ]
+    return motivos, informacion
+
+
+def linea_atencion_l3(rep, veredicto, detalle):
+    """Aviso de que la validez tapa una FALLA del oráculo de L3 (E5): no cambia
+    ningún veredicto, pero esa FALLA hay que explicarla antes de seguir.
+    veredicto: el (veredicto, motivos) con el que queda la repetición o la
+    prueba. Pura."""
+    return (f"   ATENCION: el oraculo de L3 dio FALLA en la repeticion {rep} y queda en {veredicto[0]} por validez: "
+            f"{detalle.get('texto', 'sin motivo del oraculo')}; validez: {'; '.join(veredicto[1])}")
+
+
 def analizar_l3(filas, datos, t0, frontera, fallos_previos, salida_rep, fases, ips, arranques_redis, log_api_completo):
+    """L3: el oráculo por IP y ventana, con los controles de la guarda (F3)."""
     validez = list(fallos_previos)
-    veredicto, texto, pares = analizar_carga_por_ip(filas, datos, "seguimiento_ips", 404, LIMITE_SEGUIMIENTO,
-                                                    VENTANA_SEGUIMIENTO_S, frontera, ips["carga"], validez)
     propias = [f for f in filas if f["escenario"] == "seguimiento_ips"]
+    omitidas = datos["omitidas"]
+    primera_decision = min([f["inicio"] for f in propias] + [ms_ / 1000 for ms_ in omitidas], default=None)
+    veredicto, texto, pares = analizar_carga_por_ip(filas, datos, "seguimiento_ips", 404, LIMITE_SEGUIMIENTO,
+                                                    VENTANA_SEGUIMIENTO_S, frontera, ips["carga"], validez,
+                                                    primera_decision)
+    motivos_guarda, informacion_guarda = controles_guarda_l3(
+        propias, omitidas, len(datos["descartes"].get("seguimiento_ips", [])), pares, frontera)
+    p(f"   controles de la guarda (C1 a C5): {'SIN CONCLUSION' if motivos_guarda else 'PASA'} {motivos_guarda}")
+    validez += [fallo(m) for m in motivos_guarda]
+    for linea in informacion_guarda:
+        p("   " + linea)
     otros_429 = [f for f in filas if f["estado"] == 429 and f["escenario"] != "seguimiento_ips"]
     if otros_429:
         validez.append(fallo(f"{len(otros_429)} respuestas 429 donde no toca (sonda de salud, exenta)"))
@@ -7499,7 +7633,8 @@ def analizar_l3(filas, datos, t0, frontera, fallos_previos, salida_rep, fases, i
     aceptadas = [f for f in propias if f["estado"] == 404]
     duracion = fases[-1]["hasta_s"]
     en_primeros_40 = sum(1 for f in aceptadas if (f["inicio"] % 60) < 40)
-    p(f"   informacion: caudal aceptado {len(aceptadas) / duracion:.1f}/s de media sobre 300/s ofrecidos; "
+    p(f"   informacion: caudal aceptado {len(aceptadas) / duracion:.1f}/s de media sobre 300/s programados "
+      f"(la guarda omitio {len(omitidas)} llegadas); "
       f"{en_primeros_40 / max(1, len(aceptadas)):.0%} cae en los primeros 40 s de cada minuto (ventana fija alineada con el reloj UTC)")
     p("   informacion: " + lineas_fase("seguimiento", resumen_filas(propias, 404)))
     maximo, ip_max = maximo_deslizante({ip: [f["inicio"] for f in aceptadas if f["ip"] == ip]
@@ -7530,7 +7665,8 @@ def analizar_l3b(filas, datos, t0, frontera, fases, insuficientes, fallos_previo
     # fallos_previos), la alineacion y el conjunto de IPs.
     validez_a = list(fallos_previos)
     veredicto_a, texto_a, pares = analizar_carga_por_ip(filas, datos, "login_ataque", 401, LIMITE_ACCESO,
-                                                        VENTANA_ACCESO_S, frontera, ips["ataque"], validez_a)
+                                                        VENTANA_ACCESO_S, frontera, ips["ataque"], validez_a,
+                                                        None)
     # L3b-b: las victimas. Validez propia: la BASE y los 429 donde no tocan; el
     # control B2 solo actua sobre este.
     victimas, validez_b = analizar_victimas(filas, t0, fases, insuficientes, datos["descartes"])
@@ -7699,6 +7835,14 @@ def agregar_fases(modo, repeticiones, tamano_pedido, fallos_globales=(), control
             resultado = combinar_resultados([pa["resultado"] for pa in partes]) if partes else "SIN CONCLUSION"
         resultados_oraculo[nombre] = resultado
         finales[nombre] = veredicto_con_validez(resultado, validez, control, muertes)
+        if nombre == "l3":
+            p(f"   {TEXTO_ALCANCE_L3}")
+            if finales[nombre][0] != "FALLA":
+                # La validez de UNA repetición deja sin concluir las tres: la FALLA de otra
+                # se perdería sin esta línea.
+                for r in repeticiones:
+                    if nombre in r["partes"] and r["partes"][nombre]["resultado"] == "FALLA":
+                        p(linea_atencion_l3(r["repeticion"], finales[nombre], r["partes"][nombre]["detalle"]))
         if controles is not None:
             controles[nombre] = control
         if nombre in FASE_M1:
@@ -8061,7 +8205,7 @@ def analizar_l6(ej, rep, salida_rep, f1, f2, fallos_previos, ticks, t_ini, muert
         m2 = max(((t, b) for t, _, _, b in muestras1 if t < t_rp - TOLERANCIA_OOM_S and b is not None), default=None)
     agg = AgregadorRelleno(t_rp, t_oom, f1_vm, [x[0] for x in (m1, m2) if x is not None])
     vacio = {"filas": [], "descartes": {}, "retry": [], "checks": [], "ilegibles": 0, "motivos_ilegibles": {},
-             "retry_503": []}
+             "retry_503": [], "omitidas": []}
     datos1 = leer_csv_fases(csv1, desviar=agg.desviar) if csv1.is_file() else vacio
     datos2, csv2 = None, None
     if f2 is not None:
