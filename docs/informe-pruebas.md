@@ -450,6 +450,43 @@ Valen sin cambios, con "escalón" leído como "fase `carga`", estos párrafos de
 
 El veredicto vale para la L2 de F4 y no reinterpreta la del día 1.
 
+### L3 con guarda y su criterio (22/12/2026, escrito antes de medir)
+
+F3 del plan H7-L2 v5, con el texto corregido de su v2 (fuera del repositorio) y el visto bueno de seguridad y QA. El código está en la rama `diag/l3-guarda`, commit `6433dcb`, que sale de `40e1b88` y solo toca `tests/estres/l3.js`, `tests/estres/lanzar.py` y `tests/estres/test_lanzar.py`. Las líneas del código que se citan aquí son las de `6433dcb`; las del informe, las de `40e1b88`. Los apartados congelados no cambian.
+
+**Qué se mide.** La L3 × 3 de F4, desde `diag/l3-guarda`: la misma L3 del 04/12 (200 IPs, 300/s programados durante 300 s), pero sin enviar las llegadas que caen a 1,0 s o menos de una frontera de minuto. El objetivo es quitar las aceptadas ambiguas de 1,0 s o menos. Las repeticiones 1 y 2 de ese día quedaron en SIN CONCLUSION por pares que solo pasan de 60 contando ambiguas; su duración no consta en la consola publicada.
+
+**Es diagnóstica, como toda F4.** No sustituye a la L3 del 04/12, que se queda publicada como SIN CONCLUSION. Para que una L3 la sustituya hace falta su propia errata o la quinta congelación, escrita antes de medir.
+
+**La guarda cambia el perfil de carga, no la regla de las ambiguas.** g = 1,0 s se fijó en `6dd9e14` conociendo los p99 del 04/12, y ninguna L3 anterior se reinterpreta con ella. g cubre el p99 más alto (657 ms), no el máximo: una aceptada de más de 1,0 s lanzada antes de la banda puede seguir saliendo ambigua, y entonces vale la regla de siempre, SIN CONCLUSION.
+
+**Controles de la guarda.** Son de validez y ganan a una FALLA, por E5 (l.233), sin excepción. Con F, la frontera de minuto más cercana:
+
+| Control | Se exige en cada repetición |
+|---|---|
+| C1 | Ningún inicio a 0,95 s o menos de F. El inicio se reconstruye como fin menos duración, y por eso la banda es 0,05 s más estrecha que la guarda |
+| C2 | Todas las omisiones, a 1000 ms o menos de F |
+| C3 | Al menos 250 omisiones a cada lado de cada una de las 4 fronteras interiores (lo ideal es 300) |
+| C4 | Lanzadas + omitidas + descartadas = 90000 o 90001. Las lanzadas incluyen las respuestas 503 y las de estado 0 |
+| C5 | Exactamente 1000 pares IP-ventana con peticiones y, en cada uno, al menos 61 respuestas 404 o 429 no ambiguas |
+
+**Cómo se lee cada resultado final.**
+- **PASA:** sin llegadas en ±1 s, ningún par IP-ventana pasa de 60. Es compatible con que las SIN CONCLUSION del 04/12 vinieran de las ambiguas, pero no lo demuestra.
+- **FALLA:** se investiga y se explica antes de empezar F5.
+- **SIN CONCLUSION:** se publica con su motivo. Si falla C1 por el retraso entre la decisión de k6 y el inicio de la petición, se para y se informa: el 0,95 no se ajusta a la vista del dato. Si falta la línea `T0_MS`, el oráculo no se evalúa, y se mira `k6.csv` antes de repetir; mirarlo no da ningún veredicto, y si algún par pasa de 60 aceptadas no ambiguas se trata como una línea `ATENCION`.
+- **Línea `ATENCION`:** dice que el oráculo dio FALLA en una repetición y que, por validez (de esa o de otra repetición), el veredicto quedó en otro. Se copia en el informe, y no se repite la L3 ni se empieza F5 sin explicar antes esa FALLA.
+- **Repetición:** valen las reglas de la cuarta congelación. Se publican todas las ejecuciones y cuenta la primera completa. Una FALLA final no se repite. Una SIN CONCLUSION, una PARADA durante la medida o un fallo de instrumento del `finally` solo se repite con una errata con push antes de repetir. Una PARADA antes de la pila se repite libremente.
+
+**Qué deja de medir.**
+- **L3 con guarda no acredita el limitador en [F - 1 s, F + 1 s].** Un fallo que solo se vea en el cambio de ventana, como un `EXPIRE` corto o un `Retry-After` de una unidad menos, puede quedar oculto. No es un fallo conocido: el código medido usa la ventana entera en los dos (`app/limitador.py:575` y `:580`). Las demás pruebas que miran esos valores solo comprueban rangos o márgenes, y no detectarían un error de una unidad. Queda pendiente una unitaria de `app/limitador.py` con los instantes a cada lado de la frontera, y hasta que exista, un PASA de L3 con guarda no se cita como evidencia del limitador.
+- **D10 (l.393)** dice que el defecto de la ventana fija lo mide L3 en local. Eso vale para la L3 sin guarda. Con guarda, `maximo_deslizante` no se compara con los 62, 61 y 68 del 04/12.
+- Los 503 y la latencia tampoco se comparan directamente con los del 04/12: hay unos 2 s de cada 60 sin carga.
+- La guarda es solo de L3. L3b-a sigue sin ella.
+
+**Información, sin veredicto.** La consola publica cuántos inicios caen entre 0,95 y 1,0 s de F y separa las aceptadas ambiguas por su duración. Una ambigua de 1,0 s o menos apunta al instrumento, pero una de entre 0,95 y 1,0 s puede salir en una ejecución sana, por el retraso que admite C1.
+
+**Evidencia.** El criterio está en una rama y el código medido en otra. Por eso, junto a cada consola de la L3 se guardan, antes de lanzarla: el hash de este commit y su `git ls-remote origin refs/heads/diag/h7-l2`, el `git ls-remote origin refs/heads/diag/l3-guarda` y la salida de `git diff --name-only 40e1b88 HEAD`, que solo puede dar los tres ficheros de arriba. El `ls-remote` de `diag/l3-guarda` y la línea `=== commit:` de la consola tienen que dar `6433dcb9cb4d84620fd980000311e2bd5b02ec6c`; si no, la ejecución no cuenta para este criterio. Al terminar, la carpeta de salida (`k6.csv` y logs) se copia fuera de `%TEMP%`: de la L3 del 04/12 solo queda la consola.
+
 ### Congelación de P6 (25/11/2026, escrita antes de medir)
 
 Producción en `e2bd349` con PostgreSQL 18.7, desplegada el 25/11/2026 a las 18:49 UTC. Las cifras salen de P5 en producción, desde la red B, a las 19:33 UTC (300 respuestas, 0 errores), y se congelan como literales en `tests/produccion/lanzar.py`: `P5_P50_MS = 428.0`, `P5_P95_MS = 634.4`, `P5_MAX_MS = 961.7` y `P6_P50_B_MAX_MS = 856.0` (2 × p50). La latencia de B es sobre todo la de la red móvil; por eso P6 se compara con esta línea base y no con un umbral absoluto. Las vecinas son 5, con el HMAC `210d0bba62fb47aca06fded4221abf56685b24cf31f2c17c84740b040abd16d2`.
