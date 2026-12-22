@@ -487,6 +487,15 @@ F3 del plan H7-L2 v5, con el texto corregido de su v2 (fuera del repositorio) y 
 
 **Evidencia.** El criterio está en una rama y el código medido en otra. Por eso, junto a cada consola de la L3 se guardan, antes de lanzarla: el hash de este commit y su `git ls-remote origin refs/heads/diag/h7-l2`, el `git ls-remote origin refs/heads/diag/l3-guarda` y la salida de `git diff --name-only 40e1b88 HEAD`, que solo puede dar los tres ficheros de arriba. El `ls-remote` de `diag/l3-guarda` y la línea `=== commit:` de la consola tienen que dar `6433dcb9cb4d84620fd980000311e2bd5b02ec6c`; si no, la ejecución no cuenta para este criterio. Al terminar, la carpeta de salida (`k6.csv` y logs) se copia fuera de `%TEMP%`: de la L3 del 04/12 solo queda la consola.
 
+### Uso del PC durante F4 (22/12/2026, escrito antes de medir)
+
+Si durante una orden de F4 se usa el PC o corre Claude Code, esa orden es SIN CONCLUSION, no elige el arreglo de F5 y solo se repite con errata.
+
+- Se aplica por orden. F4 tiene dos: la L2 × 3 desde `diag/h7-l2` y la L3 × 3 desde `diag/l3-guarda`. Un uso del PC en una repetición deja sin conclusión las tres de esa orden, y no afecta a la otra.
+- Junto a cada consola se guarda la lista de procesos de antes y de después de la orden.
+- El porqué: la L6 × 3 del 07/12 quedó con las precondiciones incumplidas por sesiones de Claude Code en las tres repeticiones. La regla se escribe antes de medir para no decidirla a la vista del dato.
+- El hash del criterio de F4 pasa a ser el del commit que añade este apartado, y sustituye a `140f1cd` donde el apartado anterior dice "este commit".
+
 ### Congelación de P6 (25/11/2026, escrita antes de medir)
 
 Producción en `e2bd349` con PostgreSQL 18.7, desplegada el 25/11/2026 a las 18:49 UTC. Las cifras salen de P5 en producción, desde la red B, a las 19:33 UTC (300 respuestas, 0 errores), y se congelan como literales en `tests/produccion/lanzar.py`: `P5_P50_MS = 428.0`, `P5_P95_MS = 634.4`, `P5_MAX_MS = 961.7` y `P6_P50_B_MAX_MS = 856.0` (2 × p50). La latencia de B es sobre todo la de la red móvil; por eso P6 se compara con esta línea base y no con un umbral absoluto. Las vecinas son 5, con el HMAC `210d0bba62fb47aca06fded4221abf56685b24cf31f2c17c84740b040abd16d2`.
