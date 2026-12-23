@@ -8226,43 +8226,132 @@ class VentanasDelControl(unittest.TestCase):
 class CargaDelControl(unittest.TestCase):
     """F1, control (ii): CPU de la carga en su ventana, PSI y run_delay."""
 
+    # Las 14 filas del control de integración del 23/12/2026 (desde a1c9e16): hora
+    # del host menos t0, CPUPerc y MemUsage; con su start, su die y su desfase.
+    FILAS_23DIC = ((13.689, "0.12%", "12.39MiB"), (14.190, "0.12%", "12.39MiB"),
+                   (14.689, "189.98%", "12.07MiB"), (15.189, "189.98%", "12.07MiB"),
+                   (15.689, "187.78%", "14.75MiB"), (16.189, "187.78%", "14.75MiB"),
+                   (16.690, "188.69%", "12.26MiB"), (17.189, "188.69%", "12.26MiB"),
+                   (17.690, "181.09%", "13.21MiB"), (18.190, "181.09%", "13.21MiB"),
+                   (18.689, "191.35%", "12.39MiB"), (19.189, "191.35%", "12.39MiB"),
+                   (19.690, "188.26%", "11.98MiB"), (20.190, "188.26%", "11.98MiB"))
+    VENTANA_23DIC = (12.215277, 20.308266, -0.11637961864471436)
+
     def stats(self, *pares):
-        return [(t, {"Name": "canario_estres_carga_cpu_r1", "CPUPerc": f"{v:.2f}%"}) for t, v in pares]
+        """Una fila por par (hora, CPUPerc), cada una una lectura distinta."""
+        return [(t, {"Name": "canario_estres_carga_cpu_r1", "CPUPerc": f"{v:.2f}%", "MemUsage": f"{i}MiB / 256MiB"})
+                for i, (t, v) in enumerate(pares)]
 
-    def test_solo_cuentan_las_muestras_dentro_de_start_die(self):
-        muestras = self.stats((13.0, 170.0), (15.0, 170.0), (23.0, 0.0))
-        self.assertEqual(L.cpu_media_carga(muestras, 12.3, 21.1, 0.0), (170.0, 2))
-        # Control: con la ventana hasta 24 s, la de 23,0 entra y baja la media.
-        media, n = L.cpu_media_carga(muestras, 12.3, 24.0, 0.0)
-        self.assertEqual(n, 3)
-        self.assertAlmostEqual(media, 340.0 / 3)
-        # El desfase host-VM mueve la ventana: con +10 s, ninguna de 13 a 15 entra.
-        self.assertEqual(L.cpu_media_carga(muestras, 12.3, 21.1, 10.0), (0.0, 1))
+    def lecturas(self, *valores):
+        """La primera lectura (0,12, la que se descarta) y una por valor, cada
+        segundo desde 13,0 y con dos filas iguales cada una, como docker stats."""
+        filas = []
+        for i, v in enumerate((0.12, *valores)):
+            objeto = {"CPUPerc": f"{v:.2f}%", "MemUsage": f"{i}MiB / 256MiB"}
+            filas += [(12.0 + i, objeto), (12.5 + i, dict(objeto))]
+        return filas
 
-    def test_carga_de_170_vale_y_de_150_no(self):
-        self.assertEqual(L.evaluar_carga_control(170.0), "PASA")
-        self.assertEqual(L.evaluar_carga_control(150.0), "SIN CONCLUSION")
-        self.assertEqual(L.evaluar_carga_control(None), "SIN CONCLUSION")
+    def medir(self, muestras, start=12.0, die=20.3, desfase=0.0):
+        media, n = L.cpu_media_carga(muestras, start, die, desfase)
+        return (None if media is None else round(media, 3)), n, L.evaluar_carga_control(media, n)
+
+    def test_las_filas_del_23_de_diciembre(self):
+        filas = [(t, {"CPUPerc": c, "MemUsage": f"{m} / 256MiB"}) for t, c, m in self.FILAS_23DIC]
+        # Control: la media de TODAS las filas de la ventana (la regla anterior) es
+        # la que publicó aquella consola, y sin la última baja de 160.
+        crudos = [float(c.rstrip("%")) for _, c, _ in self.FILAS_23DIC]
+        if (round(sum(crudos) / 14, 2), round(sum(crudos[:13]) / 13, 2)) != (161.04, 158.94):
+            self.fail("SIN CONCLUSION: las filas de la prueba no son las de aquel control")
+        self.assertEqual(self.medir(filas, *self.VENTANA_23DIC), (187.858, 6, "PASA"))
+        # Ya no depende de que la última fila entre por milisegundos.
+        self.assertEqual(self.medir(filas[:13], *self.VENTANA_23DIC), (187.858, 6, "PASA"))
+        self.assertEqual(self.medir(filas[:12], *self.VENTANA_23DIC), (187.778, 5, "PASA"))
+
+    def test_una_carga_insuficiente_no_pasa(self):
+        if self.medir(self.lecturas(*[170.0] * 6)) != (170.0, 6, "PASA"):
+            self.fail("SIN CONCLUSION: una carga de 170 no pasa")
+        self.assertEqual(self.medir(self.lecturas(*[150.0] * 6)), (150.0, 6, "SIN CONCLUSION"))
+        # Cargas que empiezan bien y se caen. La primera tiene mediana 190: con una
+        # mediana en lugar de la media daría PASA.
+        self.assertEqual(self.medir(self.lecturas(190.0, 190.0, 190.0, 190.0, 5.0, 5.0, 5.0)),
+                         (110.714, 7, "SIN CONCLUSION"))
+        self.assertEqual(self.medir(self.lecturas(190.0, 190.0, 190.0, 100.0, 100.0, 100.0)),
+                         (145.0, 6, "SIN CONCLUSION"))
+        self.assertEqual(self.medir(self.lecturas(190.0, 190.0, 190.0, 5.0, 5.0, 5.0)), (97.5, 6, "SIN CONCLUSION"))
+
+    def test_umbral_estricto(self):
+        self.assertEqual(self.medir(self.lecturas(*[160.0] * 4)), (160.0, 4, "SIN CONCLUSION"))
+        self.assertEqual(self.medir(self.lecturas(*[160.01] * 4)), (160.01, 4, "PASA"))
+
+    def test_minimo_de_lecturas(self):
+        self.assertEqual(self.medir(self.lecturas(*[190.0] * 3)), (190.0, 3, "SIN CONCLUSION"))
+        self.assertEqual(self.medir(self.lecturas(*[190.0] * 4)), (190.0, 4, "PASA"))
+        self.assertEqual(L.evaluar_carga_control(None, 0), "SIN CONCLUSION")
+        self.assertEqual(L.MINIMO_LECTURAS_CARGA, 4)
+
+    def test_la_primera_lectura_se_descarta_siempre_y_antes_de_la_ventana(self):
+        # Se descarta por ser la primera, no por ser baja: con 190 da lo mismo.
+        alta = [(t, {**o, "CPUPerc": "190.00%"}) if t < 13.0 else (t, o) for t, o in self.lecturas(*[150.0] * 6)]
+        self.assertEqual(self.medir(alta), (150.0, 6, "SIN CONCLUSION"))
+        # La primera cae antes de start: la de 100 es la segunda y cuenta. Si el
+        # descarte fuera después de la ventana, daría (190,0, 4) y PASA de más.
+        filas = self.stats((11.0, 190.0), (13.0, 100.0), (14.0, 190.0), (15.0, 190.0), (16.0, 190.0), (17.0, 190.0))
+        self.assertEqual(self.medir(filas), (172.0, 5, "PASA"))
+
+    def test_bordes_de_la_ventana_y_desfase(self):
+        dentro = self.lecturas(*[190.0] * 4)
+        borde = {"CPUPerc": "100.00%", "MemUsage": "99MiB / 256MiB"}
+        # Manda la hora de la primera fila de la lectura; los extremos entran.
+        self.assertEqual(self.medir([*dentro, (20.3, borde), (20.8, dict(borde))]), (172.0, 5, "PASA"))
+        self.assertEqual(self.medir([*dentro, (20.301, borde)]), (190.0, 4, "PASA"))
+        self.assertEqual(self.medir(dentro, start=13.0), (190.0, 4, "PASA"))
+        self.assertEqual(self.medir(dentro, start=13.001), (190.0, 3, "SIN CONCLUSION"))
+        # El desfase host-VM mueve la ventana: con +10 s no entra ninguna.
+        self.assertEqual(self.medir(dentro, desfase=10.0), (None, 0, "SIN CONCLUSION"))
+
+    def test_agrupacion_de_filas_en_lecturas(self):
+        def filas(*memorias):
+            return [(12.0, {"CPUPerc": "0.12%"}),
+                    *((13.0 + i, {"CPUPerc": "190.00%", "MemUsage": m}) for i, m in enumerate(memorias))]
+        self.assertEqual(self.medir(filas("A", "A", "B", "B", "A"))[1], 3)
+        # Mismo CPUPerc y distinta memoria: son dos lecturas.
+        self.assertEqual(self.medir(filas("A", "B"))[1], 2)
+        # Todas las filas iguales: una sola lectura, que es la que se descarta.
+        self.assertEqual(self.medir([(12.0 + i / 2, {"CPUPerc": "190.00%"}) for i in range(10)]),
+                         (None, 0, "SIN CONCLUSION"))
+
+    def test_filas_sin_numero_y_fichero_vacio(self):
+        for texto in ("--", "nan%", "inf%", ""):
+            basura = [(11.0, {"CPUPerc": texto}), (11.5, {"CPUPerc": texto})]
+            self.assertEqual(self.medir([*basura, *self.lecturas(*[190.0] * 4)]), (190.0, 4, "PASA"), texto)
+        self.assertEqual(self.medir([]), (None, 0, "SIN CONCLUSION"))
+        self.assertEqual(self.medir(self.lecturas()), (None, 0, "SIN CONCLUSION"))
 
     def test_control_ii_completo(self):
         marcas = {"pause": [4.0], "unpause": [6.0], "start": [12.3], "die": [21.1]}
-        stats = self.stats((13.0, 190.0), (15.0, 190.0))
+        stats = self.lecturas(*[190.0] * 4)
         psi = [(12.0, "some ... total=100"), (20.0, "some ... total=900")]
         proc = [(12.0, 1000, 5, 1), (20.0, 5000, 9, 2)]
-        if L.control_cpu(marcas, stats, 0.0, psi, proc, "2,4")[0] != "PASA":
+        veredicto, texto = L.control_cpu(marcas, stats, 0.0, psi, proc, "2,4")
+        if veredicto != "PASA":
             self.fail("SIN CONCLUSION: el control (ii) con presión real no pasa")
+        self.assertIn("CPUPerc medio de la carga 190.00 (4 lecturas, minimo 4, umbral 160)", texto)
         # run_delay sin cambio, PSI sin cambio o sin desfase: SIN CONCLUSION.
         self.assertEqual(L.control_cpu(marcas, stats, 0.0, psi, [(12.0, 1000, 5, 1), (20.0, 1000, 9, 2)], "2,4")[0],
                          "SIN CONCLUSION")
         self.assertEqual(L.control_cpu(marcas, stats, 0.0, [(12.0, "some ... total=100"), (20.0, "some ... total=100")],
                                        proc, "2,4")[0], "SIN CONCLUSION")
         self.assertEqual(L.control_cpu(marcas, stats, None, psi, proc, "2,4")[0], "SIN CONCLUSION")
-        self.assertEqual(L.control_cpu(marcas, self.stats((13.0, 150.0)), 0.0, psi, proc, "2,4")[0], "SIN CONCLUSION")
+        self.assertEqual(L.control_cpu(marcas, stats, 0.0, psi, None, "2,4")[0], "SIN CONCLUSION")
+        self.assertEqual(L.control_cpu(marcas, self.lecturas(*[150.0] * 6), 0.0, psi, proc, "2,4")[0],
+                         "SIN CONCLUSION")
+        self.assertEqual(L.control_cpu(marcas, self.lecturas(*[190.0] * 3), 0.0, psi, proc, "2,4")[0],
+                         "SIN CONCLUSION")
 
     def test_cpuset_de_dos_cpu(self):
         # Condición QA 3: el umbral de 160 supone 2 núcleos.
         marcas = {"pause": [4.0], "unpause": [6.0], "start": [12.3], "die": [21.1]}
-        stats = self.stats((13.0, 190.0), (15.0, 190.0))
+        stats = self.lecturas(*[190.0] * 4)
         psi = [(12.0, "some ... total=100"), (20.0, "some ... total=900")]
         proc = [(12.0, 1000, 5, 1), (20.0, 5000, 9, 2)]
         veredicto, texto = L.control_cpu(marcas, stats, 0.0, psi, proc, "2,4")
@@ -8640,7 +8729,9 @@ class ProcesoNoVerificadoEnL2(unittest.TestCase):
                     if f["fase"] == "carga")
 
     def control(self, datos):
-        stats = [(self.T0 + 13.0, {"CPUPerc": "190.00%"}), (self.T0 + 15.0, {"CPUPerc": "190.00%"})]
+        # La primera lectura se descarta (errata F4-1); quedan 4 de 190.
+        stats = [(self.T0 + 12.5 + i, {"CPUPerc": c, "MemUsage": f"{i}MiB / 256MiB"})
+                 for i, c in enumerate(("0.12%", "190.00%", "190.00%", "190.00%", "190.00%"))]
         psi = [(self.T0 + 12.0, "some ... total=100"), (self.T0 + 20.0, "some ... total=900")]
         return L.control_cpu(self.MARCAS, stats, 0.0, psi, datos["proc_api"], "2,4")[0]
 

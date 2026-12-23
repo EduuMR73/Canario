@@ -7080,6 +7080,9 @@ CARGA_DESDE_S = 12.0
 CARGA_DIE_MAX_S = 22.0
 # Control (ii): CPUPerc medio de la carga por encima del 80 % de 2 núcleos.
 UMBRAL_CPU_CARGA = 160.0
+# Errata F4-1: con menos lecturas de docker stats, SIN CONCLUSION (la mitad de
+# los 8 s de la carga, a una lectura por segundo).
+MINIMO_LECTURAS_CARGA = 4
 # Control (i): al menos una muestra de la sonda de Redis por encima de 1000 ms.
 UMBRAL_SONDA_REDIS_PAUSA_MS = 1000.0
 VUS_CARGA = 3
@@ -7523,19 +7526,34 @@ def control_pausa(marcas, lineas_api, sonda_redis):
 
 
 def cpu_media_carga(muestras, start, die, desfase):
-    """(media, n) del CPUPerc de las muestras de docker stats de la carga con
-    la hora del host dentro de [start, die] (reloj de la VM más el desfase):
-    una muestra fuera de su ventana no entra. muestras: [(hora del host, objeto
-    JSON)]. Media None sin muestras."""
-    valores = [porcentaje(o.get("CPUPerc", "")) for t, o in muestras if start + desfase <= t <= die + desfase]
-    valores = [v for v in valores if v is not None]
+    """(media, n) del CPUPerc de las LECTURAS de docker stats de la carga con
+    la hora del host dentro de [start, die] (reloj de la VM más el desfase).
+    muestras: [(hora del host, objeto JSON)]. Media None sin lecturas.
+
+    Errata F4-1: docker stats escribe cada 0,5 s y mide cada segundo, así que
+    una lectura es un grupo de filas consecutivas con el mismo JSON, con la
+    hora de la primera. La primera lectura del fichero se descarta siempre, y
+    ANTES de la ventana: se calcula sin otra anterior y no mide la CPU de ese
+    momento (sale casi 0 y hunde la media de una carga correcta)."""
+    lecturas = []
+    anterior = None
+    for t, objeto in muestras:
+        valor = porcentaje(objeto.get("CPUPerc", ""))
+        if valor is None or not math.isfinite(valor):
+            continue
+        if objeto != anterior:
+            lecturas.append((t, valor))
+            anterior = objeto
+    valores = [v for t, v in lecturas[1:] if start + desfase <= t <= die + desfase]
     return (statistics.fmean(valores) if valores else None), len(valores)
 
 
-def evaluar_carga_control(cpu_media):
-    """Control (ii), la carga: PASA si el CPUPerc medio supera
-    UMBRAL_CPU_CARGA (el 80 % de 2 núcleos); si no o sin dato, SIN CONCLUSION."""
-    return "PASA" if cpu_media is not None and cpu_media > UMBRAL_CPU_CARGA else "SIN CONCLUSION"
+def evaluar_carga_control(cpu_media, lecturas):
+    """Control (ii), la carga: PASA si hay al menos MINIMO_LECTURAS_CARGA
+    lecturas y su CPUPerc medio supera UMBRAL_CPU_CARGA (el 80 % de 2 núcleos);
+    si no o sin dato, SIN CONCLUSION."""
+    vale = cpu_media is not None and lecturas >= MINIMO_LECTURAS_CARGA and cpu_media > UMBRAL_CPU_CARGA
+    return "PASA" if vale else "SIN CONCLUSION"
 
 
 def control_cpu(marcas, stats_carga, desfase, psi_api, proc_api, cpuset):
@@ -7565,10 +7583,11 @@ def control_cpu(marcas, stats_carga, desfase, psi_api, proc_api, cpuset):
     media, n = cpu_media_carga(stats_carga, s, d, desfase)
     psi, n_psi = psi_en_ventana(psi_api or [], s, d)
     run_delay, n_rd, _, _ = proc_en_ventana(proc_api, s, d)
-    ok = (evaluar_carga_control(media) == "PASA" and psi is not None and psi > 0
+    ok = (evaluar_carga_control(media, n) == "PASA" and psi is not None and psi > 0
           and run_delay is not None and run_delay > 0)
-    texto = (f"CPUPerc medio de la carga {'-' if media is None else f'{media:.0f}'} ({n} muestras, umbral "
-             f"{UMBRAL_CPU_CARGA:.0f}); PSI some diferenciado {psi} us ({n_psi} muestras); run_delay del hilo del "
+    cifra = "-" if media is None else f"{media:.2f}"
+    texto = (f"CPUPerc medio de la carga {cifra} ({n} lecturas, minimo {MINIMO_LECTURAS_CARGA}, "
+             f"umbral {UMBRAL_CPU_CARGA:.0f}); PSI some diferenciado {psi} us ({n_psi} muestras); run_delay del hilo del "
              f"bucle {run_delay} ns ({n_rd} muestras)" + aviso)
     return ("PASA" if ok else "SIN CONCLUSION"), texto
 
