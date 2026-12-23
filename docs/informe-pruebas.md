@@ -496,6 +496,37 @@ Si durante una orden de F4 se usa el PC o corre Claude Code, esa orden es SIN CO
 - El porqué: la L6 × 3 del 07/12 quedó con las precondiciones incumplidas por sesiones de Claude Code en las tres repeticiones. La regla se escribe antes de medir para no decidirla a la vista del dato.
 - El hash del criterio de F4 pasa a ser el del commit que añade este apartado, y sustituye a `140f1cd` donde el apartado anterior dice "este commit".
 
+### Errata F4-1: la primera lectura de docker stats en el control (ii) (23/12/2026, escrita antes de medir F4)
+
+Cambia solo el cálculo de la CPU media del contenedor de carga, en el control (ii) del criterio H7-L2: qué muestras entran y cuántas hacen falta. El umbral (más de 160), la carga, las ventanas, PSI, `run_delay` y los pasos 1 a 4 no cambian. Tiene el visto bueno de seguridad y QA, con condiciones que están aplicadas aquí.
+
+**Cuándo se escribe.** Después de ver el control de integración previo a F4 (una L2 × 1 desde `a1c9e16`, el 23/12) y antes de medir F4. La regla nace de ese dato y hace más fácil el PASA: se declara. Ese control dio PASA con la regla anterior y también lo da con la nueva, así que no rescata ningún fallo.
+
+**El dato.** La CPU media fue 161,04, con 14 filas de docker stats: 0,12, 189,98, 187,78, 188,69, 181,09, 191,35 y 188,26, cada valor dos veces. La última fila entró en la ventana por 1,9 ms. Sin ella la media es 158,94 y el control habría dado SIN CONCLUSION con la misma carga.
+
+**La causa probable.** Es del instrumento, no de la carga: k6 corrió sus 8,0 s dentro de una ventana de 8,09 s.
+- Medido: en esa ejecución, los cuatro contenedores de la pila también empiezan con una lectura casi nula (API 0,08; Caddy 0,01; PostgreSQL 0,16; Redis 0,21).
+- Inferido, sin una prueba aparte que lo demuestre: la primera lectura de `docker stats` se calcula sin otra anterior con la que comparar, así que no mide la CPU de ese momento.
+- `docker stats` escribe una fila cada 0,5 s, pero mide más o menos cada segundo: las 14 filas eran 7 lecturas.
+
+**Regla que sustituye a la anterior**, solo para la CPU del control (ii):
+
+> Se quitan las filas de docker stats sin `CPUPerc` numérico y finito. Una lectura es un grupo de filas consecutivas de las restantes con el mismo JSON, y su hora es la de su primera fila. Se descarta siempre la primera lectura del fichero, antes de aplicar la ventana. Cuentan, una vez cada una, las demás con hora, corregida con el desfase entre el host y la VM, en [`start`, `die`], extremos incluidos. Vale si hay al menos 4 lecturas y su media aritmética es mayor que 160. Con menos de 4, SIN CONCLUSION. PSI y `run_delay` no cambian.
+
+El mínimo de 4 es nuevo y endurece el control: antes bastaba una muestra. Es la mitad de los 8 s de carga, a una lectura por segundo.
+
+**Límites declarados.**
+- No se ve la CPU anterior a la primera lectura (unos 1,6 s en ese control).
+- Si `docker stats` se corta después de 4 lecturas, el resto de la ventana queda sin medir.
+- Dos lecturas reales seguidas con el mismo JSON cuentan como una: baja el número de lecturas y puede mover la media en los dos sentidos. En ese control las 7 fueron distintas.
+
+**Qué se exige antes de F4.**
+- Este apartado, con push antes del commit del código.
+- El commit del código solo cambia `tests/estres/lanzar.py` y `tests/estres/test_lanzar.py`, con sus unitarias en verde.
+- Los ficheros guardados del control del 23/12, recalculados con el código nuevo, dan 6 lecturas, una media de 187,86 y PASA. No se repite la L2 × 1, porque no cambia la captura, solo el cálculo posterior.
+
+**Qué commit cuenta.** El hash del criterio de F4 pasa a ser el del commit que añade este apartado, y sustituye al del apartado anterior. La L2 × 3 se lanza desde el commit del código: `git diff --name-only` entre los dos solo puede dar esos dos ficheros. La L3 × 3 sigue en `6433dcb`, y su evidencia cita el hash de este apartado. Desde el push del código, el `git ls-remote` de `diag/h7-l2` da el commit del código o uno posterior, no el de este apartado: se guardan los dos hashes y `git merge-base --is-ancestor <hash de este apartado> <hash del ls-remote>`, que tiene que terminar con código 0.
+
 ### Congelación de P6 (25/11/2026, escrita antes de medir)
 
 Producción en `e2bd349` con PostgreSQL 18.7, desplegada el 25/11/2026 a las 18:49 UTC. Las cifras salen de P5 en producción, desde la red B, a las 19:33 UTC (300 respuestas, 0 errores), y se congelan como literales en `tests/produccion/lanzar.py`: `P5_P50_MS = 428.0`, `P5_P95_MS = 634.4`, `P5_MAX_MS = 961.7` y `P6_P50_B_MAX_MS = 856.0` (2 × p50). La latencia de B es sobre todo la de la red móvil; por eso P6 se compara con esta línea base y no con un umbral absoluto. Las vecinas son 5, con el HMAC `210d0bba62fb47aca06fded4221abf56685b24cf31f2c17c84740b040abd16d2`.
