@@ -1517,3 +1517,90 @@ Producción en `e2bd349` con PostgreSQL 18.7, desplegada el 25/11/2026 a las 18:
 ### Severidad del hallazgo
 
 El hallazgo de L2 y L3b, "Agotar los hilos de la API con logins", queda en `docs/threat-model.md` §8 con severidad OWASP **ALTA**, en estado ABIERTO, como manda la sección 3. Se aplica E13: no hay información de negocio, así que se usa el impacto técnico. Los factores y la revisión están en esa entrada.
+
+## 9. Resultados de F4 (24/12/2026)
+
+Esta sección se añade después de medir y no toca nada de lo anterior. El número 8 queda libre para los resultados del bloque 1, que están en la rama `fix/login-argon2` (`053146a`) y no en esta. Los criterios son los de "H7-L2 y su criterio", "L3 con guarda y su criterio" y "Uso del PC durante F4", con las erratas F4-1 a F4-5. Hash del criterio: `532b47668d1ef9f23d2b6ca2a94292c66aa70235`. Cada cifra se cita con su línea en la consola guardada ("l2 l.196" es la línea 196 de `canario_f4_l2_salida.txt`; "l3", la de `canario_f4_l3_salida.txt`; "ctl", la de `canario_f4_control_salida.txt`) o dice de dónde sale.
+
+**F4 es diagnóstica.** No sustituye a la L2 del 04/12, que sigue en FALLA, ni a la L3 del 04/12, que sigue en SIN CONCLUSION. No cambia el estado de "Agotar los hilos de la API con logins" (`docs/threat-model.md` §8): sigue ABIERTA, con severidad ALTA. La L2 × 3 en PASA no cumple la regla Mitigada de la cuarta congelación, por dos motivos: `7c577be` está fuera de su cadena de commits, porque cambia `tests/estres/`, así que esta L2 no cuenta para esa regla; y la regla pide también la L3b-b, que el 04/12 quedó en SIN CONCLUSION. En esta rama, la l.782 del threat model aún dice "pendiente de medir"; el texto con lo medido está en `053146a`.
+
+| Orden (24/12, UTC) | Commit | Resultado | Lo que dice |
+|---|---|---|---|
+| Control L2 × 1 de la errata F4-5 (14:32:06 a 14:40:43) | `7c577be` | Cumple los puntos 1 a 7: se sigue | `repeticion 1, l2: PASA` (ctl l.84). `RESULTADO GLOBAL: NO OK` (ctl l.98) es lo esperado con una repetición. No da veredicto |
+| L2 × 3 (14:47:26 a 15:11:22) | `7c577be` | PASA | PASA en las 3 repeticiones (l2 l.188-190), `PASA  l2: PASA` (l2 l.196) y `RESULTADO GLOBAL: OK` (l2 l.204) |
+| H7-L2, sobre esa L2 × 3 | `7c577be` | SIN CONCLUSION | Decide el paso 3: N = 0. Ver abajo |
+| L3 × 3 con guarda (15:23:46 a 15:55:25) | `6433dcb` | PASA | PASA en las 3 repeticiones (l3 l.131-133), `PASA  l3: PASA` (l3 l.135) y `RESULTADO GLOBAL: OK` (l3 l.143) |
+
+**Control de la errata F4-5.** El control (i) da un solape máximo de 1943,8 ms (umbral 1000; ctl l.70) y el (ii), una CPU media de 187,35 en 6 lecturas (umbral 160; ctl l.71). En `carga`, N = 0 (ctl l.68). Los tramos de Windows suman 0 s en `base` y en `carga`. Lo que la errata F4-2 pide publicar: p95 de las víctimas en la INUNDACIÓN de 41 ms en denuncia, 29 en seguimiento y 25 en `web_seguimiento`, sin errores ni descartes (ctl l.36, 39 y 42); en `carga`, `sonda_salud` da un p95 de 12 ms, la sonda directa 10 ms y Redis usa el 2 % de una CPU (ctl l.68); la sonda de Redis, un p95 de 0,848 ms (`fases.csv`); sonda del login de B, 3 de 24 admitidas (ctl l.54).
+
+**L2 × 3.** El ataque existe (B2) en las 3 repeticiones: el p95 del login inundado es de 2046, 2047 y 2048 ms, por encima de 1500. Recibe 153,1 respuestas por segundo, contando los 503, que son 11479, 11651 y 11680 de 18367 (l2 l.44, 100 y 152). Las víctimas, que son las tres rutas del denunciante, no tienen errores ni descartes; el login del personal de B sí recibe 503 (abajo). Sus p95 en la INUNDACIÓN, por repetición:
+
+| Víctima | p95 (ms) | SLO (ms) | Consola |
+|---|---|---|---|
+| denuncia | 45, 43 y 46 | 1000 | l2 l.36, 92 y 144 |
+| seguimiento | 31, 30 y 31 | 500 | l2 l.39, 95 y 147 |
+| `web_seguimiento` | 26, 25 y 27 | 300 | l2 l.42, 98 y 150 |
+
+Tampoco hay degradación (B1), la regla que falló el 04/12 en las tres víctimas; ese día, además, la mediana de errores llegó al 1,00 % en denuncia y `web_seguimiento` (`053146a`). Con la mediana de los p95: denuncia, 45 <= max(2 × 25, 25 + 100) = 125; seguimiento, 31 <= max(2 × 6, 6 + 100) = 106; `web_seguimiento`, 26 <= max(2 × 4, 4 + 100) = 104 (BASE en l2 l.35, 38, 41, 91, 94, 97, 143, 146 y 149). La base de denuncia varía entre repeticiones (25, 13 y 31 ms), sin causa atribuida; con la más baja el límite sería 113 y el resultado no cambia.
+
+Sonda del login de B (información): 20 de 72 admitidas, 0,28, frente a c/λ = 0,43 (l2 l.191). M1 no aplica, porque no hay FALLA (l2 l.195).
+
+**H7-L2, SIN CONCLUSION por el paso 3.** Los datos salen de `fases.csv`.
+- El paso 1 no decide: los campos de validez están a 0, no hay celdas vacías, `arranques_redis_vistos` es 1 en las 12 filas, no hay nada dentro de la ventana de arranque y la anti-fuga da PASA (l2 l.186). Los controles de F4 dan PASA (l2 l.69-72): (i), un solape máximo de 1971,8 ms; (ii), una CPU media de 186,91 en 7 lecturas. En `carga` hay muestras de la sonda de Redis, de `run_delay` y de PSI en las 3 repeticiones (l2 l.63-66, 119-122 y 171-174). Los tramos de Windows suman 0,000 s en cada `base` y `carga` (errata F4-4), y no hay ninguna línea `AVISO limitador` ni de fallo del detector de docker events.
+- El paso 2 tampoco: `limitador_permiso` es 0 en todas las filas y no hay ninguna línea `murio redis`.
+- En el paso 3, `limitador_no_disponible` es 0 en la fase `carga` de las 3 repeticiones (l2 l.68, 124 y 176) y hacen falta 20 eventos. El criterio para ahí.
+- Los únicos eventos del limitador en toda la orden son los 28 de `cal` en la repetición 1, los que provoca la pausa de Redis del control (i).
+
+Información, sin veredicto: en `carga`, `sonda_salud` da un p95 de 10, 11 y 12 ms, la sonda directa 12, 10 y 10 ms, y Redis usa el 2 % de una CPU (l2 l.68, 124 y 176). H14 cuadra en las 3 repeticiones (l2 l.56, 112 y 164).
+
+**Qué significa.** El `limitador_no_disponible` del 04/12 (0, 155 y 299 eventos por repetición en la L2; 78, 0 y 663 en la L3) no ha aparecido en la `carga` de la L2 × 3, en la de los cinco controles ni en la L3 × 3. La L3 no se compara directamente, porque la guarda deja unos 2 s de cada 60 sin carga. Eso no confirma ni refuta H7-L2, y no demuestra que el fallo haya desaparecido. No se sabe qué cambió desde el 04/12. Hay al menos dos diferencias conocidas en la L2: la instrumentación de F2 (sondas, lectores de `/proc` y, en la `cal` de la repetición 1, la pausa de Redis y la carga de CPU), que no estaba el 04/12, y la versión de Docker (errata F4-2). `app/` es el mismo. No se atribuye causa a ninguna. El control del 23/12, con la instrumentación y la versión anterior de Docker, tampoco tuvo eventos en `carga`.
+
+**L3 × 3 con guarda.** En cada repetición:
+
+| | Rep. 1 | Rep. 2 | Rep. 3 | Consola |
+|---|---|---|---|---|
+| Oráculo por IP y ventana (1000 pares) | PASA | PASA | PASA | l3 l.37, 72 y 107 |
+| Controles C1 a C5 | PASA | PASA | PASA | l3 l.38, 73 y 108 |
+| Omisiones de la guarda | 3003 | 3001 | 3002 | l3 l.39, 74 y 109 |
+| Inicios entre 0,95 y 1,0 s de una frontera | 0 | 0 | 0 | l3 l.39, 74 y 109 |
+| Aceptadas ambiguas | 0 | 0 | 0 | l3 l.40, 75 y 110 |
+| Respuestas 503 | 0 | 0 | 0 | l3 l.45, 80 y 115 |
+
+No hay ninguna línea `ATENCION`. El resultado es compatible con que las SIN CONCLUSION del 04/12 vinieran de las ambiguas, pero no lo demuestra. **L3 con guarda no acredita el limitador en [F - 1 s, F + 1 s]** (l3 l.134), y hasta que exista la unitaria pendiente de `app/limitador.py` este PASA no se cita como evidencia del limitador. El máximo deslizante, 61 en las 3 repeticiones (l3 l.43, 78 y 113), no se compara con el del 04/12.
+
+**Entorno.**
+- Uso del PC: Eduardo declaró "no" al terminar cada orden, y ni al empezar ni al terminar había abierto ningún programa de la lista (el script busca `msedge`; había procesos `msedgewebview2`, el componente WebView2, que no es el navegador). El PC llevaba 514,9 s sin teclado ni ratón al acabar el control, 1434,7 s al acabar la L2 × 3 y 1897,3 s al acabar la L3 × 3.
+- Versiones de Docker, Compose y kernel: las de la columna del 24/12 de la errata F4-2, iguales antes y después de las tres órdenes.
+- Mantenimiento y exámenes en la L2 × 3: 0,000 s en cada `base` y `carga` de las 3 repeticiones, según `solape_windows.py` (con el SHA-256 de la errata F4-4).
+- En la L3 × 3 no hay ningún tramo que publicar durante la orden: el último evento de `eventos_windows.csv` es el fin de un mantenimiento, a las 15:21:54 UTC, antes de empezar.
+
+**Qué sigue.** Por el tope de la errata F4-5, ni la L2 × 3 ni la L3 × 3 se repiten dentro de F4. H7-L2 se queda sin causa elegida, y el arreglo de F5 se decide con los revisores, declarando que la causa no está confirmada. El control de F5 sobre `40e1b88`, su mecanismo y su congelación propia siguen como están. Riesgo conocido, y ya con indicios: F4 ha medido el mismo `app/` que `40e1b88` (`git diff --name-only` solo da `docs/` y `tests/estres/`) y el fallo no ha aparecido en ninguna de las 8 fases `carga` de L2 (5 controles y 3 repeticiones). Si tampoco aparece en el control de F5, ese control no demuestra que el arreglo funcione, y un PASA posterior no se cita como prueba del arreglo.
+
+**Evidencia** (`docs/consolas-f4/`). Por cada orden, la copia (`canario_f4_<x>_salida.txt`) y el tee convertido a UTF-8 con LF (`canario_f4_<x>_utf8.txt`), idénticos byte a byte. Se publican, y no son secretos: rutas `C:\Users\ASUS\...`, ids de imagen y de cgroup, e IP de laboratorio, como en el bloque 1; y en `evidencia_git.txt`, las versiones de Docker y del kernel y los segundos sin teclado ni ratón. SHA-256 de cada par:
+
+| Consola | Líneas | SHA-256 (copia = tee convertido) |
+|---|---|---|
+| `canario_f4_control` | 98 | `e9f52258cae751b3bb6c5e34b31cd1ead7b695454891f32926f8391f3485c025` |
+| `canario_f4_l2` | 204 | `1a8ca81d71b73984d754da8b23f449bd7962d18e3ee1757ee3ae0458fec84575` |
+| `canario_f4_l3` | 143 | `9e9adbf3065c69d4486b12d463a1e7b1b0a535825e99f21d0d049a9b750fbdba` |
+
+También `evidencia_git.txt` de cada orden y `fases.csv` del control y de la L2 × 3 (la L3 no lo genera), convertidos a UTF-8 sin BOM y con LF:
+
+| Fichero | Original | Publicado |
+|---|---|---|
+| `canario_f4_control_evidencia_git.txt` | `9307170b4c4d05f943b68cf6cb6ba9a42ab7dad463d60d5ddc39f8b0433c3131` | `0474a9218532dadd3b00fb31b442e536fc7244c8539c447761688ca7c919b800` |
+| `canario_f4_control_fases.csv` | `5f93e39de5c0d8ab8df5d8d8007078989947d7b5a1e63f31a53ecb46c0b7123d` | `5f93e39de5c0d8ab8df5d8d8007078989947d7b5a1e63f31a53ecb46c0b7123d` |
+| `canario_f4_l2_evidencia_git.txt` | `4fca9aca9e50050dd5dd85e105f9bc2bf509373aad8da9d7f54e33f67b0f89c1` | `6848f5c50f281f29357659706455f2367ffc9e6e17d796434167c316560584b7` |
+| `canario_f4_l2_fases.csv` | `a5280e3f041a2a40aa44d159c7f7014f5357122d2d23671cd774a78b8b5de136` | `a5280e3f041a2a40aa44d159c7f7014f5357122d2d23671cd774a78b8b5de136` |
+| `canario_f4_l3_evidencia_git.txt` | `94b287acecd6e960274fb9e84fedc9e6ef06ce5bbac399e4eb96918764ad927a` | `a106641e8c704bbfca82ef32b78bfdf3aec897e353a2db434f1f06b86874970c` |
+
+Fuera del repositorio, en las carpetas `control_x1_20261224_153206`, `l2_x3_20261224_154726` y `l3_x3_20261224_162346`, quedan los `k6.csv`, los logs, los eventos de Windows y las listas de procesos, porque pesan o porque enseñan el software instalado o la actividad del equipo. SHA-256 de los que sostienen un resultado:
+
+| Fichero | SHA-256 |
+|---|---|
+| `eventos_windows.csv` (control) | `5d49a5face8daf02327dc7295b5c4e80e206720a2b8fdd1982306e20914979f0` |
+| `eventos_windows.csv` (l2) | `750b8b0348e8a7d2181e7248c8b72ed38fcfa6af93ea4b2b61248a928a7e0322` |
+| `eventos_windows.csv` (l3) | `bc6d550e50cac16583fb023f720cb934fbacdc689b8b08939a7f402e2d271953` |
+| `k6.csv` de la L3, repetición 1 | `ba72f7b8ad9d47107d26d820fc5b9e06ff60affeabb41c101bd7f92f5049ebfa` |
+| `k6.csv` de la L3, repetición 2 | `c685bae53b8f1c80a071421522119e42c570fab1f08d91a24b6e2877b22c79f2` |
+| `k6.csv` de la L3, repetición 3 | `be454073bdd4ac20f5da0e76bdd81ac6c99c78ce7d7da4eb4bb8a2003592b294` |

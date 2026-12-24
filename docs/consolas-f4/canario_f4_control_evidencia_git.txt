@@ -1,0 +1,21 @@
+orden: control (--l2 --t 0.0196 --repeticiones 1)
+versiones antes: 29.10.2|29.10.2|6.6.87.2-microsoft-standard-WSL2|Docker Desktop 4.103.0 (249122)|5.8.1
+inicio UTC: 2026-12-24T14:32:06
+criterio: 532b47668d1ef9f23d2b6ca2a94292c66aa70235
+ls-remote diag/h7-l2: 7c577be2c867c2ed636c5ecbe57eb16331a24547	refs/heads/diag/h7-l2
+ls-remote diag/h7-l2: 7c577be2c867c2ed636c5ecbe57eb16331a24547	refs/heads/diag/h7-l2
+HEAD: 7c577be2c867c2ed636c5ecbe57eb16331a24547
+git diff --name-only 40e1b88 HEAD:
+docs/informe-pruebas.md
+tests/estres/lanzar.py
+tests/estres/sonda_directa.js
+tests/estres/test_lanzar.py
+merge-base --is-ancestor criterio remoto: codigo 0
+git diff --name-only 532b47668d1ef9f23d2b6ca2a94292c66aa70235 HEAD:
+tests/estres/lanzar.py
+tests/estres/test_lanzar.py
+fin UTC: 2026-12-24T14:40:43
+versiones despues: 29.10.2|29.10.2|6.6.87.2-microsoft-standard-WSL2|Docker Desktop 4.103.0 (249122)|5.8.1
+segundos sin teclado ni raton al terminar: 514.921
+programas de la lista al terminar: ninguno
+uso del PC declarado al terminar: no
