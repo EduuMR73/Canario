@@ -3042,6 +3042,12 @@ LISTA_IGNORE = (
     "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_pico_1_utf8.txt:generic-api-key:13\n"
     "eaae74463585272ca87a8053571cffe666a10e31:docs/informe-pruebas.md:generic-api-key:330\n"
     "4ce49e0589768bbcaa29124a2157f29602be2a83:tests/security/verificar_copias.py:generic-api-key:1146\n"
+    "64550ed258615f982ad2de78d03f29ad15e6860c:docs/consolas-f4/canario_f4_control_salida.txt:generic-api-key:13\n"
+    "64550ed258615f982ad2de78d03f29ad15e6860c:docs/consolas-f4/canario_f4_control_utf8.txt:generic-api-key:13\n"
+    "64550ed258615f982ad2de78d03f29ad15e6860c:docs/consolas-f4/canario_f4_l2_salida.txt:generic-api-key:13\n"
+    "64550ed258615f982ad2de78d03f29ad15e6860c:docs/consolas-f4/canario_f4_l2_utf8.txt:generic-api-key:13\n"
+    "64550ed258615f982ad2de78d03f29ad15e6860c:docs/consolas-f4/canario_f4_l3_salida.txt:generic-api-key:13\n"
+    "64550ed258615f982ad2de78d03f29ad15e6860c:docs/consolas-f4/canario_f4_l3_utf8.txt:generic-api-key:13\n"
     "/c/docs/consolas-bloque1/canario_l2_1_salida.txt:generic-api-key:13\n"
     "/c/docs/consolas-bloque1/canario_l2_1_utf8.txt:generic-api-key:13\n"
     "/c/docs/consolas-bloque1/canario_l3_1_salida.txt:generic-api-key:13\n"
@@ -4579,7 +4585,7 @@ MUTANTES = [
      (f"{IGNORE_GITLEAKS} con una huella global sobre un fichero sin sha256 ni linea literal: "
       "tests/security/verificar_copias.py")),
     (218, nuevo_al_final(IGNORE_GITLEAKS, "docs/informe-pruebas.md:330\n"),
-     f"{IGNORE_GITLEAKS} con una entrada mal formada (ni 3 ni 4 campos): linea 32"),
+     f"{IGNORE_GITLEAKS} con una entrada mal formada (ni 3 ni 4 campos): linea 38"),
     (219, nuevo_al_final(IGNORE_GITLEAKS, "4ce49e0589768bbcaa29124a2157f29602be2a83:"
                                           "tests/security/verificar_copias.py:generic-api-key:1173\n"),
      f"{IGNORE_GITLEAKS} distinto de la lista literal"),
