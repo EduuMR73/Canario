@@ -611,6 +611,33 @@ Publica el segundo control, permite repetirlo una vez y añade reglas para lo qu
 
 **La repetición y el commit.** Cuenta la primera ejecución completa del control posterior a esta errata, y se sigue con la L2 × 3 solo si cumple los puntos 1 a 7 y los límites de arriba. Si PARA, no se repite sin otra errata. El hash del criterio de F4 pasa a ser el del commit que añade este apartado, y sustituye al de la errata F4-3. El control y la L2 × 3 se lanzan desde ese commit, con el mismo código que `60aeed6`. La evidencia de la L3 × 3 cita este hash.
 
+### Errata F4-5: la muestra que cruza la pausa en el control (i), y tope de F4 (24/12/2026, escrita después de tres controles y antes de medir F4)
+
+Cambia solo qué muestras de la sonda de Redis cuentan en el control (i) del criterio H7-L2, permite repetir el control una vez y fija un tope para F4. No cambian la pausa, el umbral de 1000 ms, la exigencia de al menos 1 evento `plazo` o `conexion`, los pasos 1 a 4, el control (ii) ni las erratas F4-1 a F4-4 en lo demás.
+
+**Lo que pasó.** El control de la errata F4-4 se hizo el 24/12 desde `948e3b5`, de 14:05:17 a 14:13:55 UTC (carpeta `control_x1_20261224_150517`, fuera del repositorio), y PARA por el punto 2: el control (i) dio SIN CONCLUSION, con "1 muestras de la sonda de Redis en la pausa (maxima 1 ms)". Lo demás se cumplió: los puntos 1 y 3 a 7, 0 s de tramos de Windows en `base` y `carga`, y N = 0 en `carga`.
+
+**El dato.** La sonda sí vio la pausa: una muestra tardó 1994,6 ms. El código solo contaba las que empiezan entre las marcas `pause` y `unpause` de docker events, y esa empezó 9,0 ms antes de `pause`. En los otros tres controles, la muestra larga empezó 14,1, 15,5 y 28,6 ms después. En los cuatro acaba entre 0,8 y 1,2 ms antes de `unpause`. Inferido: Docker escribe la marca `pause` con Redis ya congelado, y con una muestra cada 100 ms la regla anterior falla por azar al menos un 9 % de las veces.
+
+**Regla que sustituye a la anterior**, solo para la sonda del control (i):
+
+> Vale si al menos una muestra `noauth` o `plazo` de la sonda de Redis solapa la pausa más de 1000 ms. El solape de una muestra es `min(inicio + latencia, unpause) - max(inicio, pause)`. Los solapes de varias muestras no se suman.
+
+Nace de este fallo y hace pasar este control: se declara. No solo afloja: antes valía una muestra larga que empezara justo antes de `unpause`, y ahora no.
+
+**Qué se exige antes de repetir.** Este apartado, con push antes del commit del código. El commit del código solo cambia `tests/estres/lanzar.py` y `tests/estres/test_lanzar.py`, con sus unitarias en verde. Recalculados con el código nuevo, los cuatro controles (el del 23/12 y los tres del 24/12) dan solapes de 1986,0, 1980,9, 1959,5 y 1985,6 ms y PASA en el control (i). El control se repite, y no basta con recalcular, porque la regla nueva rescata un fallo y hay que probarla con datos que no se han visto.
+
+**Límite declarado en el control (ii), sin cambiar su regla.** Si una segunda lectura de `docker stats` saliera casi nula, con 6 lecturas la media bajaría a unos 157 y daría SIN CONCLUSION. No ha pasado en ninguno de los cuatro controles.
+
+**Tope de F4**, fijado antes de repetir el control y sustituyendo a lo que las reglas anteriores permitían repetir con errata:
+- El control se repite una sola vez. Si PARA, no hay otra errata para repetirlo y la L2 × 3 no se lanza. Una PARADA antes de la pila se repite libremente.
+- Si el control cumple los puntos 1 a 7 pero supera los límites de tramos de la errata F4-4, o no se pueden calcular, no se repite: se corrige la preparación, se anota junto a la evidencia y la L2 × 3 se lanza sin otra errata. Sustituye a lo que pedía la errata F4-4 tras el control. Los límites de la propia L2 × 3 no cambian: si le pasa a ella, es SIN CONCLUSION.
+- La L2 × 3 y la L3 × 3 se hacen una vez cada una. Una PARADA antes de la pila se repite libremente, como hasta ahora. Cualquier otro resultado se publica y no se repite dentro de F4. La L3 × 3 no depende del control ni del resultado de la L2 × 3.
+- Si H7-L2 queda SIN CONCLUSION, también por tener menos de 20 eventos (paso 3), o si la L2 × 3 no llega a lanzarse, se publica así, sin elegir causa. El arreglo de F5 se decide entonces con los revisores y la evidencia que haya, declarando que la causa no está confirmada. En los cuatro controles, N = 0 en `carga`: ese resultado es posible y se sabe antes de medir.
+- El tope no rebaja F5: su control sobre `40e1b88`, su mecanismo y su congelación propia siguen como están. Siguen vigentes "Qué no es un arreglo" (l.387), la L2 × 1 con `--d2` si sale ZONA GRIS (l.449), explicar una FALLA o una línea `ATENCION` de la L3 antes de F5 (l.475 y l.477) y que una orden con uso del PC no elige el arreglo (l.492).
+
+**Qué commit cuenta.** El hash del criterio de F4 pasa a ser el del commit que añade este apartado, y sustituye al de la errata F4-4. El control y la L2 × 3 se lanzan desde el commit del código, y no desde `60aeed6`: `git diff --name-only` entre los dos solo puede dar `tests/estres/lanzar.py` y `tests/estres/test_lanzar.py`. La L3 × 3 sigue en `6433dcb`, y su evidencia cita el hash de este apartado.
+
 ### Congelación de P6 (25/11/2026, escrita antes de medir)
 
 Producción en `e2bd349` con PostgreSQL 18.7, desplegada el 25/11/2026 a las 18:49 UTC. Las cifras salen de P5 en producción, desde la red B, a las 19:33 UTC (300 respuestas, 0 errores), y se congelan como literales en `tests/produccion/lanzar.py`: `P5_P50_MS = 428.0`, `P5_P95_MS = 634.4`, `P5_MAX_MS = 961.7` y `P6_P50_B_MAX_MS = 856.0` (2 × p50). La latencia de B es sobre todo la de la red móvil; por eso P6 se compara con esta línea base y no con un umbral absoluto. Las vecinas son 5, con el HMAC `210d0bba62fb47aca06fded4221abf56685b24cf31f2c17c84740b040abd16d2`.
