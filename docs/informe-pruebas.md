@@ -527,6 +527,51 @@ El mínimo de 4 es nuevo y endurece el control: antes bastaba una muestra. Es la
 
 **Qué commit cuenta.** El hash del criterio de F4 pasa a ser el del commit que añade este apartado, y sustituye al del apartado anterior. La L2 × 3 se lanza desde el commit del código: `git diff --name-only` entre los dos solo puede dar esos dos ficheros. La L3 × 3 sigue en `6433dcb`, y su evidencia cita el hash de este apartado. Desde el push del código, el `git ls-remote` de `diag/h7-l2` da el commit del código o uno posterior, no el de este apartado: se guardan los dos hashes y `git merge-base --is-ancestor <hash de este apartado> <hash del ls-remote>`, que tiene que terminar con código 0.
 
+### Errata F4-2: Docker Desktop se actualizó antes de medir F4 (24/12/2026, escrita antes de medir)
+
+Añade un control de integración antes de la L2 × 3 y cambia el commit desde el que se mide. No cambia la hipótesis, los pasos 1 a 4, los controles (i) y (ii), sus umbrales ni la regla de la errata F4-1.
+
+**Qué ha cambiado.** La noche del 23/12, después del control de ese día y antes de medir F4, Docker Desktop se actualizó. El 24/12 se reinició Windows, porque WSL no respondía.
+
+| | Control del 23/12 | Desde el 24/12 |
+|---|---|---|
+| Docker Desktop | 4.77.0 | 4.103.0 |
+| Cliente de Docker | 29.5.3 | 29.10.2 |
+| Servidor de Docker | no consta | 29.10.2 |
+| Compose | 5.1.4 | 5.8.1 |
+| Kernel de la VM | 6.6.87.2 | 6.6.87.2 |
+
+Las versiones del 23/12 salen de los logs de Docker Desktop (`install-log.txt` y `log/vm/init.log.20261223-192601.741`).
+
+**Por qué se repite el control.** La errata F4-1 dice que la L2 × 1 no se repite "porque no cambia la captura". Ese motivo ya no vale: la captura sale de `docker stats` y `docker events`, y Docker ha cambiado. No hay ningún indicio de que la captura falle con la versión nueva: no está comprobado, y se comprueba antes de gastar la L2 × 3. `--lectura-proc` dio OK el 24/12 desde `60aeed6`, pero solo levanta la API y lee `/proc`.
+
+**El control.** Una L2 × 1, con el PC sin usar y Claude Code cerrado, como en F4:
+
+`python tests\estres\lanzar.py --l2 --t 0.0196 --repeticiones 1`
+
+Es un control del instrumento. Se publica, pero no es una orden de F4, no da veredicto de H7-L2 y no cuenta como "la primera ejecución completa", aunque sea posterior a esta errata.
+
+**Cómo se lee, fijado antes de verlo.** Se SIGUE con la L2 × 3 solo si se cumple todo:
+1. El control positivo inicial y el final salen completos, con sus 8 líneas en PASA cada uno.
+2. `H7-L2, controles de F4 (carga con 3 VUs): PASA`. El (ii) da además 10 lecturas o menos: la ventana es de unos 8 s y se espera una lectura por segundo, así que más de 10 diría que la cadencia o la agrupación de F4-1 han cambiado.
+3. `fases.csv` tiene 4 filas, sin celdas vacías y con `arranques_redis_vistos = 1` en todas, y ninguna condición del paso 1 da SIN CONCLUSION.
+4. Distinguiendo mayúsculas y minúsculas (`Select-String -CaseSensitive`), ninguna línea contiene `AVISO`, `PARADA`, `ERROR INESPERADO` ni `murio`, y la línea `anti-fuga` da PASA. `descartes con aviso` y `regla de parada` son texto normal.
+5. La línea final de la L2 es exactamente `SIN CONCLUSION l2: SIN CONCLUSION (solo 1 repeticiones (A1 exige 3))`, sin otro motivo. Es la única línea que empieza por `SIN CONCLUSION`, y ninguna empieza por `FALLA`. Las líneas `   repeticion 1, l2: ` dicen `PASA` o `FALLA` sin motivo entre paréntesis, nunca `SIN CONCLUSION`: con una sola repetición, la línea final no enseña si faltó el ataque o si los oráculos no concluyen.
+6. La limpieza, el repo y el commit dan PASA.
+7. No se usó el PC ni corrió Claude Code durante el control, y las versiones de antes y de después son las de la columna del 24/12.
+
+`RESULTADO GLOBAL: NO OK` es lo esperado con una repetición y no decide nada. Cualquier otro resultado PARA: se explica la causa, y no se repite el control ni se cambia un umbral sin otra errata. Una PARADA antes de la pila se repite libremente.
+
+El resultado de las víctimas, N, las sondas y la CPU de Redis se publican, pero no deciden si se sigue, y el criterio de F4 no se cambia por ellos.
+
+**Límites declarados.**
+- El control no prueba lo que solo pasa en las repeticiones 2 y 3: `down -v`, el arranque con `--no-build` y la comprobación de que la imagen es la misma (E18). Si eso falla con el Docker nuevo, se verá en la L2 × 3, que quedaría en PARADA y solo se repetiría con errata.
+- No se comparan las latencias con las del control del 23/12 ni con las del día 1. El veredicto de F4 vale para las versiones de la columna del 24/12.
+
+**Versiones fijas.** El control, la L2 × 3 y la L3 × 3 se hacen con las versiones de la columna del 24/12, y se guardan antes y después de cada orden. Si cambia alguna, no se lanza la orden siguiente sin otra errata. Si cambia durante una orden, esa orden es SIN CONCLUSION.
+
+**Qué commit cuenta.** El hash del criterio de F4 pasa a ser el del commit que añade este apartado, y sustituye al de la errata F4-1. El control y la L2 × 3 se lanzan desde ese mismo commit, y no desde `60aeed6`: `git diff --name-only 60aeed6 HEAD` solo puede dar `docs/informe-pruebas.md`, así que el código medido es el de `60aeed6`. Hasta que acabe la L2 × 3 no se añade ningún commit a `diag/h7-l2`, salvo otra errata que solo toque `docs/informe-pruebas.md`, como la que exige un control que PARA; en ese caso, el hash del criterio pasa a ser el de esa errata, y el control y la L2 × 3 salen de su commit. La L3 × 3 sigue en `6433dcb`, y su evidencia cita el hash de este apartado.
+
 ### Congelación de P6 (25/11/2026, escrita antes de medir)
 
 Producción en `e2bd349` con PostgreSQL 18.7, desplegada el 25/11/2026 a las 18:49 UTC. Las cifras salen de P5 en producción, desde la red B, a las 19:33 UTC (300 respuestas, 0 errores), y se congelan como literales en `tests/produccion/lanzar.py`: `P5_P50_MS = 428.0`, `P5_P95_MS = 634.4`, `P5_MAX_MS = 961.7` y `P6_P50_B_MAX_MS = 856.0` (2 × p50). La latencia de B es sobre todo la de la red móvil; por eso P6 se compara con esta línea base y no con un umbral absoluto. Las vecinas son 5, con el HMAC `210d0bba62fb47aca06fded4221abf56685b24cf31f2c17c84740b040abd16d2`.
