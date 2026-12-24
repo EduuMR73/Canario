@@ -105,6 +105,7 @@ Líneas `PENDIENTE` (plan C5.4 v2.1): algo que todavía no se puede exigir y no 
 gitleaks, `verificar_escaneos.py` b) (plan v3.1, §3.3, C3, 11/12/2026): los falsos positivos conocidos se ignoran con `.gitleaksignore` (por qué y con qué límites: `docs/threat-model.md`, 6.17 y 8). Comprobaciones nuevas:
 - Contenido y forma: el fichero es la lista literal, solo hay entradas de 3 o de 4 campos, las 14 consolas tienen su sha256 publicado, la línea 330 de `informe-pruebas.md` es la literal y cada huella de 3 campos está atada a una de las dos cosas.
 - Escaneos: sin el ignore, los hallazgos del historial y de la copia de candidatos son exactamente sus huellas de 4 y de 3 campos; con el ignore, ninguno.
+- Antes de subir consolas a cualquier rama se ejecuta `verificar_escaneos.py` en esa rama con el commit hecho: el CI escanea todas las ramas, y un digest precedido de `api` da `generic-api-key`. Una huella nueva se añade solo después de leer el hallazgo.
 - Controles:
   - el token sintético con el comentario de permitir sale en los dos modos (`--ignore-gitleaks-allow`). No hay un control que demuestre que, sin esa opción, el comentario lo taparía: eso sale del código de gitleaks v8.30.1 (`cmd/root.go`, la opción vale false por defecto) y lo vigilan los mutantes 226 y 227;
   - la huella exacta del token lo tapa por `--gitleaks-ignore-path`;
@@ -121,7 +122,7 @@ Líneas nuevas que publica b):
 - `PASA  b) con el .gitleaksignore real, por el mismo camino, una huella ajena no tapa un generic-api-key sintetico`
 - `PASA  b) historial sin el ignore: los hallazgos son exactamente las huellas de 4 campos de .gitleaksignore`
 - `PASA  b) la copia de candidatos no lleva .gitleaksignore ni .gitleaks.toml`
-- `PASA  b) .gitleaksignore es exactamente la lista literal (16 huellas de 4 campos y 15 de 3)`
+- `PASA  b) .gitleaksignore es exactamente la lista literal (22 huellas de 4 campos y 15 de 3)`
 - `PASA  b) .gitleaksignore: solo entradas de 3 campos o de 4 con un commit de 40 hex`
 - `PASA  b) las 14 consolas de docs/consolas-bloque1 tienen el sha256 publicado en informe-pruebas`
 - `PASA  b) docs/informe-pruebas.md:330 es la linea literal que ata su huella`
