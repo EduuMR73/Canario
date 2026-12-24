@@ -572,6 +572,24 @@ El resultado de las víctimas, N, las sondas y la CPU de Redis se publican, pero
 
 **Qué commit cuenta.** El hash del criterio de F4 pasa a ser el del commit que añade este apartado, y sustituye al de la errata F4-1. El control y la L2 × 3 se lanzan desde ese mismo commit, y no desde `60aeed6`: `git diff --name-only 60aeed6 HEAD` solo puede dar `docs/informe-pruebas.md`, así que el código medido es el de `60aeed6`. Hasta que acabe la L2 × 3 no se añade ningún commit a `diag/h7-l2`, salvo otra errata que solo toque `docs/informe-pruebas.md`, como la que exige un control que PARA; en ese caso, el hash del criterio pasa a ser el de esa errata, y el control y la L2 × 3 salen de su commit. La L3 × 3 sigue en `6433dcb`, y su evidencia cita el hash de este apartado.
 
+### Errata F4-3: el control de la errata F4-2 se repite por uso del PC (24/12/2026, escrita después de ese control y antes de medir F4)
+
+El control de la errata F4-2 se hizo el 24/12 desde `341788f`, de 13:17:59 a 13:26:35 UTC (evidencia en la carpeta `control_x1_20261224_141759`, fuera del repositorio), y PARA por el punto 7. Esta errata lo publica y permite repetirlo una vez. No cambia el criterio de H7-L2, los puntos 1 a 7, los umbrales ni la orden del control.
+
+**Lo que pasó.** Se usó el PC durante el control: Eduardo cerró programas que estaban abiertos. El log de Ollama da su cierre a las 13:25:13 UTC, dentro de la fase `recup`. Discord y WhatsApp estaban en la lista de procesos de antes y no en la de después, y su hora de cierre no consta. Opera estuvo abierto todo el control: su proceso principal (21480) es el mismo en las dos listas, así que se cerró después.
+
+**Lo que dio, publicado sin que cuente.** Los puntos 1 a 6 se cumplieron: los dos controles positivos completos, los controles de F4 en PASA, con una CPU media de la carga de 187,60 en 6 lecturas, `fases.csv` con 4 filas completas, la línea final literal, `repeticion 1, l2: PASA` y la limpieza, el repo y el commit en PASA. En `carga`, N = 0.
+
+**Por qué se para aunque lo demás se cumpla.** El punto 7 se fijó antes de ver el dato para no decidir después si un uso del PC importa. No se afirma que haya cambiado alguna cifra ni que no lo haya hecho. Los puntos 1 a 6 ya se conocen al escribir esto, y por eso no se toca ninguno.
+
+**Qué cambia.** El script de lanzamiento, que está fuera del repositorio, se niega a lanzar las tres órdenes si están abiertos Opera, Chrome, Edge, Firefox, Brave, Ollama, Discord o WhatsApp. Antes solo lo comprobaba con Claude Code. Al terminar, vuelve a mirar esos programas y Claude Code, y guarda los segundos que lleva el PC sin teclado ni ratón.
+
+**Cómo se comprueba el punto 7.** Vale desde que se lanza la orden hasta la línea `TERMINADO`; el `Win+L` del principio no cuenta como uso. Se comprueba con lo que declara Eduardo, las listas de procesos y las versiones de antes y de después. Si al terminar está abierto Claude Code o un programa de esa lista, el punto 7 no se cumple y el control PARA; en la L2 × 3 y la L3 × 3, la orden es SIN CONCLUSION. Si la última entrada de teclado o ratón es posterior a T0 (el inicio de la medida de k6 en la repetición 1), se explica antes de seguir. Límites declarados: un programa abierto y cerrado a mitad no se ve en las listas, y no está comprobado si bloquear o desbloquear el PC cuenta como entrada, así que ese dato no decide solo.
+
+**La repetición.** Vale lo escrito en la errata F4-2 para leerla: se sigue con la L2 × 3 solo si cumple los puntos 1 a 7. Cuenta la primera ejecución completa del control posterior a esta errata. Si PARA, no se repite sin otra errata.
+
+**Qué commit cuenta.** El hash del criterio de F4 pasa a ser el del commit que añade este apartado, y sustituye al de la errata F4-2. El control repetido y la L2 × 3 se lanzan desde ese commit, con el mismo código que `60aeed6`. La evidencia de la L3 × 3 cita este hash.
+
 ### Congelación de P6 (25/11/2026, escrita antes de medir)
 
 Producción en `e2bd349` con PostgreSQL 18.7, desplegada el 25/11/2026 a las 18:49 UTC. Las cifras salen de P5 en producción, desde la red B, a las 19:33 UTC (300 respuestas, 0 errores), y se congelan como literales en `tests/produccion/lanzar.py`: `P5_P50_MS = 428.0`, `P5_P95_MS = 634.4`, `P5_MAX_MS = 961.7` y `P6_P50_B_MAX_MS = 856.0` (2 × p50). La latencia de B es sobre todo la de la red móvil; por eso P6 se compara con esta línea base y no con un umbral absoluto. Las vecinas son 5, con el HMAC `210d0bba62fb47aca06fded4221abf56685b24cf31f2c17c84740b040abd16d2`.
