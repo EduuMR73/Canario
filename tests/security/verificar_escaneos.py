@@ -710,9 +710,10 @@ CONTROLES_EOSL = {
 # misma compilación que su origen (busybox u openssl), y login.defs y passwd
 # de la de shadow. Leído el 15 de diciembre de 2026: cada versión es la
 # última de su rama ese día (shadow, DSA-6714-1, leído el 16 de diciembre en
-# data/DSA/list; entra con la excepción de seguridad). Las filas de shadow
-# van en una sola línea cada una: los mutantes 410 y 411 de verificar_ci.py
-# las anclan por línea. Literal,
+# data/DSA/list; entra con la excepción de seguridad), salvo busybox (con sus
+# subpaquetes) y krb5-libs, leídos el 24 de diciembre (plan PD; entran con la
+# excepción). Las filas de shadow van en una sola línea cada una: los mutantes
+# 410 y 411 de verificar_ci.py las anclan por línea. Literal,
 # solo con literales (verificar_ci.py lo lee con ast.literal_eval y exige que
 # sus paquetes sean exactamente los de cada Dockerfile).
 VERSIONES_EXACTAS = {
@@ -737,38 +738,80 @@ VERSIONES_EXACTAS = {
         "libzstd1": ("1.5.7+dfsg-1+deb13u1", "2026-11-24T23:59:59Z", None),
     },
     "caddy": {
-        # Alpine 3.24: busybox 1.37.0-r32 compilado el 2026-12-01 09:54:04 y
+        # Alpine 3.24: busybox 1.37.0-r35 compilado el 2026-12-17 16:15:48 y
         # openssl 3.5.10-r0 el 2026-12-01 15:27:55.
-        "busybox": ("1.37.0-r32", "2026-12-01T09:54:04Z", None),
-        "busybox-binsh": ("1.37.0-r32", "2026-12-01T09:54:04Z", None),
-        "ssl_client": ("1.37.0-r32", "2026-12-01T09:54:04Z", None),
+        "busybox": (
+            "1.37.0-r35", "2026-12-17T16:15:48Z",
+            ("CVE-2026-124747, HIGH segun el CNA (Red Hat). No se conoce via de explotacion en Canario: no se usa "
+             "wget con FTP. Excepcion por la regla de PD.")),
+        "busybox-binsh": (
+            "1.37.0-r35", "2026-12-17T16:15:48Z",
+            ("CVE-2026-124747, HIGH segun el CNA (Red Hat). No se conoce via de explotacion en Canario: no se usa "
+             "wget con FTP. Excepcion por la regla de PD.")),
+        "ssl_client": (
+            "1.37.0-r35", "2026-12-17T16:15:48Z",
+            ("CVE-2026-124747, HIGH segun el CNA (Red Hat). No se conoce via de explotacion en Canario: no se usa "
+             "wget con FTP. Excepcion por la regla de PD.")),
         "libcrypto3": ("3.5.10-r0", "2026-12-01T15:27:55Z", None),
         "libssl3": ("3.5.10-r0", "2026-12-01T15:27:55Z", None),
     },
     "postgres": {
         # Alpine 3.24, como caddy, más libxml2 2.13.9-r5, compilado el
-        # 2026-11-26 14:14:38.
-        "busybox": ("1.37.0-r32", "2026-12-01T09:54:04Z", None),
-        "busybox-binsh": ("1.37.0-r32", "2026-12-01T09:54:04Z", None),
-        "ssl_client": ("1.37.0-r32", "2026-12-01T09:54:04Z", None),
+        # 2026-11-26 14:14:38, y krb5-libs 1.22.5-r0, el 2026-12-19 17:14:32.
+        "busybox": (
+            "1.37.0-r35", "2026-12-17T16:15:48Z",
+            ("CVE-2026-124747, HIGH segun el CNA (Red Hat). No se conoce via de explotacion en Canario: no se usa "
+             "wget con FTP. Excepcion por la regla de PD.")),
+        "busybox-binsh": (
+            "1.37.0-r35", "2026-12-17T16:15:48Z",
+            ("CVE-2026-124747, HIGH segun el CNA (Red Hat). No se conoce via de explotacion en Canario: no se usa "
+             "wget con FTP. Excepcion por la regla de PD.")),
+        "ssl_client": (
+            "1.37.0-r35", "2026-12-17T16:15:48Z",
+            ("CVE-2026-124747, HIGH segun el CNA (Red Hat). No se conoce via de explotacion en Canario: no se usa "
+             "wget con FTP. Excepcion por la regla de PD.")),
         "libcrypto3": ("3.5.10-r0", "2026-12-01T15:27:55Z", None),
         "libssl3": ("3.5.10-r0", "2026-12-01T15:27:55Z", None),
         "libxml2": ("2.13.9-r5", "2026-11-26T14:14:38Z", None),
+        "krb5-libs": (
+            "1.22.5-r0", "2026-12-19T17:14:32Z",
+            ("CVE-2026-137717, CVE-2026-144713 y CVE-2026-144714, HIGH segun el CNA (MITRE). No se conoce via de "
+             "explotacion en Canario: sin KDC ni metodo gss en pg_hba. Se aplica por mantener al dia la superficie GSS "
+             "previa a la autenticacion (threat-model, Superficie GSS permanente). Se instala 1.22.5 porque 1.22.4 "
+             "introduce CVE-2026-155441 (CRITICAL segun el CNA).")),
     },
     "redis": {
-        # Alpine 3.23: busybox 1.37.0-r31 compilado el 2026-12-01 09:54:00 y
+        # Alpine 3.23: busybox 1.37.0-r34 compilado el 2026-12-17 16:23:36 y
         # openssl 3.5.10-r0 el 2026-12-01 15:32:57.
-        "busybox": ("1.37.0-r31", "2026-12-01T09:54:00Z", None),
-        "busybox-binsh": ("1.37.0-r31", "2026-12-01T09:54:00Z", None),
-        "ssl_client": ("1.37.0-r31", "2026-12-01T09:54:00Z", None),
+        "busybox": (
+            "1.37.0-r34", "2026-12-17T16:23:36Z",
+            ("CVE-2026-124747, HIGH segun el CNA (Red Hat). No se conoce via de explotacion en Canario: no se usa "
+             "wget con FTP. Excepcion por la regla de PD.")),
+        "busybox-binsh": (
+            "1.37.0-r34", "2026-12-17T16:23:36Z",
+            ("CVE-2026-124747, HIGH segun el CNA (Red Hat). No se conoce via de explotacion en Canario: no se usa "
+             "wget con FTP. Excepcion por la regla de PD.")),
+        "ssl_client": (
+            "1.37.0-r34", "2026-12-17T16:23:36Z",
+            ("CVE-2026-124747, HIGH segun el CNA (Red Hat). No se conoce via de explotacion en Canario: no se usa "
+             "wget con FTP. Excepcion por la regla de PD.")),
         "libcrypto3": ("3.5.10-r0", "2026-12-01T15:32:57Z", None),
         "libssl3": ("3.5.10-r0", "2026-12-01T15:32:57Z", None),
     },
     "mailpit": {
         # Alpine 3.24, como caddy.
-        "busybox": ("1.37.0-r32", "2026-12-01T09:54:04Z", None),
-        "busybox-binsh": ("1.37.0-r32", "2026-12-01T09:54:04Z", None),
-        "ssl_client": ("1.37.0-r32", "2026-12-01T09:54:04Z", None),
+        "busybox": (
+            "1.37.0-r35", "2026-12-17T16:15:48Z",
+            ("CVE-2026-124747, HIGH segun el CNA (Red Hat). No se conoce via de explotacion en Canario: no se usa "
+             "wget con FTP. Excepcion por la regla de PD.")),
+        "busybox-binsh": (
+            "1.37.0-r35", "2026-12-17T16:15:48Z",
+            ("CVE-2026-124747, HIGH segun el CNA (Red Hat). No se conoce via de explotacion en Canario: no se usa "
+             "wget con FTP. Excepcion por la regla de PD.")),
+        "ssl_client": (
+            "1.37.0-r35", "2026-12-17T16:15:48Z",
+            ("CVE-2026-124747, HIGH segun el CNA (Red Hat). No se conoce via de explotacion en Canario: no se usa "
+             "wget con FTP. Excepcion por la regla de PD.")),
         "libcrypto3": ("3.5.10-r0", "2026-12-01T15:27:55Z", None),
         "libssl3": ("3.5.10-r0", "2026-12-01T15:27:55Z", None),
     },
@@ -795,7 +838,8 @@ INSTALADAS_BASE = {
     "caddy": {"busybox": "1.37.0-r31", "busybox-binsh": "1.37.0-r31", "ssl_client": "1.37.0-r31",
               "libcrypto3": "3.5.9-r0", "libssl3": "3.5.9-r0"},
     "postgres": {"busybox": "1.37.0-r31", "busybox-binsh": "1.37.0-r31", "ssl_client": "1.37.0-r31",
-                 "libcrypto3": "3.5.9-r0", "libssl3": "3.5.9-r0", "libxml2": "2.13.9-r2"},
+                 "libcrypto3": "3.5.9-r0", "libssl3": "3.5.9-r0", "libxml2": "2.13.9-r2",
+                 "krb5-libs": "1.22.3-r0"},
     "redis": {"busybox": "1.37.0-r30", "busybox-binsh": "1.37.0-r30", "ssl_client": "1.37.0-r30",
               "libcrypto3": "3.5.9-r0", "libssl3": "3.5.9-r0"},
     "mailpit": {"busybox": "1.37.0-r31", "busybox-binsh": "1.37.0-r31", "ssl_client": "1.37.0-r31",

@@ -5077,7 +5077,7 @@ MUTANTES = [
     # FALLA con la versión real. "FROM fuera de la lista" ya lo mata g) en
     # ejecución.
     # 359: un paquete de apk add sin >= (proxy/Dockerfile, busybox sin versión).
-    (359, en_fichero(PROXY_DOCKERFILE, "'busybox>=1.37.0-r32' 'busybox-binsh", "'busybox' 'busybox-binsh"),
+    (359, en_fichero(PROXY_DOCKERFILE, "'busybox>=1.37.0-r35' 'busybox-binsh", "'busybox' 'busybox-binsh"),
      f"C4 apk add sin >= en un paquete: {PROXY_DOCKERFILE}"),
     # 360: = en lugar de >= (redis_imagen/Dockerfile).
     (360, en_fichero(REDIS_DOCKERFILE, "'libssl3>=3.5.10-r0'", "'libssl3=3.5.10-r0'"),
