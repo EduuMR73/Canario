@@ -327,12 +327,13 @@ SBOM_API_CONTROL = ("fastapi", "0.143.0")
 SBOM_SPA_CONTROL = {"group": "@angular", "name": "core", "version": "22.2.2"}
 SBOM_SPA_CONTROL_COMUN = {"group": "@angular", "name": "common", "version": "22.0.0"}
 
-# b), C3 (plan v3.1, §3.3): .gitleaksignore de la raíz. Los 16 hallazgos
-# generic-api-key del historial (gitleaks v8.30.1 local, 279 commits) son
-# falsos positivos leídos uno a uno: la palabra api seguida del digest sha256
-# de una imagen (las 14 consolas selladas de 053146a y la l.330 de
-# informe-pruebas, de eaae744) y una llamada sin literales (verificar_copias.py
-# en 4ce49e0, que ya no está en el árbol). En gitleaks v8.30.1
+# b), C3 (plan v3.1, §3.3): .gitleaksignore de la raíz. Los 22 hallazgos
+# generic-api-key del historial son falsos positivos leídos uno a uno: la
+# palabra api seguida del digest sha256 de una imagen (las 14 consolas selladas
+# de 053146a, la l.330 de informe-pruebas, de eaae744, y las 6 consolas de F4 de
+# 64550ed, que solo está en diag/h7-l2: esa rama no se borra ni se reescribe
+# hasta que llegue a main con un merge) y una llamada sin literales
+# (verificar_copias.py en 4ce49e0, que ya no está en el árbol). En gitleaks v8.30.1
 # (detect/detect.go) una huella de 4 campos (commit:ruta:regla:línea) solo vale
 # en ese commit, y una de 3 (ruta:regla:línea) es global: vale en cualquier
 # commit y en el modo dir. Por eso las de 3 solo se escriben con el prefijo del
@@ -358,6 +359,12 @@ IGNORE_GITLEAKS = (
     "053146a1d82e76b48d8e94fd07188b1bdc08fc5e:docs/consolas-bloque1/canario_pico_1_utf8.txt:generic-api-key:13\n"
     "eaae74463585272ca87a8053571cffe666a10e31:docs/informe-pruebas.md:generic-api-key:330\n"
     "4ce49e0589768bbcaa29124a2157f29602be2a83:tests/security/verificar_copias.py:generic-api-key:1146\n"
+    "64550ed258615f982ad2de78d03f29ad15e6860c:docs/consolas-f4/canario_f4_control_salida.txt:generic-api-key:13\n"
+    "64550ed258615f982ad2de78d03f29ad15e6860c:docs/consolas-f4/canario_f4_control_utf8.txt:generic-api-key:13\n"
+    "64550ed258615f982ad2de78d03f29ad15e6860c:docs/consolas-f4/canario_f4_l2_salida.txt:generic-api-key:13\n"
+    "64550ed258615f982ad2de78d03f29ad15e6860c:docs/consolas-f4/canario_f4_l2_utf8.txt:generic-api-key:13\n"
+    "64550ed258615f982ad2de78d03f29ad15e6860c:docs/consolas-f4/canario_f4_l3_salida.txt:generic-api-key:13\n"
+    "64550ed258615f982ad2de78d03f29ad15e6860c:docs/consolas-f4/canario_f4_l3_utf8.txt:generic-api-key:13\n"
     "/c/docs/consolas-bloque1/canario_l2_1_salida.txt:generic-api-key:13\n"
     "/c/docs/consolas-bloque1/canario_l2_1_utf8.txt:generic-api-key:13\n"
     "/c/docs/consolas-bloque1/canario_l3_1_salida.txt:generic-api-key:13\n"
@@ -1302,7 +1309,7 @@ def oraculos_ignore(contenido, candidatos):
     informe-pruebas. Que cada huella case con un hallazgo real y que con el
     ignore no quede ninguno lo comprueban los escaneos de seccion_b."""
     pasa(contenido == IGNORE_GITLEAKS.encode("utf-8"),
-         "b) .gitleaksignore es exactamente la lista literal (16 huellas de 4 campos y 15 de 3)")
+         "b) .gitleaksignore es exactamente la lista literal (22 huellas de 4 campos y 15 de 3)")
     entradas = entradas_ignore(contenido)
     malformadas = [n for n, e in enumerate(entradas, 1)
                    if not (PATRON_HUELLA_4.fullmatch(e) or PATRON_HUELLA_3.fullmatch(e))]
