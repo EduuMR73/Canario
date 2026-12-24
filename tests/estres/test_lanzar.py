@@ -9,6 +9,7 @@ positivo en la misma prueba: si el positivo falla, la prueba falla (el
 resultado sería SIN CONCLUSION, nunca un PASA vacío).
 """
 import contextlib
+import copy
 import csv
 import io
 import json
@@ -24,6 +25,7 @@ from typing import ClassVar
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import diagnosticar_memoria as DIAG
 import lanzar as L
 import sonda_descartes
 
@@ -7873,6 +7875,366 @@ class OrigenGitAlArrancar(unittest.TestCase):
         if head is None:
             self.fail("SIN CONCLUSION: git no disponible")
         self.assertTrue(L.PATRON_HEAD.fullmatch(head), head)
+
+
+# --- Bloque RD: la topología de CPU no depende del compose -------------------
+# Referencia completa de la imagen, escrita aquí y no leída de ningún fichero:
+# si cambia el FROM de redis_imagen/Dockerfile, se cambian este literal y la
+# constante IMG_TOPOLOGIA de los dos lanzadores.
+REFERENCIA_TOPOLOGIA = "redis:8.10.2-alpine@sha256:9f8d2d789b9a1d1e3f283f979aa9cbf393373806472e1ccd460e2f9c869b833b"
+DIGEST_TOPOLOGIA = "9f8d2d789b9a1d1e3f283f979aa9cbf393373806472e1ccd460e2f9c869b833b"
+# La orden entera, con el endurecimiento del contenedor: quitar una opción o
+# añadir otra (--privileged) tiene que verse.
+ORDEN_DOCKER_TOPOLOGIA = [
+    "docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt",
+    "no-new-privileges", "--user", "65534:65534", "--entrypoint", "sh",
+    "redis:8.10.2-alpine@sha256:9f8d2d789b9a1d1e3f283f979aa9cbf393373806472e1ccd460e2f9c869b833b", "-c",
+    "for f in /sys/devices/system/cpu/cpu[0-9]*/topology/thread_siblings_list; do echo $f $(cat $f); done"]
+SALIDA_TOPOLOGIA = ("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list 0-1\n"
+                    "/sys/devices/system/cpu/cpu1/topology/thread_siblings_list 0-1\n"
+                    "/sys/devices/system/cpu/cpu10/topology/thread_siblings_list 2,10\n"
+                    "/sys/devices/system/cpu/cpu2/topology/thread_siblings_list 2,10\n"
+                    "/sys/devices/system/cpu/cpu3/topology/thread_siblings_list 3\n")
+HERMANAS_TOPOLOGIA = {0: frozenset({0, 1}), 1: frozenset({0, 1}), 2: frozenset({2, 10}), 3: frozenset({3}),
+                      10: frozenset({2, 10})}
+RAIZ_REPO = pathlib.Path(__file__).resolve().parent.parent.parent
+COMPOSE_REAL = RAIZ_REPO / "docker-compose.yml"
+DOCKERFILE_REDIS = RAIZ_REPO / "redis_imagen" / "Dockerfile"
+
+
+def lineas_from(texto):
+    """Las líneas FROM de un Dockerfile tal cual, sin distinguir mayúsculas y
+    sin contar los comentarios. Solo CRLF se trata como LF: cualquier otra
+    diferencia se queda en la línea y la ve la comparación exacta."""
+    return [linea for linea in texto.replace("\r\n", "\n").split("\n") if linea.split()[:1]
+            and linea.split()[0].upper() == "FROM"]
+
+
+def motivo_dockerfile(ruta):
+    """None si el único FROM del Dockerfile es la referencia esperada; si no,
+    el motivo. Lector estricto que vive en la prueba, con las reglas de froms_de
+    (tests/security/verificar_escaneos.py) y sin admitir tampoco AS: lo que no
+    se lee como la línea exacta se rechaza, no se salta."""
+    if not ruta.is_file():
+        return "no existe el Dockerfile"
+    crudo = ruta.read_bytes()
+    if crudo.startswith(b"\xef\xbb\xbf"):
+        return "el Dockerfile empieza por BOM"
+    texto = crudo.decode("utf-8")
+    if any(linea.split()[:1] and linea.split()[0].upper() == "ARG" for linea in texto.split("\n")):
+        return "ARG no admitido"
+    lineas = lineas_from(texto)
+    if len(lineas) != 1:
+        return f"{len(lineas)} lineas FROM, se espera 1"
+    resto = lineas[0].split()[1:]
+    if "$" in lineas[0]:
+        return "variable en FROM"
+    if any(x.startswith("--") for x in resto):
+        return "opcion de FROM no admitida"
+    if len(resto) >= 3 and resto[1].upper() == "AS":
+        return "AS no admitido"
+    if len(resto) != 1:
+        return "FROM con una forma no admitida"
+    imagen, arroba, digest = resto[0].partition("@")
+    if not arroba:
+        return "FROM sin digest"
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        return "digest mal formado"
+    if ":" not in imagen:
+        return "digest sin etiqueta"
+    if imagen != "redis:8.10.2-alpine":
+        return "otra imagen"
+    if digest != "sha256:" + DIGEST_TOPOLOGIA:
+        return "otro digest"
+    if lineas[0] != "FROM " + REFERENCIA_TOPOLOGIA:
+        return "no es la linea FROM exacta"
+    return None
+
+
+def clave_yaml(linea):
+    """La clave de una línea "clave: valor" sin sangría ni comillas."""
+    return linea.strip().partition(":")[0].strip().strip("'\"")
+
+
+def bloque_yaml(lineas, sangria):
+    """Las líneas del principio con más sangría que `sangria`: el contenido de
+    la clave que las precede."""
+    return list(itertools.takewhile(lambda linea: len(linea) - len(linea.lstrip(" ")) > sangria, lineas))
+
+
+def motivo_compose(texto):
+    """None si el servicio redis del compose se construye solo con
+    "context: ./redis_imagen" y no declara image; si no, el motivo. Lee por
+    líneas y sangría (la biblioteca estándar no trae YAML) la única forma que
+    usa el repo; las líneas de comentario no cuentan."""
+    lineas = [linea.rstrip() for linea in texto.splitlines()
+              if linea.strip() and not linea.lstrip().startswith("#")]
+    if lineas.count("services:") != 1:
+        return "no hay una unica seccion services"
+    servicios = bloque_yaml(lineas[lineas.index("services:") + 1:], 0)
+    # Solo cuentan las claves del nivel de los servicios: un redis: dentro de
+    # depends_on tiene más sangría.
+    posiciones = [i for i, linea in enumerate(servicios)
+                  if re.match(r"  \S", linea) and clave_yaml(linea) == "redis"]
+    if len(posiciones) != 1:
+        return f"{len(posiciones)} servicios redis, se espera 1"
+    if servicios[posiciones[0]] != "  redis:":
+        return "servicio redis con una forma no admitida"
+    servicio = bloque_yaml(servicios[posiciones[0] + 1:], 2)
+    claves = [(i, clave_yaml(linea)) for i, linea in enumerate(servicio) if re.match(r"    \S", linea)]
+    imagenes = [i for i, clave in claves if clave == "image"]
+    builds = [i for i, clave in claves if clave == "build"]
+    if imagenes:
+        return "image y build a la vez" if builds else "image sin build"
+    if len(builds) != 1:
+        return f"{len(builds)} claves build, se espera 1"
+    if servicio[builds[0]] != "    build:":
+        return "build en forma corta"
+    construccion = bloque_yaml(servicio[builds[0] + 1:], 4)
+    ajenas = [clave_yaml(linea) for linea in construccion
+              if re.match(r"      \S", linea) and clave_yaml(linea) != "context"]
+    if ajenas:
+        return f"clave de build no admitida: {ajenas[0]}"
+    if construccion != ["      context: ./redis_imagen"]:
+        return "otro contexto de build"
+    return None
+
+
+class ImagenDeTopologia(unittest.TestCase):
+    """La constante de los dos lanzadores es la imagen base que usa el repo. El
+    lanzador no lee el compose ni el Dockerfile: esta comparación es la que ve
+    que se separan, y solo cuando se ejecutan las unitarias."""
+
+    DOCKERFILE_BUENO = ("# comentario\n"
+                        "FROM redis:8.10.2-alpine@sha256:"
+                        "9f8d2d789b9a1d1e3f283f979aa9cbf393373806472e1ccd460e2f9c869b833b\n"
+                        "\n"
+                        "RUN apk add --no-cache busybox\n"
+                        "USER 999:1000\n")
+    COMPOSE_BUENO = ("name: canario\n"
+                     "\n"
+                     "services:\n"
+                     "  redis:\n"
+                     "    # comentario\n"
+                     "    build:\n"
+                     "      context: ./redis_imagen\n"
+                     '    user: "999:1000"\n'
+                     "  api:\n"
+                     "    build:\n"
+                     "      context: .\n"
+                     "    depends_on:\n"
+                     "      redis:\n"
+                     "        condition: service_healthy\n"
+                     "\n"
+                     "volumes:\n"
+                     "  datos:\n")
+    BUILD_BUENO = "    build:\n      context: ./redis_imagen\n"
+    IMAGE_VIEJA = ("    image: redis:8.10.2-alpine@sha256:"
+                   "9f8d2d789b9a1d1e3f283f979aa9cbf393373806472e1ccd460e2f9c869b833b\n")
+
+    def cambiar(self, bueno, viejo, nuevo):
+        """El sintético bueno con un solo cambio. Si el trozo no está una sola
+        vez, la negativa no probaría lo que dice."""
+        if bueno.count(viejo) != 1:
+            self.fail(f"SIN CONCLUSION: el trozo {viejo!r} no esta una sola vez en el sintetico")
+        return bueno.replace(viejo, nuevo)
+
+    def motivo_de_bytes(self, contenido):
+        with tempfile.TemporaryDirectory() as d:
+            ruta = pathlib.Path(d) / "Dockerfile"
+            ruta.write_bytes(contenido)
+            return motivo_dockerfile(ruta)
+
+    def control_dockerfile(self):
+        motivo = self.motivo_de_bytes(self.DOCKERFILE_BUENO.encode("utf-8"))
+        if motivo is not None:
+            self.fail(f"SIN CONCLUSION: el lector rechaza el Dockerfile bueno: {motivo}")
+
+    def control_compose(self):
+        motivo = motivo_compose(self.COMPOSE_BUENO)
+        if motivo is not None:
+            self.fail(f"SIN CONCLUSION: el lector rechaza el compose bueno: {motivo}")
+
+    def test_t1_constantes_iguales_al_literal(self):
+        for modulo in (L, DIAG):
+            with self.subTest(modulo=modulo.__name__):
+                self.assertEqual(
+                    modulo.IMG_TOPOLOGIA,
+                    "redis:8.10.2-alpine@sha256:9f8d2d789b9a1d1e3f283f979aa9cbf393373806472e1ccd460e2f9c869b833b")
+
+    def test_t2_ficheros_reales(self):
+        self.assertEqual(
+            lineas_from(DOCKERFILE_REDIS.read_text(encoding="utf-8")),
+            ["FROM redis:8.10.2-alpine@sha256:9f8d2d789b9a1d1e3f283f979aa9cbf393373806472e1ccd460e2f9c869b833b"])
+        self.assertIsNone(motivo_dockerfile(DOCKERFILE_REDIS))
+        self.assertIsNone(motivo_compose(COMPOSE_REAL.read_text(encoding="utf-8")))
+
+    def test_t3_negativas_del_lector_del_compose(self):
+        contexto = "      context: ./redis_imagen\n"
+        servicio = "  redis:\n    # comentario\n" + self.BUILD_BUENO + '    user: "999:1000"\n'
+        casos = (
+            ("forma vieja sola", self.BUILD_BUENO, self.IMAGE_VIEJA, "image sin build"),
+            ("image y build", self.BUILD_BUENO, self.IMAGE_VIEJA + self.BUILD_BUENO, "image y build a la vez"),
+            ("otro contexto", contexto, "      context: ./otro\n", "otro contexto de build"),
+            ("forma corta", self.BUILD_BUENO, "    build: ./redis_imagen\n", "build en forma corta"),
+            ("dockerfile", contexto, contexto + "      dockerfile: Otro\n", "clave de build no admitida: dockerfile"),
+            ("dockerfile_inline", contexto, contexto + "      dockerfile_inline: |\n        FROM redis:8\n",
+             "clave de build no admitida: dockerfile_inline"),
+            ("target", contexto, contexto + "      target: base\n", "clave de build no admitida: target"),
+            ("args", contexto, contexto + "      args:\n        X: 1\n", "clave de build no admitida: args"),
+            ("additional_contexts", contexto, contexto + "      additional_contexts:\n        otro: ./otro\n",
+             "clave de build no admitida: additional_contexts"),
+            # En el sintético, api sigue teniendo redis: en su depends_on: al
+            # quitar el servicio, esa es la única mención que queda.
+            ("ausente, redis solo en depends_on", servicio, "", "0 servicios redis, se espera 1"),
+            ("ausente del todo", None, None, "0 servicios redis, se espera 1"),
+            ("duplicado", servicio, servicio + servicio, "2 servicios redis, se espera 1"),
+            ("referencia solo en un comentario", self.BUILD_BUENO, "    # " + self.IMAGE_VIEJA.lstrip(),
+             "0 claves build, se espera 1"))
+        for nombre, viejo, nuevo, motivo in casos:
+            with self.subTest(caso=nombre):
+                self.control_compose()
+                if viejo is None:
+                    # Sin servicio y sin la mención de depends_on.
+                    texto = self.cambiar(self.COMPOSE_BUENO, servicio, "")
+                    texto = self.cambiar(
+                        texto, "    depends_on:\n      redis:\n        condition: service_healthy\n", "")
+                else:
+                    texto = self.cambiar(self.COMPOSE_BUENO, viejo, nuevo)
+                self.assertEqual(motivo_compose(texto), motivo)
+
+    def test_t4_negativas_del_lector_del_dockerfile(self):
+        linea = "FROM redis:8.10.2-alpine@sha256:9f8d2d789b9a1d1e3f283f979aa9cbf393373806472e1ccd460e2f9c869b833b\n"
+        digest = "9f8d2d789b9a1d1e3f283f979aa9cbf393373806472e1ccd460e2f9c869b833b"
+        casos = (
+            ("sin FROM", linea, "", "0 lineas FROM, se espera 1"),
+            ("dos FROM", linea, linea + linea, "2 lineas FROM, se espera 1"),
+            ("sin digest", "@sha256:" + digest, "", "FROM sin digest"),
+            ("digest sin etiqueta", "redis:8.10.2-alpine@", "redis@", "digest sin etiqueta"),
+            ("digest de 63", digest, digest[:63], "digest mal formado"),
+            ("digest en mayusculas", digest, digest.upper(), "digest mal formado"),
+            ("otro digest", digest, "a" * 64, "otro digest"),
+            ("otra imagen", "redis:8.10.2-alpine", "postgres:8.10.2-alpine", "otra imagen"),
+            ("--platform", "FROM redis", "FROM --platform=linux/amd64 redis", "opcion de FROM no admitida"),
+            ("ARG", linea, "ARG X=1\n" + linea, "ARG no admitido"),
+            ("variable", "redis:8.10.2-alpine", "redis:${VERSION}", "variable en FROM"),
+            ("AS nombre", digest, digest + " AS base", "AS no admitido"),
+            ("from en minusculas", "FROM redis", "from redis", "no es la linea FROM exacta"))
+        for nombre, viejo, nuevo, motivo in casos:
+            with self.subTest(caso=nombre):
+                self.control_dockerfile()
+                texto = self.cambiar(self.DOCKERFILE_BUENO, viejo, nuevo)
+                self.assertEqual(self.motivo_de_bytes(texto.encode("utf-8")), motivo)
+        with self.subTest(caso="BOM"):
+            self.control_dockerfile()
+            self.assertEqual(self.motivo_de_bytes(b"\xef\xbb\xbf" + self.DOCKERFILE_BUENO.encode("utf-8")),
+                             "el Dockerfile empieza por BOM")
+        with self.subTest(caso="ausente"), tempfile.TemporaryDirectory() as d:
+            self.control_dockerfile()
+            self.assertEqual(motivo_dockerfile(pathlib.Path(d) / "Dockerfile"), "no existe el Dockerfile")
+
+    def test_t4_formas_admitidas_del_dockerfile(self):
+        self.control_dockerfile()
+        comentado = self.cambiar(self.DOCKERFILE_BUENO, "# comentario\n", "# FROM otra:1\n  # FROM otra:2\n")
+        self.assertIsNone(self.motivo_de_bytes(comentado.encode("utf-8")))
+        crlf = self.DOCKERFILE_BUENO.encode("utf-8").replace(b"\n", b"\r\n")
+        self.assertEqual(crlf.count(b"\r\n"), 5)
+        self.assertIsNone(self.motivo_de_bytes(crlf))
+
+    def test_t5_historico_la_regex_vieja_no_encaja_con_el_compose_real(self):
+        # No prueba código nuevo: deja escrito por qué los dos lanzadores daban
+        # PARADA desde 47ea7e4 (redis pasó de image: a build:). La regex es una
+        # copia literal de la que se quitó.
+        vieja = re.compile(r"^\s*image:\s*(redis:\S+@sha256:[0-9a-f]{64})\s*$", re.MULTILINE)
+        encaje = vieja.search(self.cambiar(self.COMPOSE_BUENO, self.BUILD_BUENO, self.IMAGE_VIEJA))
+        if encaje is None or encaje.group(1) != REFERENCIA_TOPOLOGIA:
+            self.fail("SIN CONCLUSION: la regex vieja no encuentra la forma vieja")
+        self.assertIsNone(vieja.search(COMPOSE_REAL.read_text(encoding="utf-8")))
+
+
+class LeerTopologia(unittest.TestCase):
+    """leer_topologia() REAL de los dos lanzadores, simulando solo ejecutar."""
+
+    @staticmethod
+    def leer(modulo, r=None, error=None):
+        """(lo que devuelve leer_topologia, las órdenes que recibió ejecutar).
+        Con `error`, ejecutar lo lanza; TimeoutExpired lleva el plazo real de la
+        llamada."""
+        ordenes = []
+
+        def ejecutar_falso(args, timeout=900):
+            ordenes.append(list(args))
+            if error is subprocess.TimeoutExpired:
+                raise subprocess.TimeoutExpired(args, timeout)
+            if error is not None:
+                raise error
+            return modulo.R(*(r or (0, SALIDA_TOPOLOGIA, "")))
+
+        with mock.patch.object(modulo, "ejecutar", ejecutar_falso):
+            return modulo.leer_topologia(), ordenes
+
+    def test_t6_orden_entera_y_hermanas(self):
+        for modulo in (L, DIAG):
+            with self.subTest(modulo=modulo.__name__):
+                hermanas, ordenes = self.leer(modulo)
+                self.assertEqual(ordenes, [ORDEN_DOCKER_TOPOLOGIA])
+                self.assertEqual(hermanas, HERMANAS_TOPOLOGIA)
+        # lanzar.py conserva COMPOSE para levantar la pila: la topología no lo
+        # lee, así que una ruta que no existe no cambia nada.
+        with self.subTest(modulo="lanzar, COMPOSE inexistente"), tempfile.TemporaryDirectory() as d:
+            ruta = pathlib.Path(d) / "no_existe.yml"
+            if ruta.exists():
+                self.fail("SIN CONCLUSION: la ruta que no debe existir existe")
+            with mock.patch.object(L, "COMPOSE", ruta):
+                hermanas, ordenes = self.leer(L)
+            self.assertEqual(ordenes, [ORDEN_DOCKER_TOPOLOGIA])
+            self.assertEqual(hermanas, HERMANAS_TOPOLOGIA)
+
+    def test_t7_fallos_con_su_mensaje(self):
+        casos = (
+            ("codigo distinto de 0", (125, SALIDA_TOPOLOGIA, "fallo simulado\n"), None,
+             "no se pudo leer la topologia de CPU de la VM de Docker (codigo 125): 'fallo simulado'"),
+            ("salida vacia", (0, "", ""), None,
+             "no se pudo leer la topologia de CPU de la VM de Docker (codigo 0): ''"),
+            ("plazo", None, subprocess.TimeoutExpired,
+             "la lectura de la topologia de CPU de la VM de Docker no termina en 300 s"),
+            ("docker no se ejecuta", None, OSError("fallo simulado"),
+             "no se pudo ejecutar docker para leer la topologia de CPU: fallo simulado"))
+        for modulo in (L, DIAG):
+            for nombre, r, error, mensaje in casos:
+                with self.subTest(modulo=modulo.__name__, caso=nombre):
+                    if self.leer(modulo)[0] != HERMANAS_TOPOLOGIA:
+                        self.fail("SIN CONCLUSION: el control (codigo 0 y salida buena) no da las hermanas")
+                    with self.assertRaises(modulo.Parada) as capturada:
+                        self.leer(modulo, r, error)
+                    self.assertEqual(str(capturada.exception), mensaje)
+
+    @staticmethod
+    def huella(nodo):
+        """Argumentos y cuerpo sin la docstring, por ast.dump (sin posiciones),
+        como huella_funcion de tests/produccion/test_lanzar.py."""
+        cuerpo = nodo.body[1:] if ast.get_docstring(nodo) is not None else nodo.body
+        return ast.dump(nodo.args) + "|" + "|".join(ast.dump(n) for n in cuerpo)
+
+    def test_t8_copias_iguales_por_ast(self):
+        funciones = []
+        for modulo in (L, DIAG):
+            arbol = ast.parse(pathlib.Path(modulo.__file__).read_text(encoding="utf-8"))
+            funciones.append({n.name: n for n in arbol.body if isinstance(n, ast.FunctionDef)})
+        de_lanzar, de_diagnosticar = funciones
+        # Por función, el operador que cambia su mutante de control.
+        for nombre, viejo, nuevo in (("leer_topologia", ast.Or, ast.And), ("lista_cpus", ast.Add, ast.Sub)):
+            with self.subTest(funcion=nombre):
+                self.assertIn(nombre, de_lanzar)
+                self.assertIn(nombre, de_diagnosticar)
+                mutante = copy.deepcopy(de_lanzar[nombre])
+                nodo = next((n for n in ast.walk(mutante) if isinstance(getattr(n, "op", None), viejo)), None)
+                if nodo is None:
+                    self.fail(f"SIN CONCLUSION: el mutante de {nombre} no encuentra {viejo.__name__}")
+                nodo.op = nuevo()
+                if self.huella(mutante) == self.huella(de_diagnosticar[nombre]):
+                    self.fail(f"SIN CONCLUSION: el mutante de {nombre} da la misma huella")
+                self.assertEqual(self.huella(de_lanzar[nombre]), self.huella(de_diagnosticar[nombre]))
 
 
 if __name__ == "__main__":

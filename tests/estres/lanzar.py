@@ -31,8 +31,8 @@ Las modalidades de L1 comparten:
   canario_estres, las subredes fijas del compose libres, los puertos 8443 a
   8445 libres y docker compose config sin errores. Si algo falla, PARADA sin
   tocar nada (podrían ser recursos ajenos);
-* la topología de CPU de la VM de Docker, leída con la imagen de Redis ya
-  fijada en docker-compose.yml: elige 2 CPU lógicas de núcleos distintos para
+* la topología de CPU de la VM de Docker, leída con una imagen fija del
+  lanzador (IMG_TOPOLOGIA): elige 2 CPU lógicas de núcleos distintos para
   TODOS los servicios de Canario (override cpuset) y 4 para k6, que no son
   esas ni sus hermanas de hiperhilo. mem_limit no se toca;
 * su propia pila (proyecto canario_estres), con los overrides en un
@@ -422,7 +422,14 @@ CODIGO_CONTROL = (
 )
 
 PATRON_ALTA = re.compile(r"empresa creada: empresa_id=([0-9a-f-]{36}) identificador_publico=([0-9a-f]{32})")
-PATRON_REDIS = re.compile(r"^\s*image:\s*(redis:\S+@sha256:[0-9a-f]{64})\s*$", re.MULTILINE)
+# Imagen con la que leer_topologia lee /sys en un contenedor efímero. Es una
+# constante y no se deduce de docker-compose.yml: la forma del compose cambia por
+# motivos del producto (redis pasó de image: a build:) y eso detenía todos los
+# modos. NO es la imagen medida: /sys es del kernel de la VM y sale igual con
+# cualquiera; se usa la base de Redis porque ya está fijada por versión y digest.
+# Se cambia junto con el FROM de redis_imagen/Dockerfile; que coincidan lo
+# comprueba tests/estres/test_lanzar.py.
+IMG_TOPOLOGIA = "redis:8.10.2-alpine@sha256:9f8d2d789b9a1d1e3f283f979aa9cbf393373806472e1ccd460e2f9c869b833b"
 PATRON_HERMANAS = re.compile(r"^/sys/devices/system/cpu/cpu(\d+)/topology/thread_siblings_list (\S+)$", re.MULTILINE)
 ORDEN_TOPOLOGIA = ("for f in /sys/devices/system/cpu/cpu[0-9]*/topology/thread_siblings_list; "
                    "do echo $f $(cat $f); done")
@@ -1351,15 +1358,19 @@ def lista_cpus(texto):
 
 def leer_topologia():
     """CPU de la VM de Docker y sus hermanas de hiperhilo, leídas en un
-    contenedor efímero de la imagen de Redis ya fijada en el compose (sin
-    red, de solo lectura, sin capacidades y sin root). /sys es la vista del
-    kernel de la VM, que es el que reparte los cpuset."""
-    encaje = PATRON_REDIS.search(COMPOSE.read_text(encoding="utf-8"))
-    if encaje is None:
-        raise Parada("no encuentro la imagen fijada de Redis en docker-compose.yml")
-    r = ejecutar(["docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
-                  "--security-opt", "no-new-privileges", "--user", "65534:65534", "--entrypoint", "sh",
-                  encaje.group(1), "-c", ORDEN_TOPOLOGIA], timeout=300)
+    contenedor efímero de IMG_TOPOLOGIA, sin leer el compose (sin red, de
+    solo lectura, sin capacidades y sin root). /sys es la vista del kernel de la
+    VM, que es el que reparte los cpuset."""
+    # main solo espera Parada en este tramo: sin esta captura, un docker colgado
+    # o que no se puede ejecutar saldría como un error sin RESULTADO GLOBAL.
+    try:
+        r = ejecutar(["docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
+                      "--security-opt", "no-new-privileges", "--user", "65534:65534", "--entrypoint", "sh",
+                      IMG_TOPOLOGIA, "-c", ORDEN_TOPOLOGIA], timeout=300)
+    except subprocess.TimeoutExpired as e:
+        raise Parada(f"la lectura de la topologia de CPU de la VM de Docker no termina en {e.timeout} s") from None
+    except OSError as e:
+        raise Parada(f"no se pudo ejecutar docker para leer la topologia de CPU: {e}") from None
     hermanas = {int(cpu): lista_cpus(lista) for cpu, lista in PATRON_HERMANAS.findall(r.out)}
     if r.rc != 0 or not hermanas:
         raise Parada(f"no se pudo leer la topologia de CPU de la VM de Docker (codigo {r.rc}): {r.err.strip()[-300:]!r}")
