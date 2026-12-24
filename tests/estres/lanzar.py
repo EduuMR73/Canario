@@ -7083,7 +7083,8 @@ UMBRAL_CPU_CARGA = 160.0
 # Errata F4-1: con menos lecturas de docker stats, SIN CONCLUSION (la mitad de
 # los 8 s de la carga, a una lectura por segundo).
 MINIMO_LECTURAS_CARGA = 4
-# Control (i): al menos una muestra de la sonda de Redis por encima de 1000 ms.
+# Control (i): al menos una muestra de la sonda de Redis que solape la pausa más
+# de 1000 ms (errata F4-5).
 UMBRAL_SONDA_REDIS_PAUSA_MS = 1000.0
 VUS_CARGA = 3
 # El script de la carga, literal del plan (F1, control (ii)): un bucle de CPU
@@ -7492,19 +7493,30 @@ def ventanas_control(t_cal, marcas):
     return "PASA", texto
 
 
-def control_sonda_redis(latencias_ms):
-    """Control (i), la sonda: PASA si alguna latencia dentro de la pausa supera
+def solape_pausa_ms(inicio, latencia_ms, pausa, reanuda):
+    """Milisegundos de la muestra [inicio, inicio + latencia] que caen dentro de
+    la pausa [pausa, reanuda]; 0 si no se tocan.
+
+    Errata F4-5: Docker escribe la marca pause con Redis ya congelado, así que el
+    PING que ve la pausa entera puede haber salido unos ms ANTES de la marca.
+    Mirar solo su hora de inicio lo descarta por azar."""
+    return max(0.0, min(inicio + latencia_ms / 1000, reanuda) - max(inicio, pausa)) * 1000
+
+
+def control_sonda_redis(solapes_ms):
+    """Control (i), la sonda: PASA si algún solape con la pausa supera
     UMBRAL_SONDA_REDIS_PAUSA_MS; si no, SIN CONCLUSION (la sonda no vio la
-    pausa y no demuestra que vería un Redis parado)."""
-    if any(x > UMBRAL_SONDA_REDIS_PAUSA_MS for x in latencias_ms):
+    pausa y no demuestra que vería un Redis parado). No se suman: dos muestras
+    cortas no demuestran que un PING se quedara esperando."""
+    if any(x > UMBRAL_SONDA_REDIS_PAUSA_MS for x in solapes_ms):
         return "PASA"
     return "SIN CONCLUSION"
 
 
 def control_pausa(marcas, lineas_api, sonda_redis):
     """(veredicto, texto) del control (i): con la ventana de la pausa sacada de
-    docker events, al menos 1 evento plazo o conexion del limitador y al menos
-    una muestra de la sonda de Redis por encima de 1000 ms dentro de ella."""
+    docker events, al menos 1 evento plazo o conexion del limitador dentro de
+    ella y al menos una muestra de la sonda de Redis que la solape más de 1000 ms."""
     ventana, motivo = ventana_pausa(marcas)
     if ventana is None:
         return "SIN CONCLUSION", motivo
@@ -7518,10 +7530,12 @@ def control_pausa(marcas, lineas_api, sonda_redis):
         evento = parsear_limitador(mensaje) if p_ <= marca <= u else None
         if evento is not None and evento[1] in ("plazo", "conexion"):
             eventos += 1
-    latencias = [x for t, x, r in sonda_redis if p_ <= t <= u and r in CLASES_LATENCIA_SONDA_REDIS]
-    sonda = control_sonda_redis(latencias)
-    texto = (f"{eventos} eventos plazo o conexion y {len(latencias)} muestras de la sonda de Redis en la pausa "
-             f"(maxima {ms(max(latencias, default=None))} ms)")
+    solapes = [s for s in (solape_pausa_ms(t, x, p_, u) for t, x, r in sonda_redis
+                           if r in CLASES_LATENCIA_SONDA_REDIS) if s > 0]
+    sonda = control_sonda_redis(solapes)
+    maximo = f"{max(solapes):.1f}" if solapes else "-"
+    texto = (f"{eventos} eventos plazo o conexion y {len(solapes)} muestras de la sonda de Redis que tocan la pausa "
+             f"(solape maximo {maximo} ms, umbral {UMBRAL_SONDA_REDIS_PAUSA_MS:.0f})")
     return ("PASA" if eventos >= 1 and sonda == "PASA" else "SIN CONCLUSION"), texto
 
 

@@ -8215,6 +8215,40 @@ class VentanasDelControl(unittest.TestCase):
         # Un fallo de conexion de 1900 ms no es latencia: no vale como muestra de la pausa.
         self.assertEqual(L.control_pausa(self.marcas(), lineas, [(4.1, 1900.0, "conexion")])[0], "SIN CONCLUSION")
 
+    def test_sonda_de_la_pausa_por_solape(self):
+        """Errata F4-5. Pausa de 4,0 a 6,0 s; cada caso, (inicio, latencia en ms, clase)."""
+        lineas = [(4.5, evento_lim("plazo", "<0.25", "TimeoutError"))]
+        validos = {
+            "empieza 9 ms antes de la marca pause (24/12, 15:05)": [(3.991, 1994.6, "noauth")],
+            "empieza dentro": [(4.1, 1900.0, "noauth")],
+            "plazo que cruza la pausa entera": [(3.99, 5000.0, "plazo")],
+            "solapa 1000,1 ms": [(4.5, 1000.1, "noauth")],
+            "una larga entre cortas": [(3.8, 0.3, "noauth"), (3.991, 1994.6, "noauth"), (5.999, 1.0, "noauth")],
+        }
+        for nombre, sonda in validos.items():
+            with self.subTest(nombre):
+                self.assertEqual(L.control_pausa(self.marcas(), lineas, sonda)[0], "PASA")
+        invalidos = {
+            "sonda ciega": [(3.9 + i / 10, 0.3, "noauth") for i in range(22)],
+            "sin muestras": [],
+            "empieza 1 ms antes de unpause": [(5.999, 1500.0, "noauth")],
+            "empieza 100 ms antes de unpause": [(5.9, 1900.0, "noauth")],
+            "casi toda antes de pause": [(2.5, 1600.0, "noauth")],
+            "entera antes de pause": [(1.0, 1900.0, "noauth")],
+            "entera despues de unpause": [(6.5, 1900.0, "noauth")],
+            "solapa 1000 ms exactos": [(4.5, 1000.0, "noauth")],
+            "dos de 600 ms no se suman": [(4.1, 600.0, "noauth"), (4.8, 600.0, "noauth")],
+            "conexion no es latencia": [(4.0, 1900.0, "conexion")],
+            "otro no es latencia": [(4.0, 1900.0, "otro")],
+        }
+        for nombre, sonda in invalidos.items():
+            with self.subTest(nombre):
+                self.assertEqual(L.control_pausa(self.marcas(), lineas, sonda)[0], "SIN CONCLUSION")
+        # La muestra vale, pero el limitador no vio la pausa: SIN CONCLUSION.
+        self.assertEqual(L.control_pausa(self.marcas(), [], [(3.991, 1994.6, "noauth")])[0], "SIN CONCLUSION")
+        # El solape, en ms y con literales (el texto lo publica con un decimal).
+        self.assertIn("solape maximo 1985.6 ms", L.control_pausa(self.marcas(), lineas, [(3.991, 1994.6, "noauth")])[1])
+
     def test_marcas_de_docker_events(self):
         eventos = [ev("pause", "r" * 64, 4.0, servicio="redis"), ev("unpause", "r" * 64, 6.0, servicio="redis"),
                    ev("start", "c" * 64, 12.3, clase="sonda"), ev("die", "c" * 64, 21.1, clase="sonda", codigo="0"),
