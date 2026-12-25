@@ -25,6 +25,7 @@ import shutil
 import urllib.parse
 
 import pytest
+from errores_tls import motivo_error_tls
 from paginas import (
     ORIGENES_PERMITIDOS,
     SPA,
@@ -521,8 +522,10 @@ def humo(navegador, nuevo_contexto, pytestconfig):
     elif ERROR_TLS_ESPERADO[motor] == PENDIENTE_FIJAR:
         motivo = (f"el literal del error de certificado de {motor} está pendiente de fijar "
                   "(error_tls_observado en humo.json)")
-    elif error == "plazo" or ERROR_TLS_ESPERADO[motor] not in error:
-        motivo = f"{motor} falla sin ignore_https_errors, pero no con el error de certificado fijado"
+    else:
+        # None con el error fijado; si no, el motivo con la categoría del error
+        # y sin su texto crudo, porque el filtro del CI lo publica.
+        motivo = motivo_error_tls(motor, error, ERROR_TLS_ESPERADO[motor])
     if motivo is not None:
         _anotar_humo("estado", "sin_conclusion")
         _anotar_humo("motivo", motivo)
