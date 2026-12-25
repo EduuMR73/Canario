@@ -8,6 +8,7 @@ Qué hace, en orden:
   canario_funcionales, las subredes fijas del compose libres, los puertos
   8443 a 8445 libres y docker compose config sin errores. Si algo falla,
   PARADA sin tocar nada (podrían ser recursos ajenos);
+* comprueba los casos literales de errores_tls.py (comprobar_errores_tls.py);
 * levanta su propia pila (proyecto canario_funcionales) con los overrides de
   verificar_spa.py en un directorio temporal: límites relajados, Google sin
   configurar y el correo con una CA de la prueba (nunca los ficheros de
@@ -89,6 +90,28 @@ _espec.loader.exec_module(_modulo)
 fijar_modos = _modulo.fijar_modos
 escribir_privado = _modulo.escribir_privado
 DIR_PRUEBAS = RAIZ / "tests" / "funcionales"
+
+
+def _cargar_de_pruebas(nombre):
+    """Carga un módulo de tests/funcionales por su ruta, con los mismos
+    motivos y la misma PARADA que modos_montaje.py."""
+    ruta = DIR_PRUEBAS / f"{nombre}.py"
+    try:
+        modo = os.lstat(ruta).st_mode
+    except OSError:
+        modo = 0
+    if not stat.S_ISREG(modo):
+        raise SystemExit(f"PARADA: {nombre}.py no existe o no es un fichero normal")
+    espec = importlib.util.spec_from_file_location(nombre, ruta)
+    modulo = importlib.util.module_from_spec(espec)
+    espec.loader.exec_module(modulo)
+    return modulo
+
+
+# La categoría del error de TLS del humo (la usa conftest.py en el contenedor)
+# y sus casos literales, que están solo en comprobar_errores_tls.py.
+errores_tls = _cargar_de_pruebas("errores_tls")
+casos_errores_tls = _cargar_de_pruebas("comprobar_errores_tls")
 PROYECTO = "canario_funcionales"
 SALIDA_TEXTO = pathlib.Path(tempfile.gettempdir()) / "verificacion_funcionales.txt"
 # Con los perfiles gestion (alta de la empresa y del admin) y desarrollo
@@ -691,6 +714,20 @@ def interpretar(motor, codigo, resumen):
          f"{motor}: pytest termina con codigo 0 ({codigo}, {resumen.get('codigo_salida')})")
 
 
+def comprobar_errores_tls():
+    """Los casos literales de errores_tls.py, antes de levantar la pila: con
+    el humo en verde nadie llama a la función, y un fallo suyo no se vería
+    hasta que hiciera falta. El mensaje es fijo; los nombres de los casos que
+    no cumplen van en una línea sangrada, que el filtro del CI no publica."""
+    casos = casos_errores_tls.comprobar(errores_tls.motivo_error_tls)
+    malos = [nombre for nombre, cumple, control_ok in casos if not (cumple and control_ok)]
+    if malos:
+        p(f"   casos que no cumplen: {malos}")
+    negativo("la categoria del error de TLS del humo cumple sus casos literales",
+             all(cumple for _, cumple, _ in casos),
+             len(casos) == casos_errores_tls.CASOS_ESPERADOS and all(control_ok for _, _, control_ok in casos))
+
+
 def orden_powershell(args):
     return " ".join(f'"{a}"' if " " in a or "\\" in a else a for a in args)
 
@@ -726,6 +763,7 @@ def main():
         # La salida de la orden va aparte, sangrada y con !r: el filtro del CI no la publica (K5).
         p(f"   {r.err.strip()[:300]!r}")
         terminar_con_parada()
+    comprobar_errores_tls()
 
     temporal = pathlib.Path(tempfile.mkdtemp(prefix="canario_funcionales_"))
     datos_raiz = pathlib.Path(tempfile.mkdtemp(prefix="canario_funcionales_datos_"))
