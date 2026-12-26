@@ -14,7 +14,7 @@ FROM redis:8.10.2-alpine@sha256:9f8d2d789b9a1d1e3f283f979aa9cbf393373806472e1ccd
 # >= y no = (Alpine retira revisiones antiguas), sin apk upgrade, sin otros
 # repositorios y sin --allow-untrusted. La versión exacta instalada la
 # comprueba la batería de escaneos (e) contra VERSIONES_EXACTAS.
-RUN apk add --no-cache 'busybox>=1.37.0-r31' 'busybox-binsh>=1.37.0-r31' 'ssl_client>=1.37.0-r31' 'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0'
+RUN apk add --no-cache 'busybox>=1.37.0-r34' 'busybox-binsh>=1.37.0-r34' 'ssl_client>=1.37.0-r34' 'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0'
 
 # Usuario sin privilegios por defecto en la propia imagen, numérico: el
 # usuario redis de la imagen oficial es 999 y su grupo 1000 (addgroup -g 1000

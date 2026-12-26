@@ -15,7 +15,7 @@ FROM axllent/mailpit:v1.34.0@sha256:23a2ef85bc50853ab3093645d1d64679afd8887e89da
 # >= y no = (Alpine retira revisiones antiguas), sin apk upgrade, sin otros
 # repositorios y sin --allow-untrusted. La versión exacta instalada la
 # comprueba la batería de escaneos (e) contra VERSIONES_EXACTAS.
-RUN apk add --no-cache 'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32' 'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0'
+RUN apk add --no-cache 'busybox>=1.37.0-r35' 'busybox-binsh>=1.37.0-r35' 'ssl_client>=1.37.0-r35' 'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0'
 
 # Usuario sin privilegios por defecto en la propia imagen: el mismo 10003:10003
 # que el user de docker-compose.yml, sin cuenta en /etc/passwd (Mailpit no la
