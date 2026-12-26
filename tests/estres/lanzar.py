@@ -6145,6 +6145,72 @@ def texto_senales(pseudo):
                      for n, s in pseudo.get("senales", {}).items() if s["total"])
 
 
+def aislar_informacion(dato, funcion, *args):
+    """Llama a una función que solo informa y devuelve lo que ella devuelva, o
+    None si falla. ¿Por qué un except Exception, que el resto del lanzador
+    evita? Estas líneas van después del veredicto de la repetición y no deciden
+    nada, pero una excepción suya subiría hasta main: la repetición ya medida se
+    perdería, las siguientes no se lanzarían y se gastaría un intento por un
+    dato informativo. El fallo no se calla: sale una línea con el dato que falta
+    y la clase de la excepción. El mensaje no se imprime, porque puede llevar
+    texto del log. Parada sigue subiendo (es una orden de parar, no un dato que
+    falta), y KeyboardInterrupt también: no es una Exception."""
+    try:
+        return funcion(*args)
+    except Parada:
+        raise
+    except Exception as e:  # noqa: BLE001 - un dato informativo no puede tirar la medida; queda visible
+        p(f"   {dato} (informacion): sin dato (error: {type(e).__name__})")
+        return None
+
+
+def publicar_causas_limitador(rep, salida_rep, fases, t0, log_api_completo):
+    """Causas de limitador_no_disponible por fase y en toda la repetición
+    (información: solo imprime, no decide nada). Para L2, L3b y pico.
+
+    El total se cuenta aparte, sobre el log entero y cada línea UNA vez: cada
+    fase se ensancha 1 s por lado, como en senales_escalon, así que una línea de
+    la frontera sale en dos fases y la suma de las fases daría de más. Las
+    líneas que no caen en ninguna fase (los controles previos, el reposo) se
+    dicen aparte, para que la diferencia con las fases tenga explicación.
+
+    Un log incompleto, ausente o sin ninguna línea (la API siempre escribe al
+    arrancar) da "sin dato", nunca un 0 que parecería una medida. Solo salen
+    recuentos y nombres del conjunto cerrado: un valor ajeno cuenta en
+    fuera_de_conjunto, pero su texto, que viene del log, no se imprime. Tampoco
+    se nombra el fichero del log: un nombre con "api" seguido de un valor es lo
+    que buscan los filtros de publicación."""
+    cabecera = f"   repeticion {rep}, causas del limitador"
+    if not log_api_completo:
+        p(f"{cabecera} (informacion): sin dato (log incompleto)")
+        return
+    leido = leer_log_api(salida_rep / "log_api.txt")
+    if leido is None or not leido["lineas"]:
+        # Un log con texto y ninguna marca no está vacío: se dice cuántas líneas trae.
+        motivo = ("log ausente" if leido is None else "log sin lineas" if not leido["sin_marca"]
+                  else f"sin lineas con marca de tiempo; {leido['sin_marca']} sin ella")
+        p(f"{cabecera} (informacion): sin dato ({motivo})")
+        return
+
+    def texto(lineas):
+        # Sin arranques de Redis: aquí solo se usan el total y las causas.
+        lim = resumir_limitador(lineas, [])
+        return f"n={lim['total']} " + " ".join(f"{causa}={n}" for causa, n in lim["causas"].items())
+
+    fuera = "sin dato"
+    if t0 is None:
+        p(f"{cabecera} por fase (informacion): sin dato (no hay reloj de fases)")
+    else:
+        ventanas = [(f["nombre"], t0 + f["desde_s"] - 1, t0 + f["hasta_s"] + 1) for f in fases]
+        for nombre, a, b in ventanas:
+            p(f"{cabecera} en {nombre} (informacion): {texto([x for x in leido['lineas'] if a <= x[0] <= b])}")
+        fuera = resumir_limitador([x for x in leido["lineas"] if not any(a <= x[0] <= b for _, a, b in ventanas)],
+                                  [])["total"]
+    p(f"{cabecera} en total (informacion; cada linea una vez, no es la suma de las fases): {texto(leido['lineas'])}; "
+      f"fuera de las fases {fuera}"
+      + (f"; {leido['sin_marca']} lineas del log sin marca de tiempo, sin contar" if leido["sin_marca"] else ""))
+
+
 # --- E/S con Docker ---------------------------------------------------------
 # Segundos de margen entre ahora y la frontera a la que se alinea la carga de
 # L3 y L3b: k6 tiene que arrancar y inicializar hasta 765 VUs antes de que
@@ -7272,6 +7338,14 @@ def analizar_repeticion_fases(ej, modo, rep, salida_rep, salida_k6, k6, fases, f
             partes[nombre]["detalle"]["cpu_api_m1"] = cpu_m1
             partes[nombre]["detalle"]["huecos_m1"] = huecos_m1
             p(linea_m1_repeticion(rep, nombre, veredictos[nombre], partes[nombre]["detalle"]))
+    # Información por repetición (I13): va después de los veredictos, no los toca
+    # y, si falla, no se lleva la repetición (aislar_informacion).
+    if modo in ("l2", "l3b", "pico"):
+        aislar_informacion(f"repeticion {rep}, causas del limitador", publicar_causas_limitador, rep, salida_rep, fases,
+                           t0, log_api_completo)
+    if modo == "pico":
+        aislar_informacion(f"repeticion {rep}, tasa de errores en el PICO", publicar_tasas_pico, rep, filas, datos, t0,
+                           fases)
     # t_ini (el valor final, tras la espera de medianoche) y fin_reposo_vm: el
     # tramo en que el lanzador toca la pila, para la franja de L7 (P-L7).
     return {"modo": modo, "repeticion": rep, "muertes": vig["muertes"], "reinicios": vig["reinicios"], "comun": comun,
@@ -7359,6 +7433,35 @@ def descartes_de_rutas(descartes_csv, t0):
 def descartes_en_tramo(descartes, desde_s, hasta_s):
     """Cuantos descartes (segundos relativos) caen en [desde_s, hasta_s)."""
     return sum(1 for d in descartes if desde_s <= d < hasta_s)
+
+
+def publicar_tasas_pico(rep, filas, datos, t0, fases):
+    """Tasa de errores de cada víctima en el PICO y si llega al 1 %, incluido
+    (información: solo imprime; el veredicto del pico no la mira). Los errores
+    son los de la línea PICO (resumen_filas: estado distinto del esperado). Los
+    descartes de k6 van aparte: son peticiones que no salieron, no están en n.
+
+    La decisión se toma con enteros (errores * 100 >= n) y el porcentaje se
+    trunca en vez de redondearse: 3 de 301 es un 0,9967 %, no llega, y
+    redondeado saldría "1,00 %" al lado de un "no llega"."""
+    cabecera = f"   repeticion {rep}, tasa de errores en el PICO"
+    if t0 is None or not filas:
+        p(f"{cabecera} (informacion): sin dato (sin reloj de fases o sin peticiones de k6)")
+        return
+    carga = fase_por_nombre(fases, "carga")
+    descartes = descartes_de_rutas(datos["descartes"], t0)
+    for ruta in SLO_VICTIMAS_MS:
+        r = resumen_filas([f for f in filas if f["nombre"] == ruta and f["fase"] == "carga"], ESTADO_RUTAS[ruta])
+        n, errores = r["peticiones"], r["errores"]
+        if n:
+            centesimas = errores * 10000 // n
+            tasa = (f"{errores}/{n} = {centesimas // 100},{centesimas % 100:02d} % (truncado), "
+                    f"{'llega' if errores * 100 >= n else 'no llega'} al 1 %")
+        else:
+            # Sin peticiones no hay tasa: ni 0 % ni una división por cero.
+            tasa = "sin dato (n=0)"
+        p(f"{cabecera}, {ruta} (informacion): {tasa}; descartes de k6 aparte: "
+          f"{descartes_en_tramo(descartes[ruta], carga['desde_s'], carga['hasta_s'])}")
 
 
 def analizar_pico(filas, datos, t0, fases, insuficientes, reinicios=0):

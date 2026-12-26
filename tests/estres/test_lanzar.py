@@ -4090,6 +4090,222 @@ class AnalisisSintetico(unittest.TestCase):
         self.assertEqual((vig["fallos"], vig["muertes"]), ([], []))
 
 
+def filas_de_modo(modo):
+    """Las peticiones de una repetición sana de pico, L2 o L3b (las mismas de
+    AnalisisSintetico), con el T0 de esa clase."""
+    a = AnalisisSintetico()
+    if modo == "pico":
+        return a.filas_pico()[0]
+    filas = a.filas_victimas(L.fases_de(modo))
+    if modo == "l2":
+        return filas + [a.fila(a.T0 + 150 + i * 0.4, 2000, "login_email", 401, "login_email", "carga")
+                        for i in range(300)]
+    return filas + [a.fila(a.T0 + 150 + i * 0.5, 100, "login_email", 401, "login_ataque", "carga",
+                           f"198.18.0.{1 + i % 2}") for i in range(18)]
+
+
+def analizar_completa(modo, filas=None, log=None, descartes=(), muertos=(), con_t0=True, d2=False, sonda=None, rep=2):
+    """analizar_repeticion_fases con datos COMPLETOS: el CSV de k6, las muestras
+    de docker stats y log_api.txt escritos en disco y leídos por el código de
+    verdad. Solo se sustituye la vigilancia (eventos y cgroups de Docker). Así
+    se prueba que el flujo llama a cada pieza, no solo la pieza suelta.
+
+    log: texto de log_api.txt (None: sin fichero). descartes: (escenario,
+    segundos desde T0). sonda: {fichero: texto} de la sonda del login de B. rep
+    2 por defecto: en la 1 el pico exige además el control C5, que va aparte.
+    Devuelve (resultado, líneas impresas)."""
+    t0 = AnalisisSintetico.T0
+    lineas = []
+    k6 = {"registro": f"T0_MS={int(t0 * 1000)}\n" if con_t0 else "", "codigo": 0, "oom": False, "sin_conclusion": [],
+          "desfase": 0.0, "motivo_desfase": None, "inicio_vm": t0 - 30, "fin_vm": t0 + 600, "k6_id": ID_K6}
+    ej = types.SimpleNamespace(eventos=types.SimpleNamespace(copia=list), mantenimientos=[], reinicios={}, d2=d2)
+    with tempfile.TemporaryDirectory() as d:
+        salida_rep = pathlib.Path(d)
+        salida_k6 = salida_rep / "k6"
+        salida_k6.mkdir()
+        with open(salida_k6 / "k6.csv", "w", encoding="utf-8", newline="") as fichero:
+            w = csv.writer(fichero, lineterminator="\n")
+            w.writerow(CABECERA_M2.split(","))
+            for f in filas_de_modo(modo) if filas is None else filas:
+                etiquetas = f"ruta={f['nombre']}&fase={f['fase']}" + (f"&ip={f['ip']}" if f["ip"] else "")
+                # Un 4xx o 5xx lleva error_code 1000 + estado (FILA_404_L4); vacío sería ilegible.
+                codigo = 1000 + f["estado"] if f["estado"] >= 400 else ""
+                w.writerow(["http_req_duration", round(f["fin"] * 1000), f["dur"], "", codigo, "", "POST", f["nombre"],
+                            f["proto"], f["escenario"], f["estado"], etiquetas, ""])
+            for etapa in ("humo_previo", "humo_posterior") if modo == "pico" else ():
+                w.writerows([["checks", round(t0 * 1000), 1, f"{etapa}: {x}", "", "", "", "", "", etapa, "", "", ""]
+                             for x in "abcd"])
+            for escenario, segundo in descartes:
+                w.writerow(["dropped_iterations", round((t0 + segundo) * 1000), 1, "", "", "", "", "", "", escenario,
+                            "", "", ""])
+        for ruta, nombre in ((salida_k6 / "stats.txt", "canario_estres_k6_x"),
+                             (salida_rep / "stats_pila.txt", "canario_estres-api-1")):
+            muestra = json.dumps({"Name": nombre, "CPUPerc": "50.00%"})
+            ruta.write_text("".join(f"{t0 + 2 * i:.3f}\t{muestra}\n" for i in range(300)), encoding="utf-8", newline="\n")
+        if log is not None:
+            (salida_rep / "log_api.txt").write_text(log, encoding="utf-8", newline="\n")
+        for nombre, texto in (sonda or {}).items():
+            (salida_rep / nombre).write_text(texto, encoding="utf-8", newline="\n")
+        vig = {"fallos": [], "muertes": [], "reinicios": 0, "etiquetados": {"api": ([], None)}, "eventos": []}
+        with mock.patch.object(L, "p", lineas.append), mock.patch.object(L, "evaluar_vigilancia", lambda *a: vig):
+            res = L.analizar_repeticion_fases(ej, modo, rep, salida_rep, salida_k6, k6, L.fases_de(modo), t0 + 150, [],
+                                              salida_rep / "stats_pila.txt", [], t0 - 60, list(muertos), True, t0 + 610,
+                                              {"ataque": ["198.18.0.1", "198.18.0.2"]})
+    return res, lineas
+
+
+# Las palabras sin las que la regla genérica de gitleaks no marca nada: una
+# línea que no lleva ninguna no puede ser un falso positivo de esa regla.
+PALABRAS_DE_CLAVE = ("access", "auth", "api", "credential", "creds", "key", "passw", "secret", "token")
+
+
+def con_palabra_de_clave(lineas):
+    return [x for x in lineas if any(palabra in x.lower() for palabra in PALABRAS_DE_CLAVE)]
+
+
+def con_fallo(funcion, excepcion):
+    """La función del lanzador sustituida por una que lanza `excepcion`."""
+    return mock.patch.object(L, funcion, mock.Mock(side_effect=excepcion))
+
+
+def tres_repeticiones(modo, **opciones):
+    """(veredictos finales, líneas) de tres repeticiones y su agregar_fases."""
+    todas, repeticiones = [], []
+    for rep in (1, 2, 3):
+        # El control C5 (la sonda de descartes de la repetición 1 del pico) tiene su prueba aparte.
+        with mock.patch.object(L, "control_c5", lambda eventos: (True, "sustituido")):
+            res, lineas = analizar_completa(modo, rep=rep, **opciones)
+        repeticiones.append(res)
+        todas += lineas
+    with mock.patch.object(L, "p", todas.append):
+        return L.agregar_fases(modo, repeticiones, 3), todas
+
+
+class FallosDeLaInformacion(unittest.TestCase):
+    """Un fallo de una función que solo informa (I13) no se lleva la repetición:
+    se inyecta en cada una a través de analizar_repeticion_fases."""
+
+    CASOS = (("publicar_causas_limitador", "causas del limitador"),
+             ("publicar_tasas_pico", "tasa de errores en el PICO"))
+    LOG = "2026-11-22T10:09:00.000000000Z INFO canario.arranque: lista\n"
+
+    def test_un_fallo_deja_su_linea_y_las_tres_repeticiones(self):
+        sanos, lineas_sanas = tres_repeticiones("pico", log=self.LOG)
+        self.assertEqual(sanos, {"pico": ("PASA", [])})
+        for funcion, dato in self.CASOS:
+            with self.subTest(funcion), con_fallo(funcion, ValueError("TextoCrudo del log")):
+                finales, lineas = tres_repeticiones("pico", log=self.LOG)
+                self.assertEqual(finales, {"pico": ("PASA", [])})
+                self.assertEqual([x for x in lineas if dato in x],
+                                 [f"   repeticion {n}, {dato} (informacion): sin dato (error: ValueError)" for n in (1, 2, 3)])
+                self.assertEqual([x for x in lineas if "TextoCrudo" in x], [])
+                # El otro dato sale como siempre: cada llamada se aísla por separado.
+                otro = next(d for f, d in self.CASOS if f != funcion)
+                self.assertEqual([x for x in lineas if otro in x], [x for x in lineas_sanas if otro in x])
+                # Control: sin inyección sale la línea normal, no la del error.
+                normales = [x for x in lineas_sanas if dato in x]
+                self.assertGreaterEqual(len(normales), 9)
+                self.assertEqual([x for x in normales if "error:" in x], [])
+
+    def test_parada_y_ctrl_c_se_propagan(self):
+        for funcion, _ in self.CASOS:
+            for excepcion in (L.Parada("orden de parar"), KeyboardInterrupt()):
+                with self.subTest(funcion, excepcion=type(excepcion).__name__), con_fallo(funcion, excepcion), \
+                        self.assertRaises(type(excepcion)):
+                    analizar_completa("pico", log=self.LOG)
+
+    def test_una_marca_con_fecha_imposible_en_el_log(self):
+        # Caso real, sin inyectar: el mes 13 casa con el patrón de la marca y strptime lanza ValueError.
+        # Antes de I13, el análisis del pico no leía el log de la API.
+        log = self.LOG + "2026-13-45T10:12:40.0Z ERROR canario.limitador: otra linea\n"
+        res, lineas = analizar_completa("pico", log=log)
+        self.assertEqual([x for x in lineas if "causas del limitador" in x],
+                         ["   repeticion 2, causas del limitador (informacion): sin dato (error: ValueError)"])
+        self.assertEqual([x for x in lineas if "2026-13" in x], [])
+        self.assertEqual(res["veredictos"], {"pico": ("PASA", [])})
+        # Control: la misma línea con una fecha posible se lee.
+        _, lineas = analizar_completa("pico", log=log.replace("2026-13-45", "2026-11-22"))
+        self.assertEqual(len([x for x in lineas if "causas del limitador" in x]), 5)
+
+
+class TasaDeErroresDelPico(unittest.TestCase):
+    """Tasa de errores por víctima en el PICO (I13, U11), a través de
+    analizar_repeticion_fases. Los porcentajes están calculados a mano."""
+
+    @staticmethod
+    def filas(**casos):
+        """Las del pico sano, con {víctima: (errores, n)}: en el PICO quedan n
+        peticiones de esa víctima y las primeras `errores` son un 500."""
+        vistas, salida = dict.fromkeys(casos, 0), []
+        for f in filas_de_modo("pico"):
+            if f["fase"] == "carga" and f["nombre"] in casos:
+                errores, n = casos[f["nombre"]]
+                vistas[f["nombre"]] += 1
+                if vistas[f["nombre"]] > n:
+                    continue
+                if vistas[f["nombre"]] <= errores:
+                    f = {**f, "estado": 500}
+            salida.append(f)
+        return salida
+
+    @staticmethod
+    def tasas(lineas):
+        return [x for x in lineas if "tasa de errores en el PICO" in x]
+
+    def test_099_no_llega_y_1_si(self):
+        # 3/303 = 0,9900...; 3/300 = 1 justo; 3/301 = 0,9966..., que redondeado se leería 1,00.
+        res, lineas = analizar_completa("pico", self.filas(denuncia=(3, 303), seguimiento=(3, 300),
+                                                           web_seguimiento=(3, 301)))
+        self.assertEqual(self.tasas(lineas), [
+            ("   repeticion 2, tasa de errores en el PICO, denuncia (informacion): 3/303 = 0,99 % (truncado), "
+             "no llega al 1 %; descartes de k6 aparte: 0"),
+            ("   repeticion 2, tasa de errores en el PICO, seguimiento (informacion): 3/300 = 1,00 % (truncado), "
+             "llega al 1 %; descartes de k6 aparte: 0"),
+            ("   repeticion 2, tasa de errores en el PICO, web_seguimiento (informacion): 3/301 = 0,99 % (truncado), "
+             "no llega al 1 %; descartes de k6 aparte: 0")])
+        # Control: los errores son los de la línea PICO de siempre, que no cambia.
+        self.assertTrue(any(x.startswith("      seguimiento PICO: n=300 ") and " errores=3 " in x for x in lineas), lineas)
+        self.assertEqual(res["veredictos"], {"pico": ("PASA", [])})
+
+    def test_sin_peticiones_todo_errores_y_el_veredicto_no_cambia(self):
+        res, lineas = analizar_completa("pico", self.filas(seguimiento=(0, 0), web_seguimiento=(1500, 1500)))
+        self.assertEqual(self.tasas(lineas), [
+            ("   repeticion 2, tasa de errores en el PICO, denuncia (informacion): 0/1500 = 0,00 % (truncado), "
+             "no llega al 1 %; descartes de k6 aparte: 0"),
+            ("   repeticion 2, tasa de errores en el PICO, seguimiento (informacion): sin dato (n=0); "
+             "descartes de k6 aparte: 0"),
+            ("   repeticion 2, tasa de errores en el PICO, web_seguimiento (informacion): 1500/1500 = 100,00 % "
+             "(truncado), llega al 1 %; descartes de k6 aparte: 0")])
+        # Es información: el mismo veredicto que el pico sano.
+        self.assertEqual(res["veredictos"], {"pico": ("PASA", [])})
+        self.assertEqual(analizar_completa("pico")[0]["veredictos"], {"pico": ("PASA", [])})
+
+    def test_descartes_aparte_y_solo_los_del_pico(self):
+        # El PICO es [150, 180): cuentan 150 y 179,9; no el de la BASE (149,9), ni el de
+        # la RECUPERACION (180), ni el del login, que no es una víctima.
+        descartes = [("seguimiento__carga", 150.0), ("seguimiento__carga", 179.9), ("seguimiento__base", 149.9),
+                     ("seguimiento__recup", 180.0), ("login_email__carga", 160.0)]
+        _, lineas = analizar_completa("pico", self.filas(seguimiento=(3, 300)), descartes=descartes)
+        self.assertEqual([x.rsplit(": ", 1)[1] for x in self.tasas(lineas)], ["0", "2", "0"])
+        # No se suman a los errores ni a n.
+        self.assertIn("seguimiento (informacion): 3/300 = 1,00 %", self.tasas(lineas)[1])
+
+    def test_sin_reloj_o_sin_peticiones_es_sin_dato(self):
+        sin_dato = [("   repeticion 2, tasa de errores en el PICO (informacion): sin dato (sin reloj de fases o sin "
+                     "peticiones de k6)")]
+        self.assertEqual(self.tasas(analizar_completa("pico", con_t0=False)[1]), sin_dato)
+        self.assertEqual(self.tasas(analizar_completa("pico", filas=[])[1]), sin_dato)
+        # Control: con las dos cosas, una línea por víctima.
+        self.assertEqual(len(self.tasas(analizar_completa("pico")[1])), 3)
+
+    def test_solo_en_el_pico_y_sin_palabras_de_clave(self):
+        self.assertEqual(self.tasas(analizar_completa("l2")[1]) + self.tasas(analizar_completa("l3b")[1]), [])
+        lineas = self.tasas(analizar_completa("pico")[1])
+        self.assertEqual((len(lineas), con_palabra_de_clave(lineas)), (3, []))
+        # Control: el texto que gitleaks marcó en su día sí lleva una.
+        self.assertEqual(con_palabra_de_clave(["api sha256:0000"]), ["api sha256:0000"])
+
+
 class EventosPorRepeticion(unittest.TestCase):
     """Plan v4.2, cambio 4, y enmienda v4.3, punto 2: eventos_docker.json por
     repetición, escrito en el finally y sin lanzar nunca."""
@@ -4853,6 +5069,118 @@ class SalidaLimitador(unittest.TestCase):
         r = self.resumen(lineas, [])
         self.assertEqual((r["campos_ajenos"], len(r["valores_ajenos"])), (7, 5))
         self.assertIn("7 campos con valor ajeno", L.lineas_limitador(r)[1])
+
+
+class CausasDelLimitadorPorRepeticion(unittest.TestCase):
+    """Causas por fase y total de la repetición (I13, U11), a través de
+    analizar_repeticion_fases. T0 = 2026-11-22T10:10:00Z; en los tres modos la
+    BASE acaba y la carga empieza en T0 + 150 = 10:12:30."""
+
+    CEROS = "n=0 pool_agotado=0 permiso=0 plazo=0 conexion=0 otra=0 sin_dato=0 fuera_de_conjunto=0"
+
+    @staticmethod
+    def linea(hora, resto):
+        return f"2026-11-22T{hora}.000000000Z ERROR canario.limitador: EVENTO limitador_no_disponible: {resto}\n"
+
+    def log(self):
+        """Dos antes de las fases, una solo en la BASE, una en la FRONTERA de la
+        BASE y la carga, y una a los 160 s (carga en los tres modos)."""
+        return (self.linea("10:08:00", "ConnectionError causa=plazo espera=>0.5")
+                + self.linea("10:08:01", "ConnectionError causa=plazo espera=>0.5")
+                + self.linea("10:11:00", "ConnectionError causa=conexion espera=<0.25")
+                + self.linea("10:12:30", "ConnectionError causa=pool_agotado espera=<0.25")
+                + self.linea("10:12:40", "ConnectionError")
+                + "2026-11-22T10:12:41.000000000Z INFO canario.arranque: otra linea\n")
+
+    @staticmethod
+    def causas(lineas):
+        return [x for x in lineas if "causas del limitador" in x]
+
+    def test_la_frontera_sale_en_dos_fases_y_una_vez_en_el_total(self):
+        # Suma de las fases: 0 + 2 + 2 + 0 = 4, con pool_agotado 2. El log tiene 5, con pool_agotado 1.
+        esperadas = [
+            f"   repeticion 2, causas del limitador en cal (informacion): {self.CEROS}",
+            ("   repeticion 2, causas del limitador en base (informacion): n=2 pool_agotado=1 permiso=0 plazo=0 "
+             "conexion=1 otra=0 sin_dato=0 fuera_de_conjunto=0"),
+            ("   repeticion 2, causas del limitador en carga (informacion): n=2 pool_agotado=1 permiso=0 plazo=0 "
+             "conexion=0 otra=0 sin_dato=1 fuera_de_conjunto=0"),
+            f"   repeticion 2, causas del limitador en recup (informacion): {self.CEROS}",
+            ("   repeticion 2, causas del limitador en total (informacion; cada linea una vez, no es la suma de las "
+             "fases): n=5 pool_agotado=1 permiso=0 plazo=2 conexion=1 otra=0 sin_dato=1 fuera_de_conjunto=0; fuera de "
+             "las fases 2")]
+        for modo in ("l2", "l3b", "pico"):
+            with self.subTest(modo):
+                con, lineas = analizar_completa(modo, log=self.log())
+                self.assertEqual(self.causas(lineas), esperadas)
+                # Es información: los mismos veredictos que con el log sin eventos.
+                sin, _ = analizar_completa(modo, log="2026-11-22T10:09:00.000000000Z INFO canario.arranque: lista\n")
+                self.assertEqual((con["veredictos"], con["comun"]), (sin["veredictos"], sin["comun"]))
+                if modo != "l3b":
+                    # En L3b, 18 logins no cumplen el control J2: su veredicto no es PASA.
+                    self.assertEqual(con["veredictos"], {modo: ("PASA", [])})
+
+    def test_los_bordes_de_la_fase_ensanchada(self):
+        # La carga del pico es [150, 180] s y se mira [149, 181]: 10:12:29 y 10:13:01 entran, un segundo más allá no.
+        for hora, n in (("10:12:28", 0), ("10:12:29", 1), ("10:13:01", 1), ("10:13:02", 0)):
+            with self.subTest(hora):
+                _, lineas = analizar_completa("pico", log=self.linea(hora, "ConnectionError causa=otra espera=<0.25"))
+                self.assertIn(f"en carga (informacion): n={n} ", self.causas(lineas)[2])
+                self.assertIn(" fases): n=1 ", self.causas(lineas)[4])
+
+    def test_sin_el_log_entero_es_sin_dato_y_nunca_0(self):
+        casos = (("log incompleto", {"log": self.log(), "muertos": ["log_api"]}), ("log ausente", {"log": None}),
+                 ("log sin lineas", {"log": ""}),
+                 ("sin lineas con marca de tiempo; 2 sin ella", {"log": "una linea\n\notra linea\n"}))
+        for motivo, opciones in casos:
+            for modo in ("l2", "l3b", "pico"):
+                with self.subTest(motivo, modo=modo):
+                    self.assertEqual(self.causas(analizar_completa(modo, **opciones)[1]),
+                                     [f"   repeticion 2, causas del limitador (informacion): sin dato ({motivo})"])
+        # Control: con el log entero y ningún evento, el 0 sí es una medida.
+        _, lineas = analizar_completa("pico", log="2026-11-22T10:09:00.000000000Z INFO canario.arranque: lista\n")
+        self.assertEqual(len(self.causas(lineas)), 5)
+        self.assertTrue(self.causas(lineas)[4].endswith(f"fases): {self.CEROS}; fuera de las fases 0"), lineas)
+
+    def test_sin_reloj_de_fases_queda_el_total(self):
+        _, lineas = analizar_completa("pico", log=self.log(), con_t0=False)
+        self.assertEqual(self.causas(lineas), [
+            "   repeticion 2, causas del limitador por fase (informacion): sin dato (no hay reloj de fases)",
+            ("   repeticion 2, causas del limitador en total (informacion; cada linea una vez, no es la suma de las "
+             "fases): n=5 pool_agotado=1 permiso=0 plazo=2 conexion=1 otra=0 sin_dato=1 fuera_de_conjunto=0; fuera de "
+             "las fases sin dato")])
+
+    def test_las_lineas_sin_marca_se_dicen(self):
+        _, lineas = analizar_completa("pico", log=self.log() + "EVENTO limitador_no_disponible: ConnectionError\n")
+        self.assertTrue(self.causas(lineas)[4].endswith("; fuera de las fases 2; 1 lineas del log sin marca de tiempo, "
+                                                        "sin contar"), lineas)
+
+    def test_no_se_imprime_nada_del_log(self):
+        # Una causa ajena con la forma de un código de seguimiento, que el anti-fuga busca en la consola.
+        codigo = "ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YZ23-4567"
+        log = self.linea("10:12:40", f"ConnectionError causa={codigo} espera=<0.25")
+        _, lineas = analizar_completa("pico", log=log)
+        causas = self.causas(lineas)
+        self.assertIn("en total (informacion; cada linea una vez, no es la suma de las fases): n=1 pool_agotado=0 "
+                      "permiso=0 plazo=0 conexion=0 otra=0 sin_dato=0 fuera_de_conjunto=1", causas[4])
+        patrones = [("codigo", L.PATRON_CODIGO)]
+        self.assertEqual(L.buscar_en_bytes("\n".join(causas).encode("utf-8"), {}, patrones), [])
+        causas += self.causas(analizar_completa("pico")[1]) + self.causas(analizar_completa("pico", log="")[1])
+        self.assertEqual(con_palabra_de_clave(causas), [])
+        # Controles: el escáner sí ve el código en el log, y la regla de las palabras no es vacía.
+        self.assertEqual(L.buscar_en_bytes(log.encode("utf-8"), {}, patrones), ["codigo"])
+        self.assertEqual(con_palabra_de_clave(["api sha256:0000"]), ["api sha256:0000"])
+
+    def test_tambien_en_d2(self):
+        # D2 es un L2 sin la sonda del login de B: las causas salen igual.
+        _, lineas = analizar_completa("l2", log=self.log(), d2=True)
+        self.assertIn("   sonda del login de B: no aplica (D2)", lineas)
+        self.assertEqual(len(self.causas(lineas)), 5)
+        self.assertIn(" fases): n=5 pool_agotado=1 ", self.causas(lineas)[4])
+
+    def test_solo_en_los_tres_modos_del_brazo(self):
+        self.assertEqual(self.causas(analizar_completa("l7", filas=[], log=self.log())[1]), [])
+        # Control: el pico, con los mismos datos, sí las publica.
+        self.assertEqual(len(self.causas(analizar_completa("pico", filas=[], log=self.log())[1])), 5)
 
 
 class DeFicheroAResumen(unittest.TestCase):
