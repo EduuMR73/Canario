@@ -2709,7 +2709,7 @@ def comprobar_imagenes(ej, rep):
             comprobar_misma_imagen(actuales[s], actuales[s], s, rep)
         ej.imagenes = actuales
         ej.imagen = actuales["api"]
-        p(f"   repeticion 1: imagenes de referencia, api {actuales['api']} y caddy {actuales['caddy']}")
+        p(f"   repeticion 1: imagenes de referencia, api ({actuales['api']}) y caddy ({actuales['caddy']})")
         return
     if ej.imagenes is None:
         raise Parada(f"la repeticion {rep} empieza sin la imagen de referencia de la repeticion 1")

@@ -992,8 +992,8 @@ class OrquestacionImagen(unittest.TestCase):
         self.assertEqual(self.lineas_arranque, [LINEA_PRODUCCION_LITERAL, LINEA_PRODUCCION_LITERAL])
         self.assertIn("PASA  repeticion 2: misma imagen que la repeticion 1 en api (" + IMAGEN_REF + ") y caddy ("
                       + IMAGEN_CADDY + ")", self.lineas)
-        self.assertIn("   repeticion 1: imagenes de referencia, api " + IMAGEN_REF + " y caddy " + IMAGEN_CADDY,
-                      self.lineas)
+        self.assertIn("   repeticion 1: imagenes de referencia, api (" + IMAGEN_REF + ") y caddy (" + IMAGEN_CADDY
+                      + ")", self.lineas)
         self.assertEqual(ej.imagen, IMAGEN_REF)
 
     def test_imagen_de_la_api_distinta_en_la_2_da_parada(self):
