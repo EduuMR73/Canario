@@ -8,6 +8,14 @@ local parada:
     python tests\\estres\\lanzar.py --l5 [--repeticiones N] [--conservar]
     python tests\\estres\\lanzar.py --l6 [--humo] [--conservar]
     python tests\\estres\\lanzar.py --d2 --t 0.0196 [--conservar]
+    python tests\\estres\\lanzar.py --l2|--pico|--l3b --t 0.0196 --imagenes <imagenes.json> [--brazo]
+
+--imagenes mide las seis imagenes que construyo tests/estres/imagenes.py, sin
+construir ninguna: antes de la pila comprueba el commit y los digests del JSON,
+en cada arranque de pila que los contenedores son de esas imagenes y, tras la
+limpieza, que siguen ahi. --brazo dice que son las del brazo de control (app/
+de e2bd349): va con el JSON de un brazo, y solo con el. Sin estas opciones no
+cambia nada.
 
 --d2 (diagnostico D2, "donde espera el login") levanta la pila y la carga de
 una repeticion de L2 con tests/estres/diag_hilos.py como proceso de la API
@@ -85,15 +93,18 @@ import contextlib
 import csv
 import datetime
 import heapq
+import importlib.util
 import itertools
 import json
 import math
+import os
 import pathlib
 import re
 import secrets
 import shutil
 import signal
 import socket
+import stat
 import statistics
 import subprocess
 import sys
@@ -1572,7 +1583,7 @@ def comprobar_limites_api(ident, linea=LINEA_LIMITES):
     pasa(reinicios == "0", f"la API recien arrancada tiene RestartCount 0 (vale {reinicios!r})")
 
 
-def argumentos_arranque(rep, servicios=("api", "caddy")):
+def argumentos_arranque(rep, servicios=("api", "caddy"), fijadas=False):
     """Argumentos de `docker compose` para levantar la pila de la repetición
     `rep`. Solo la repetición 1 construye. ¿Por qué? Con el almacén containerd
     de Docker Desktop, cada `up --build`, aunque salga entero de la caché,
@@ -1580,14 +1591,17 @@ def argumentos_arranque(rep, servicios=("api", "caddy")):
     list), y la imagen de la repetición anterior deja de estar donde la buscan
     el lector y el control (el 23/11: "No such image" al empezar la repetición
     2). Con --no-build las repeticiones 2 y siguientes reutilizan la imagen de
-    la 1, y siguen siendo independientes: down -v, BD y Redis nuevos."""
-    construccion = "--build" if rep == 1 else "--no-build"
+    la 1, y siguen siendo independientes: down -v, BD y Redis nuevos.
+
+    Con `fijadas` (--imagenes) tampoco construye la repetición 1: se mide lo que
+    ya se construyó y se anotó, nunca otra construcción."""
+    construccion = "--build" if rep == 1 and not fijadas else "--no-build"
     return ["up", "-d", construccion, "--wait", *servicios]
 
 
-def arrancar(servicios, cpus_canario, linea=LINEA_LIMITES, rep=1):
+def arrancar(servicios, cpus_canario, linea=LINEA_LIMITES, rep=1, fijadas=False):
     p(f"=== arranque de la pila ({', '.join(servicios)})")
-    argumentos = argumentos_arranque(rep, servicios)
+    argumentos = argumentos_arranque(rep, servicios, fijadas)
     r = dc(*argumentos, timeout=1800)
     p(f"{' '.join(argumentos)} -> codigo {r.rc}")
     if r.rc != 0:
@@ -2652,6 +2666,8 @@ def ids_servicios():
 
 
 PATRON_IMAGEN = re.compile(r"sha256:[0-9a-f]{64}")
+# Las que se comparan entre repeticiones. Con --imagenes son las cuatro de la
+# pila (SERVICIOS_PILA), que entonces tienen su .Id anotado.
 SERVICIOS_IMAGEN = ("api", "caddy")
 
 
@@ -2701,10 +2717,20 @@ def comprobar_imagenes(ej, rep):
     guardan como referencia (ej.imagenes) y ej.imagen, la de la API que usan el
     lector, el control, el cliente de control y la sonda de descartes, se fija
     una sola vez. En las siguientes se comparan con la referencia, ANTES de
-    lanzar ningún lector."""
-    actuales = {s: leer_imagen(ej.ids[s], f"{s} en la repeticion {rep}") for s in SERVICIOS_IMAGEN}
+    lanzar ningún lector. Con --imagenes se leen las cuatro de la pila y, en
+    todas las repeticiones, son las del JSON: que las cuatro sean iguales entre
+    sí no diría que son las que se construyeron."""
+    servicios = SERVICIOS_IMAGEN if ej.ids_fijados is None else SERVICIOS_PILA
+    actuales = {s: leer_imagen(ej.ids[s], f"{s} en la repeticion {rep}") for s in servicios}
+    if ej.ids_fijados is not None:
+        distintas = [f"{s} ({ej.ids_fijados[s]} frente a {actuales[s]!r})" for s in servicios
+                     if actuales[s] != ej.ids_fijados[s]]
+        if distintas:
+            raise Parada(f"repeticion {rep}: la imagen del contenedor no es la anotada en el JSON de imagenes: "
+                         f"{', '.join(distintas)}")
+        pasa(True, f"repeticion {rep}: {', '.join(servicios)} corren las imagenes anotadas en el JSON")
     if rep == 1:
-        for s in SERVICIOS_IMAGEN:
+        for s in servicios:
             # Con la propia lectura como referencia solo se valida el formato.
             comprobar_misma_imagen(actuales[s], actuales[s], s, rep)
         ej.imagenes = actuales
@@ -2713,7 +2739,7 @@ def comprobar_imagenes(ej, rep):
         return
     if ej.imagenes is None:
         raise Parada(f"la repeticion {rep} empieza sin la imagen de referencia de la repeticion 1")
-    for s in SERVICIOS_IMAGEN:
+    for s in servicios:
         comprobar_misma_imagen(ej.imagenes[s], actuales[s], s, rep)
     pasa(True, f"repeticion {rep}: misma imagen que la repeticion 1 en api ({actuales['api']}) y caddy "
                f"({actuales['caddy']})")
@@ -2728,7 +2754,7 @@ def preparar_repeticion(ej, rep):
     ejecutar_repeticion_fases (L2, pico y la repetición 1 de L3 y L3b)."""
     if rep > 1:
         bajar_pila(ej)
-    arrancar(("api", "caddy"), ej.cpus_canario, ej.linea_limites, rep)
+    arrancar(("api", "caddy"), ej.cpus_canario, ej.linea_limites, rep, fijadas=ej.ids_fijados is not None)
     ej.ids = ids_servicios()
     comprobar_imagenes(ej, rep)
     comprobar_postgres_args(ej)
@@ -2771,6 +2797,7 @@ class Ejecucion:
         self.ids = {}
         self.imagen = None  # .Image de la API (la misma en todas las repeticiones)
         self.imagenes = None  # {servicio: .Image} de la repetición 1, para compararlas
+        self.ids_fijados = None  # {servicio: .Id} del JSON con --imagenes; None sin la opción
         self.identificador = None
         self.reinicios = {}
         self.todos = []
@@ -8604,12 +8631,14 @@ def emitir_d2(ej, hecha, globales):
     return r
 
 
-def ejecutar_modo(modo, t, datos, salida, cpus_canario, cpus_k6, repeticiones, humo=False, d2=False):
+def ejecutar_modo(modo, t, datos, salida, cpus_canario, cpus_k6, repeticiones, humo=False, d2=False,
+                  ids_fijados=None):
     """--l2, --pico, --l3, --l3b, --l5, --l6 o --l7: comprobaciones, controles en
     sándwich, las repeticiones, el escáner anti-fuga, el veredicto agregado y su
     emisión. L5 y L6 no usan t (no derivan ninguna tasa de ella). d2: la
     repetición única de L2 con el proceso de diagnóstico de D2 en la API; en
-    lugar del veredicto de L2 se emite el de D2."""
+    lugar del veredicto de L2 se emite el de D2. ids_fijados: con --imagenes,
+    el .Id anotado de cada servicio, el que tiene que tener su contenedor."""
     if d2:
         motivo = motivo_modo_d2(modo, repeticiones)
         if motivo is not None:
@@ -8656,6 +8685,7 @@ def ejecutar_modo(modo, t, datos, salida, cpus_canario, cpus_k6, repeticiones, h
     ej.modo, ej.tasas, ej.plan_ips = modo, tasas, plan
     # PY-6: la sonda del login de B lo lee (usa_sonda_login_b); D2 no la lanza.
     ej.d2 = d2
+    ej.ids_fijados = ids_fijados
     ej.literales = literales_siembra()
     ej.contrasena, ej.texto_humo = ej.literales["contrasena"], ej.literales["texto_humo"]
     ej.id_a = ej.id_b = None
@@ -8841,6 +8871,170 @@ def comparar_head(arranque, final):
     return "FALLA", f"el commit cambia durante la prueba: {arranque} -> {final}"
 
 
+# --- --imagenes y --brazo: medir lo ya construido (I13, §2.2 y §4.3) ---------
+class ImagenesFijadas:
+    """Lo leído de --imagenes: el módulo imagenes.py ya cargado, el contenido
+    comprobado del JSON y el SHA-256 de su fichero."""
+
+    def __init__(self, img, datos, resumen):
+        self.img, self.datos, self.resumen = img, datos, resumen
+
+    def de_cada_servicio(self, clave):
+        """{servicio: nombre, digest o id}, en el orden de imagenes.py."""
+        return {s: self.datos["servicios"][s][clave] for s in self.img.SERVICIOS}
+
+
+def cargar_imagenes():
+    """tests/estres/imagenes.py, cargado por su ruta (fichero normal, como hace
+    él con los suyos) y enlazado a ESTE lanzador.
+
+    imagenes.py carga su propia copia de lanzar.py, con otra clase Parada: una
+    PARADA suya no la recogería ningún except de aquí y saldría como un error
+    inesperado (F7). Por eso se le cambia la copia por este módulo, que es la
+    única definición de Parada, de ejecutar y de RAIZ en todo el proceso. Vale
+    porque sus funciones buscan esos nombres al llamarlas, no al cargarse. También
+    p: la identidad de lo medido tiene que quedar en verificacion_estres.txt.
+
+    Solo se llama con --imagenes: sin la opción no se carga nada."""
+    ruta = DIR_ESTRES / "imagenes.py"
+    try:
+        if not stat.S_ISREG(os.lstat(ruta).st_mode):
+            raise Parada("tests/estres/imagenes.py no es un fichero normal")
+        espec = importlib.util.spec_from_file_location("canario_estres_imagenes", ruta)
+        img = importlib.util.module_from_spec(espec)
+        espec.loader.exec_module(img)
+    except Parada:
+        raise
+    except SystemExit as e:
+        # Lo que da imagenes.py si no puede cargar los ficheros que usa.
+        raise Parada(str(e).removeprefix("PARADA: ")) from None
+    except Exception as e:  # noqa: BLE001 - cualquier fallo al cargarlo es PARADA, con su causa
+        raise Parada(f"no se puede cargar tests/estres/imagenes.py: {type(e).__name__}: {e}") from None
+    img.ESTRES, img.Parada, img.p = sys.modules[__name__], Parada, p
+    return img
+
+
+def motivo_opciones_imagenes(argumentos):
+    """Motivo de PARADA de --imagenes y --brazo con el resto de opciones, o
+    None. Pura. Solo los tres modos que mide la puerta: en los demás, --imagenes
+    parecería fijar algo que nadie ha revisado."""
+    if argumentos.brazo and argumentos.imagenes is None:
+        return "--brazo solo vale con --imagenes"
+    if argumentos.imagenes is not None and not (argumentos.l2 or argumentos.l3b or argumentos.pico):
+        return "--imagenes solo vale con --l2, --l3b y --pico"
+    return None
+
+
+def comprobar_commit_brazo(img, commit_base, head):
+    """Que HEAD mide el brazo (§2.2): el app/ de e2bd349 y, fuera de docs/, nada
+    más distinto del commit del candidato (el del JSON base). Con ese commit y no
+    con HEAD^: tras un merge de la congelación, HEAD^ es otro."""
+    arbol = img.git("rev-parse", f"{head}:app").strip()
+    if arbol != img.ARBOL_APP_BRAZO:
+        raise Parada(f"brazo: HEAD:app es {arbol} y no el de e2bd349 ({img.ARBOL_APP_BRAZO})")
+    img.comprobar_antepasado(commit_base, head)
+    if img.git("rev-parse", f"{head}:tests").strip() != img.git("rev-parse", f"{commit_base}:tests").strip():
+        raise Parada("brazo: HEAD:tests no es el del commit del candidato: se mediria con otro lanzador")
+    cambiadas = [ruta for ruta in img.rutas_cambiadas(commit_base, head) if not ruta.startswith("docs/")]
+    if cambiadas != list(img.FICHEROS_BRAZO):
+        raise Parada("brazo: entre el commit del candidato y HEAD, sin docs/, no cambian exactamente los cuatro "
+                     f"ficheros de app/: {cambiadas[:10]}")
+
+
+def leer_imagenes_fijadas(ruta, brazo, head):
+    """El JSON de --imagenes con todo lo que se comprueba sin Docker: que se lee,
+    que es de un brazo si y solo si se pidió --brazo, y que HEAD mide lo que se
+    construyó. Devuelve ImagenesFijadas, o PARADA."""
+    img = cargar_imagenes()
+    datos, resumen = img.leer_json(ruta)
+    if datos["brazo"] and not brazo:
+        raise Parada("el JSON de imagenes es el de un brazo y falta --brazo")
+    if brazo and not datos["brazo"]:
+        raise Parada("--brazo con el JSON del candidato: tiene que ser el del brazo")
+    img.comprobar_commit_json(datos["commit"], head)
+    if brazo:
+        comprobar_commit_brazo(img, datos["commit_base"], head)
+        pasa(True, "brazo: app/ de e2bd349 y nada mas distinto del commit del candidato, salvo docs/")
+    pasa(True, "el commit de las imagenes es HEAD o un antepasado con solo docs/ de diferencia")
+    return ImagenesFijadas(img, datos, resumen)
+
+
+def nombres_sin_su_id(fijadas):
+    """Los motivos de los nombres de imagen que faltan o cuyo .Id no es el
+    anotado en el JSON; vacía si los seis están bien. Todos, y no solo el
+    primero: así se arreglan de una vez."""
+    motivos = []
+    for servicio, nombre in fijadas.de_cada_servicio("nombre").items():
+        try:
+            actual = fijadas.img.id_imagen(nombre)
+        except Parada as e:
+            motivos.append(str(e))
+            continue
+        if actual != fijadas.datos["servicios"][servicio]["id"]:
+            motivos.append(f"{nombre} ya no tiene su .Id")
+    return motivos
+
+
+def comprobar_digests_fijados(fijadas):
+    """Exporta las seis imágenes por su nombre y compara el digest de
+    configuración de cada una con el del JSON: un nombre se puede mover a otra
+    imagen y su .Id depende del almacén de Docker. Después, el .Id de los seis:
+    el mismo digest puede tener otro .Id, y sin mirarlo aquí la PARADA llegaría
+    con la pila ya arrancada, que gasta un intento (F5). Imprime los seis digests
+    y el SHA-256 del JSON, que tienen que ser los de la congelación (F1)."""
+    img, leidos = fijadas.img, {}
+    with img.fallos_como_parada("carpeta temporal de docker save"), \
+            tempfile.TemporaryDirectory(prefix="canario_estres_imagenes_") as carpeta:
+        for servicio, nombre in fijadas.de_cada_servicio("nombre").items():
+            tar = pathlib.Path(carpeta) / f"{servicio}.tar"
+            img.orden(["docker", "save", "-o", str(tar), nombre], f"docker save de {nombre}", img.PLAZO_SAVE_S)
+            leidos[servicio] = img.digest_de_tar(tar)
+            # De uno en uno: los seis a la vez ocuparían seis veces el disco.
+            tar.unlink()
+    motivo = img.motivo_digests(fijadas.de_cada_servicio("digest"), leidos)
+    if motivo is not None:
+        raise Parada(motivo)
+    motivos = nombres_sin_su_id(fijadas)
+    if motivos:
+        raise Parada(f"antes de la pila, hay nombres de imagen sin su .Id anotado: {motivos}")
+    pasa(True, "las seis imagenes tienen el digest de configuracion y el .Id anotados en el JSON")
+    img.imprimir_identidad(fijadas.datos, fijadas.resumen)
+
+
+def yaml_imagenes(nombres):
+    """Override de compose de --imagenes, con el patrón de
+    compose.produccion.yaml: build anulado, el nombre ya construido y sin
+    buscarlo en ningún registro. Si falta una imagen, compose falla y se ve, en
+    vez de construirla o de bajar otra. Pura."""
+    lineas = ["services:"]
+    for servicio, nombre in nombres.items():
+        lineas += [f"  {servicio}:", "    build: !reset null", f"    image: {nombre}", "    pull_policy: never"]
+    return "\n".join(lineas) + "\n"
+
+
+def preparar_override_imagenes(temporal, nombres):
+    """Los seis servicios, también broker y gestion: gestion se construía sin
+    decirlo en el primer alta de empresa (dc run).
+
+    Límite declarado: gestion se resuelve por su nombre en cada dc run y su
+    contenedor no se mira. El nombre se comprueba antes de la pila y al
+    terminar: si se moviera y se devolviera entre medias, no se vería. Solo da
+    de alta la empresa de prueba; no sirve carga."""
+    fichero = temporal / "imagenes_fijadas.yml"
+    fichero.write_text(yaml_imagenes(nombres), encoding="utf-8", newline="\n")
+    BASE.extend(["-f", str(fichero)])
+
+
+def comprobar_nombres_al_final(fijadas, conservar):
+    """FALLA si alguno de los seis nombres falta o se ha movido: durante la
+    prueba (también con --conservar, que no limpia) o por down --rmi local. La
+    prueba siguiente y D8 los necesitan. Una imagen perdida no lanza, es FALLA:
+    corre en el finally de main, y la excepción taparía lo que queda de él."""
+    motivos = nombres_sin_su_id(fijadas)
+    momento = "al terminar, sin limpieza (--conservar)" if conservar else "tras la limpieza"
+    pasa(not motivos, f"{momento}, los seis nombres de imagen siguen con su .Id {motivos or ''}".strip())
+
+
 def main():
     analizador = argparse.ArgumentParser(description="Prueba de estres L1 de Canario")
     modo = analizador.add_mutually_exclusive_group(required=True)
@@ -8866,6 +9060,11 @@ def main():
                             help="solo con --l6: la sonda B (Redis pequeno, relleno de 600 s y fase 2 de 30 s)")
     analizador.add_argument("--conservar", action="store_true",
                             help="no borra la pila ni los temporales (solo para desarrollar)")
+    analizador.add_argument("--imagenes", type=pathlib.Path,
+                            help="solo con --l2, --l3b y --pico: el imagenes.json de las imagenes que se miden, ya "
+                                 "construidas (tests/estres/imagenes.py)")
+    analizador.add_argument("--brazo", action="store_true",
+                            help="solo con --imagenes: el JSON es el del brazo de control (app/ de e2bd349)")
     argumentos = analizador.parse_args()
     con_t = (argumentos.l1 or argumentos.l2 or argumentos.pico or argumentos.l3 or argumentos.l3b or argumentos.l7
              or argumentos.d2)
@@ -8892,6 +9091,10 @@ def main():
     if argumentos.humo and not argumentos.l6:
         p("PARADA: --humo solo vale con --l6")
         terminar_con_parada()
+    motivo_imagenes = motivo_opciones_imagenes(argumentos)
+    if motivo_imagenes is not None:
+        p(f"PARADA: {motivo_imagenes}")
+        terminar_con_parada()
     if con_t and argumentos.t is None:
         # Sin t congelada, las tasas no serían las de la hipótesis publicada
         # antes de medir (sección 3, primera y segunda congelación).
@@ -8916,6 +9119,19 @@ def main():
         p(f"PARADA: {motivo_git}")
         terminar_con_parada()
     p("   git status --porcelain vacio al arrancar; sin ignorados en app/ ni ficheros ocultos a git status")
+    fijadas = None
+    if argumentos.imagenes is not None:
+        # El motivo puede llevar la ruta del JSON: un carácter que la consola no
+        # tiene (cp1252 al redirigir) cambiaría la PARADA por un
+        # UnicodeEncodeError. Solo con la opción: sin ella, la salida es la de siempre.
+        with contextlib.suppress(AttributeError, ValueError):
+            sys.stdout.reconfigure(errors="backslashreplace")
+        # Antes de tocar Docker: no necesita más que el JSON y git.
+        try:
+            fijadas = leer_imagenes_fijadas(argumentos.imagenes, argumentos.brazo, head_arranque)
+        except Parada as e:
+            p(f"PARADA: {e}")
+            terminar_con_parada()
     # Precondiciones: si fallan, no se limpia nada (podrían ser recursos ajenos).
     comprobaciones_previas()
     try:
@@ -8923,6 +9139,13 @@ def main():
             comprobar_literales_argon2()
         hermanas = leer_topologia()
         canario, k6, texto, sin_smt = elegir_cpus(hermanas)
+        # La última: exportar seis imágenes es lo que más tarda.
+        if fijadas is not None:
+            try:
+                comprobar_digests_fijados(fijadas)
+            except KeyboardInterrupt:
+                # Son minutos: un Ctrl+C aquí es una PARADA más, no un traceback.
+                raise Parada("interrumpido con Ctrl+C") from None
     except Parada as e:
         p(f"PARADA: {e}")
         terminar_con_parada()
@@ -8943,6 +9166,8 @@ def main():
     for fichero in preparar_overrides(temporal, canario, None if produccion else LIMITES_ESTRES,
                                       caddy_produccion=produccion):
         BASE.extend(["-f", str(fichero)])
+    if fijadas is not None:
+        preparar_override_imagenes(temporal, fijadas.de_cada_servicio("nombre"))
 
     parada = None
     try:
@@ -8959,7 +9184,8 @@ def main():
             medir_hash(salida)
         elif modo_nuevo is not None:
             ejecutar_modo(modo_nuevo, argumentos.t, datos, salida, canario, k6, argumentos.repeticiones,
-                          humo=argumentos.humo, d2=argumentos.d2)
+                          humo=argumentos.humo, d2=argumentos.d2,
+                          ids_fijados=None if fijadas is None else fijadas.de_cada_servicio("id"))
         else:
             ejecutar_l1(argumentos.t, datos, salida, canario, k6, argumentos.repeticiones)
     except Parada as e:
@@ -8994,6 +9220,8 @@ def main():
             pasa(not restos, f"ningun contenedor, red, volumen ni imagen con prefijo {PROYECTO} {restos or ''}".strip())
             shutil.rmtree(temporal, ignore_errors=True)
             shutil.rmtree(datos, ignore_errors=True)
+        if fijadas is not None:
+            comprobar_nombres_al_final(fijadas, argumentos.conservar)
         git_final = estado_git()
         if git_arranque is None or git_final is None:
             sinc("no se pudo comparar el estado de Git")

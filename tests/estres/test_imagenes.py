@@ -638,6 +638,27 @@ class Brazo(ConRepo):
         self.parada("git diff falla", IMG.comprobar_brazo, "0" * 40)
 
 
+class CommitDelJson(ConRepo):
+    """U4: la regla del commit, que usan el lanzador y los escaneos. A través de
+    main se prueba en test_lanzar.py."""
+
+    def test_el_mismo_commit_o_solo_docs(self):
+        self.vale(IMG.comprobar_commit_json, self.p, self.p)
+        congelacion = commit(self.repo, {"docs/c.md": "c\n"}, "docs: congelacion")
+        self.vale(IMG.comprobar_commit_json, self.p, congelacion)
+        self.parada(f"el commit {congelacion} no es {self.p} ni un antepasado suyo", IMG.comprobar_commit_json,
+                    congelacion, self.p)
+        otro = commit(self.repo, {"tests/t.py": "t = 2\n"}, "test: otro")
+        self.parada("entre el commit del JSON de imagenes y HEAD cambia algo fuera de docs/: ['tests/t.py']",
+                    IMG.comprobar_commit_json, self.p, otro)
+
+    def test_git_que_no_contesta_no_es_un_no(self):
+        self.vale(IMG.comprobar_antepasado, self.p, self.p)
+        self.parada("git merge-base falla (codigo 128)", IMG.comprobar_antepasado, "0" * 40, self.p)
+        with mock.patch.object(IMG.ESTRES, "ejecutar", side_effect=subprocess.TimeoutExpired(["git"], 120)):
+            self.parada("git merge-base: no responde en el plazo", IMG.comprobar_antepasado, self.p, self.p)
+
+
 class Construir(ConRepo):
     """U6 y el recorrido entero de construir."""
 

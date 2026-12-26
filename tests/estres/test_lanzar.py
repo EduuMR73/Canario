@@ -11,6 +11,7 @@ resultado sería SIN CONCLUSION, nunca un PASA vacío).
 import contextlib
 import copy
 import csv
+import hashlib
 import io
 import json
 import pathlib
@@ -959,7 +960,7 @@ class OrquestacionImagen(unittest.TestCase):
         def ejecutar_falso(args, timeout=900):
             return L.R(0, imagen_de[args[-1]] + "\n", "")
 
-        def arrancar_falso(servicios, cpus, linea, rep=1):
+        def arrancar_falso(servicios, cpus, linea, rep=1, fijadas=False):
             self.arranques.append(rep)
             self.lineas_arranque.append(linea)
             if rep == 2:
@@ -8235,6 +8236,737 @@ class LeerTopologia(unittest.TestCase):
                 if self.huella(mutante) == self.huella(de_diagnosticar[nombre]):
                     self.fail(f"SIN CONCLUSION: el mutante de {nombre} da la misma huella")
                 self.assertEqual(self.huella(de_lanzar[nombre]), self.huella(de_diagnosticar[nombre]))
+
+
+# =============================================================================
+# I13, commit 3: --imagenes y --brazo. main de verdad de principio a fin, con git
+# de verdad sobre un repo temporal y Docker simulado orden a orden. Cada guarda
+# se prueba a través de main: antes, el caso bueno; después, el motivo exacto y
+# que la pila no se arrancó.
+# =============================================================================
+import test_imagenes as TI
+
+SEIS_FIJADAS = ("redis", "postgres", "api", "broker", "gestion", "caddy")
+ID_FIJADO = {"redis": "sha256:" + "1" * 64, "postgres": "sha256:" + "2" * 64, "api": "sha256:" + "3" * 64,
+             "broker": "sha256:" + "3" * 64, "gestion": "sha256:" + "3" * 64, "caddy": "sha256:" + "4" * 64}
+ID_OTRA = "sha256:" + "9" * 64
+LINEA_ESTRES_LITERAL = ("INFO canario.arranque: LIMITES (configurados): acceso=1000000/300 cuenta=1000000/60 "
+                        "denuncia=1000000/3600 destinatario=1000000/900 destinatario_dia=1000000/86400 "
+                        "mensajes=1000000/3600 otras=1000000/60 registro=1000000/3600 seguimiento=1000000/60")
+# El override entero, escrito a mano. CORTO es el commit abreviado del repo temporal.
+OVERRIDE_FIJADO = """services:
+  redis:
+    build: !reset null
+    image: canario_q13-redis:CORTO
+    pull_policy: never
+  postgres:
+    build: !reset null
+    image: canario_q13-postgres:CORTO
+    pull_policy: never
+  api:
+    build: !reset null
+    image: canario_q13-api:CORTO
+    pull_policy: never
+  broker:
+    build: !reset null
+    image: canario_q13-broker:CORTO
+    pull_policy: never
+  gestion:
+    build: !reset null
+    image: canario_q13-gestion:CORTO
+    pull_policy: never
+  caddy:
+    build: !reset null
+    image: canario_q13-caddy:CORTO
+    pull_policy: never
+"""
+COMPOSE_L2 = ("docker compose -p canario_estres -f docker-compose.yml --profile gestion -f limites_estres.yml "
+              "-f cpuset_estres.yml -f postgres_estres.yml ")
+COMPOSE_L2_FIJADAS = ("docker compose -p canario_estres -f docker-compose.yml --profile gestion -f limites_estres.yml "
+                      "-f cpuset_estres.yml -f imagenes_fijadas.yml -f postgres_estres.yml ")
+
+
+def config_de(servicio):
+    """La configuración de imagen de cada servicio: una para los tres de la api."""
+    return TI.config_imagen((TI.A,), ["api" if servicio in ("broker", "gestion") else servicio])
+
+
+def digest_de(config):
+    return "sha256:" + hashlib.sha256(json.dumps(config).encode()).hexdigest()
+
+
+class DockerDelLanzador:
+    """Las órdenes de docker de main hasta el final de una repetición. git se
+    ejecuta de verdad. `nombres` es {nombre de imagen: [configuración, .Id]} y
+    `corren`, {servicio: .Image de su contenedor}."""
+
+    CONTENEDORES: ClassVar[dict] = {"api": "a" * 64, "caddy": "e" * 64, "postgres": "c" * 64, "redis": "f" * 64}
+
+    def __init__(self):
+        self.real = L.ejecutar
+        self.ordenes, self.nombres, self.overrides = [], {}, []
+        self.contenedores = dict(self.CONTENEDORES)
+        self.corren = {s: ID_FIJADO[s] for s in self.CONTENEDORES}
+        self.linea = LINEA_ESTRES_LITERAL
+        self.al_bajar = lambda: None
+
+    def ejecutar(self, args, timeout=900):
+        if args[0] == "git":
+            return self.real(args, timeout=timeout)
+        self.ordenes.append(list(args))
+        codigo, salida = self.compose(args) if args[1] == "compose" else self.suelta(args)
+        return L.R(codigo, salida, "" if codigo == 0 else "fallo simulado")
+
+    def compose(self, args):
+        i = 8
+        while args[i] == "-f":
+            i += 2
+        orden = args[i]
+        if orden == "config" and "json" in args:
+            comando = ["postgres"]
+            if any(a.endswith("postgres_estres.yml") for a in args):
+                comando += ["-c", "log_checkpoints=on", "-c", "log_autovacuum_min_duration=0"]
+            return 0, json.dumps({"services": {"postgres": {"command": comando}}})
+        if orden == "ps":
+            return 0, self.contenedores[args[-1]] + "\n"
+        if orden == "run":
+            return 0, f"empresa creada: empresa_id={'0' * 36} identificador_publico={'b' * 32}\n"
+        if orden == "up":
+            self.overrides += [pathlib.Path(a).read_bytes().decode() for a in args if a.endswith("imagenes_fijadas.yml")]
+            if "--force-recreate" in args:
+                self.contenedores["api"] = ID_API_NUEVO
+        if orden == "down" and "--rmi" in args:
+            self.al_bajar()
+        return 0, ""
+
+    def suelta(self, args):
+        if args[1] == "save":
+            if args[4] not in self.nombres:
+                return 1, ""
+            TI.escribir_tar(args[3], self.nombres[args[4]][0])
+            return 0, ""
+        if args[1:3] == ["image", "inspect"]:
+            return (0, self.nombres[args[-1]][1] + "\n") if args[-1] in self.nombres else (1, "")
+        if args[1] == "logs":
+            return 0, self.linea + "\n"
+        if args[1] == "info":
+            return 0, {"{{.NCPU}}": "5", "{{.SystemTime}}": "2026-12-26T10:00:00Z"}.get(args[-1], "29") + "\n"
+        if args[1] == "run":
+            return 0, SALIDA_TOPOLOGIA
+        if args[1] == "inspect":
+            servicio = {ident: s for s, ident in self.contenedores.items()}[args[-1]]
+            return 0, {"{{.Image}}": self.corren[servicio], "{{.HostConfig.CpusetCpus}}": "0", "{{.RestartCount}}": "0",
+                       "{{json .Args}}": '["-c", "log_checkpoints=on", "-c", "log_autovacuum_min_duration=0"]'}[args[3]] + "\n"
+        return 0, ""  # ps, network ls, volume ls, image ls: no hay nada previo
+
+
+class MainConDocker(unittest.TestCase):
+    """El montaje: un repo temporal por prueba, copiado de un molde con P (el
+    candidato), C (la congelación, solo docs/), B (el brazo) y H (el merge de C
+    en la rama del brazo)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir_clase = pathlib.Path(tempfile.mkdtemp(prefix="canario_test_lanzar_")).resolve()
+        cls.addClassCleanup(TI.borrar_con_git, cls.dir_clase)
+        molde = cls.dir_clase / "molde"
+        cls.P = TI.crear_repo(molde)
+        cls.C = TI.commit(molde, {"docs/congelacion.md": "c\n"}, "docs: congelacion")
+        TI.git(molde, "switch", "-q", "-c", "brazo", cls.P)
+        cls.B = TI.commit(molde, TI.APP_BRAZO, "feat: brazo")
+        TI.git(molde, "merge", "-q", "--no-ff", "-m", "merge", cls.C)
+        cls.H = TI.git(molde, "rev-parse", "HEAD")
+        TI.git(molde, "switch", "-q", "principal")
+
+    def setUp(self):
+        self.dir = pathlib.Path(tempfile.mkdtemp(dir=self.dir_clase))
+        self.repo = self.dir / "repo"
+        shutil.copytree(self.dir_clase / "molde", self.repo)
+        (self.dir / "tmp").mkdir()
+        self.docker = DockerDelLanzador()
+        self.muertes = []
+        self.antes_de_repeticion = lambda rep: None
+        eventos = types.SimpleNamespace(parar=lambda: None, ilegibles=0)
+        for parche in (mock.patch.object(L, "RAIZ", self.repo),
+                       mock.patch.object(L, "ejecutar", self.docker.ejecutar),
+                       # Todo lo temporal, también verificacion_estres.txt, dentro de la prueba.
+                       mock.patch.object(tempfile, "tempdir", str(self.dir / "tmp")),
+                       mock.patch.object(L, "SALIDA_TEXTO", self.dir / "verificacion_estres.txt"),
+                       mock.patch.object(L, "puertos_ocupados", list),
+                       mock.patch.object(L, "elegir_cpus", lambda hermanas: ([0], [1], "texto", False)),
+                       mock.patch.object(L, "comprobar_origen_produccion", lambda: None),
+                       mock.patch.object(L, "EventosDocker", lambda inicio, ruta: eventos),
+                       mock.patch.object(L, "streamer_vivo", lambda s: True),
+                       mock.patch.object(L, "ejecutar_control", lambda ej, etapa: True),
+                       mock.patch.object(L, "ejecutar_repeticion_fases", self.repeticion),
+                       mock.patch.object(L, "escanear_salida", lambda ej: ("PASA", "sin hallazgos")),
+                       mock.patch.object(L, "escanear_texto_final", lambda ej: None)):
+            parche.start()
+            self.addCleanup(parche.stop)
+
+    def repeticion(self, ej, modo, rep, n_reps):
+        """Lo de verdad de una repetición hasta el alta de la empresa; el resto,
+        un resultado que da PASA salvo que haya muertes. No reproduce las
+        repeticiones 2 y 3 de l3b, que no bajan la pila y solo recrean la API:
+        ese tramo está en test_l3b_la_api_recreada_es_la_fijada."""
+        self.antes_de_repeticion(rep)
+        L.preparar_repeticion(ej, rep)
+        L.alta_empresa("Empresa estres A")
+        victimas = {r: {"base": {"p95_ms": 50}, "carga": {"peticiones": 600, "p95_ms": 60, "tasa_errores": 0.0},
+                        "descartes_aviso": 0} for r in L.SLO_VICTIMAS_MS}
+        detalle = {"victimas": victimas, "login": {"p95_ms": 2000, "tasa_errores": 0.0, "descartes_aviso": 0},
+                   "tiempo": 0, "humo_posterior": True}
+        parte = {"resultado": "PASA", "validez": [], "control_ataque": None, "detalle": detalle}
+        nombres = {"l2": ["l2"], "pico": ["pico"], "l3b": ["l3b-a", "l3b-b"]}[modo]
+        return {"modo": modo, "repeticion": rep, "muertes": self.muertes if rep == 1 else [], "reinicios": 0,
+                "comun": [], "partes": dict.fromkeys(nombres, parte), "veredictos": {n: ("PASA", []) for n in nombres}}
+
+    def correr(self, *argv):
+        """(código de salida, líneas de la consola) de main."""
+        self.docker.ordenes.clear()
+        self.docker.overrides.clear()
+        consola = io.StringIO()
+        with mock.patch.object(sys, "argv", ["lanzar.py", *argv]), mock.patch.object(L, "BASE", list(L.BASE)), \
+                mock.patch.object(L, "lineas_salida", []), mock.patch.dict(L.ACTUAL, {"ej": None}), \
+                mock.patch.dict(L.estado, {"falla": False, "sin_conclusion": False}), \
+                contextlib.redirect_stdout(consola), self.assertRaises(SystemExit) as ctx:
+            L.main()
+        return ctx.exception.code, consola.getvalue().splitlines()
+
+    def bueno(self, *argv):
+        codigo, lineas = self.correr(*argv)
+        if codigo != 0 or lineas[-1] != "RESULTADO GLOBAL: OK":
+            self.fail(f"SIN CONCLUSION: el caso bueno no termina en OK: {codigo} {lineas}")
+        return lineas
+
+    def ordenes(self):
+        """Las órdenes de docker en una línea, con cada fichero por su nombre."""
+        return [" ".join(pathlib.Path(a).name if a.endswith((".yml", ".tar")) else a for a in orden)
+                for orden in self.docker.ordenes]
+
+    def parada_sin_pila(self, motivo, *argv):
+        """main da una única PARADA con ese motivo exacto y no arranca la pila."""
+        codigo, lineas = self.correr(*argv)
+        self.assertEqual(codigo, 1)
+        self.assertEqual([x for x in lineas if "PARADA" in x], ["PARADA: " + motivo, "RESULTADO GLOBAL: NO OK (PARADA)"])
+        self.assertFalse([x for x in lineas if "ERROR INESPERADO" in x or x.startswith("=== arranque de la pila")])
+        self.assertEqual([o for o in self.ordenes() if " up " in o or " down " in o], [])
+
+
+class SinLasOpcionesNuevas(MainConDocker):
+    """U8: sin --imagenes, las órdenes de Docker son las de siempre."""
+
+    PREVIAS = ("docker info --format {{.ServerVersion}}",
+               "docker ps -a --format {{.Names}}", "docker network ls --format {{.Name}}",
+               "docker volume ls --format {{.Name}}", "docker image ls --format {{.Repository}}",
+               "docker network ls -q",
+               "docker compose -p canario_estres -f docker-compose.yml --profile gestion config --quiet",
+               " ".join(ORDEN_DOCKER_TOPOLOGIA), "docker info --format {{.NCPU}}")
+    MODO: ClassVar[list] = ["--l2", "--t", "0.0196", "--repeticiones", "1"]
+
+    def test_u8_las_ordenes_de_una_repeticion(self):
+        with mock.patch.object(L, "cargar_imagenes", side_effect=AssertionError("no se pidio --imagenes")):
+            codigo, lineas = self.correr(*self.MODO)
+        api, caddy, postgres, redis = ("a" * 64, "e" * 64, "c" * 64, "f" * 64)
+        config = ("docker compose -p canario_estres -f docker-compose.yml --profile gestion -f limites_estres.yml "
+                  "-f cpuset_estres.yml config --format json")
+        cpuset = "docker inspect --format {{.HostConfig.CpusetCpus}} "
+        self.assertEqual(self.ordenes(), [
+            *self.PREVIAS, config, COMPOSE_L2 + "config --format json", "docker info --format {{.SystemTime}}",
+            COMPOSE_L2 + "up -d --build --wait api caddy", COMPOSE_L2 + "ps -q api", "docker logs " + api,
+            "docker inspect --format {{.RestartCount}} " + api,
+            COMPOSE_L2 + "ps -q api", cpuset + api, COMPOSE_L2 + "ps -q caddy", cpuset + caddy,
+            COMPOSE_L2 + "ps -q postgres", cpuset + postgres, COMPOSE_L2 + "ps -q redis", cpuset + redis,
+            COMPOSE_L2 + "ps -q api", COMPOSE_L2 + "ps -q caddy", COMPOSE_L2 + "ps -q postgres",
+            COMPOSE_L2 + "ps -q redis",
+            "docker inspect --format {{.Image}} " + api, "docker inspect --format {{.Image}} " + caddy,
+            "docker inspect --format {{json .Args}} " + postgres,
+            COMPOSE_L2 + "run --rm -T gestion alta-empresa --nombre Empresa estres A --zona Europe/Madrid",
+            "docker ps -a --format {{.Names}}", "docker ps -a --format {{.Names}}",
+            COMPOSE_L2 + "down -v --rmi local",
+            "docker ps -a --format {{.Names}}", "docker network ls --format {{.Name}}",
+            "docker volume ls --format {{.Name}}", "docker image ls --format {{.Repository}}"])
+        # Con una sola repetición, A1 da SIN CONCLUSION: es el único motivo.
+        self.assertEqual(codigo, 1)
+        self.assertEqual([x for x in lineas if x.startswith(("FALLA", "SIN CONCLUSION", "PARADA", "ERROR"))],
+                         ["SIN CONCLUSION l2: SIN CONCLUSION (solo 1 repeticiones (A1 exige 3))"])
+
+    def test_u8_la_salida_no_dice_nada_de_las_imagenes_fijadas(self):
+        lineas = self.bueno("--l2", "--t", "0.0196")
+        self.assertIn(f"   repeticion 1: imagenes de referencia, api ({ID_FIJADO['api']}) y caddy ({ID_FIJADO['caddy']})",
+                      lineas)
+        for texto in ("JSON", "canario_q13", "identidad", "brazo", "anotad"):
+            self.assertEqual([x for x in lineas if texto in x], [], texto)
+
+
+class ConImagenesFijadas(MainConDocker):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # Una sola carga para toda la clase (compila cuatro ficheros grandes);
+        # la carga en cada main se prueba en CargaDeImagenes. El literal del
+        # árbol es el del app/ del repo temporal; lo demás, de verdad.
+        cls.img = L.cargar_imagenes()
+        cls.img.ARBOL_APP_BRAZO = "8ea513896e0c220fe5678058557bbeb2850ae14c"
+
+    def setUp(self):
+        super().setUp()
+        parche = mock.patch.object(L, "cargar_imagenes", lambda: self.img)
+        parche.start()
+        self.addCleanup(parche.stop)
+        self.candidato = self.escribir_json("candidato.json", self.P)
+        self.brazo = self.escribir_json("brazo.json", self.B, self.P)
+
+    def escribir_json(self, nombre, commit, commit_base=None):
+        """Un imagenes.json con la forma del de verdad, y sus seis nombres en Docker."""
+        servicios = {}
+        for s in SEIS_FIJADAS:
+            propio = commit if commit_base is None or s in ("api", "broker", "gestion") else commit_base
+            imagen = f"canario_q13-{s}:{propio[:12]}"
+            self.docker.nombres[imagen] = [config_de(s), ID_FIJADO[s]]
+            servicios[s] = {"nombre": imagen, "digest": digest_de(config_de(s)), "id": ID_FIJADO[s],
+                            "sha256_tar": "0" * 64}
+        hash_app = "35 " + "5" * 64 if commit_base is None else \
+            "35 aceff36b0911fdc356321d58876e47cf8af4f6b4bd9580c375b2050c21a3f3dd"
+        ruta = self.dir / nombre
+        ruta.write_bytes(json.dumps({"brazo": commit_base is not None, "commit": commit, "commit_base": commit_base,
+                                     "hash_app": hash_app, "servicios": servicios}).encode())
+        return ruta
+
+    def args(self, ruta, *resto, modo="--l2"):
+        return [modo, "--t", "0.0196", "--imagenes", str(ruta), *resto]
+
+    def ir_a(self, commit):
+        TI.git(self.repo, "switch", "-q", "--detach", commit)
+
+    # --- U8 y el recorrido bueno ---
+    def test_u8_el_override_es_el_literal_y_nada_se_construye(self):
+        for modo in ("--l2", "--pico", "--l3b"):
+            with self.subTest(modo=modo):
+                self.docker.linea = LINEA_PRODUCCION_LITERAL if modo == "--l3b" else LINEA_ESTRES_LITERAL
+                self.bueno(*self.args(self.candidato, modo=modo))
+                self.assertEqual(self.docker.overrides, [OVERRIDE_FIJADO.replace("CORTO", self.P[:12])] * 3)
+                self.assertEqual([o.split(" up ")[1] for o in self.ordenes() if " up " in o],
+                                 ["-d --no-build --wait api caddy"] * 3)
+                self.assertEqual([o for o in self.ordenes() if "--build" in o or " build" in o], [])
+
+    def test_u8_el_alta_y_la_limpieza_llevan_tambien_el_override(self):
+        self.bueno(*self.args(self.candidato))
+        alta = "run --rm -T gestion alta-empresa --nombre Empresa estres A --zona Europe/Madrid"
+        self.assertEqual([o for o in self.ordenes() if " gestion alta-empresa " in o or " down " in o],
+                         [COMPOSE_L2_FIJADAS + x for x in (alta, "down -v", alta, "down -v", alta,
+                                                           "down -v --rmi local")])
+
+    def test_l3b_la_api_recreada_es_la_fijada(self):
+        """Las repeticiones 2 y 3 de l3b: recrear_api tras la 1."""
+        def correr(imagen):
+            self.docker.ordenes.clear()
+            self.docker.contenedores = dict(DockerDelLanzador.CONTENEDORES)
+            self.docker.corren["api"] = ID_FIJADO["api"]
+            ej = L.Ejecucion(0.0196, None, self.dir, [0], [1], None)
+            ej.ids_fijados = dict(ID_FIJADO)
+            consola = io.StringIO()
+            with contextlib.redirect_stdout(consola), mock.patch.object(L, "lineas_salida", []), \
+                    mock.patch.dict(L.estado, {"falla": False, "sin_conclusion": False}):
+                L.preparar_repeticion(ej, 1)
+                self.docker.corren["api"] = imagen
+                L.recrear_api(ej, 2, etiqueta="J5")
+            return consola.getvalue().splitlines()
+
+        def recreacion():
+            return [o.split(" up ")[1] for o in self.ordenes() if " up " in o]
+
+        esperadas = ["-d --no-build --wait api caddy",
+                     "-d --force-recreate --no-deps --no-build --wait --wait-timeout 90 api"]
+        try:
+            lineas = correr(ID_FIJADO["api"])
+        except L.Parada as e:
+            self.fail(f"SIN CONCLUSION: el caso bueno da PARADA: {e}")
+        self.assertIn(f"PASA  repeticion 2, J5: la API recreada tiene la imagen de la repeticion 1 ({ID_FIJADO['api']})",
+                      lineas)
+        self.assertEqual(recreacion(), esperadas)
+        with self.assertRaises(L.Parada) as ctx:
+            correr(ID_OTRA)
+        self.assertEqual(str(ctx.exception), "la imagen de api de la API recreada para J5 (repeticion 2) no es la de la "
+                                             f"repeticion 1 ({ID_FIJADO['api']} frente a {ID_OTRA})")
+        self.assertEqual(recreacion(), esperadas)
+
+    def test_u8_argumentos_de_la_repeticion_1(self):
+        self.assertEqual(L.argumentos_arranque(1, fijadas=True), ["up", "-d", "--no-build", "--wait", "api", "caddy"])
+        self.assertEqual(L.argumentos_arranque(2, fijadas=True), ["up", "-d", "--no-build", "--wait", "api", "caddy"])
+
+    def test_la_identidad_sale_en_la_consola_y_en_el_fichero(self):
+        lineas = self.bueno(*self.args(self.candidato))
+        self.assertEqual([o for o in self.ordenes() if o.startswith("docker save")],
+                         [f"docker save -o {s}.tar canario_q13-{s}:{self.P[:12]}" for s in SEIS_FIJADAS])
+        identidad = [f"=== identidad de las seis imagenes (candidato, commit {self.P})",
+                     *(f"   {s} ({digest_de(config_de(s))})" for s in SEIS_FIJADAS),
+                     "   SHA-256 de imagenes.json: " + hashlib.sha256(self.candidato.read_bytes()).hexdigest()]
+        i = lineas.index(identidad[0])
+        self.assertEqual(lineas[i:i + 8], identidad)
+        # Antes de la pila, y también en verificacion_estres.txt.
+        self.assertLess(i, lineas.index("=== arranque de la pila (api, caddy)"))
+        self.assertEqual((self.dir / "verificacion_estres.txt").read_text(encoding="utf-8").splitlines(), lineas)
+        self.assertEqual(list((self.dir / "tmp").glob("canario_estres_imagenes_*")), [])
+
+    # --- opciones ---
+    def test_opciones_que_no_van_juntas(self):
+        self.bueno(*self.args(self.candidato))
+        solo = "--imagenes solo vale con --l2, --l3b y --pico"
+        ruta = str(self.candidato)
+        for argv, motivo in ((["--l2", "--t", "0.0196", "--brazo"], "--brazo solo vale con --imagenes"),
+                             (["--hash", "--imagenes", ruta], solo),
+                             (["--l1", "--t", "0.0196", "--imagenes", ruta], solo),
+                             (["--l3", "--t", "0.0196", "--imagenes", ruta], solo),
+                             (["--l5", "--imagenes", ruta], solo), (["--l6", "--imagenes", ruta], solo),
+                             (["--l7", "--t", "0.0196", "--imagenes", ruta], solo),
+                             (["--d2", "--t", "0.0196", "--imagenes", ruta], solo)):
+            with self.subTest(argv=argv):
+                self.parada_sin_pila(motivo, *argv)
+                self.assertEqual(self.docker.ordenes, [])
+
+    # --- U4: el JSON ---
+    def test_u4_el_json_y_brazo_van_a_la_par(self):
+        self.bueno(*self.args(self.candidato))
+        self.parada_sin_pila("--brazo con el JSON del candidato: tiene que ser el del brazo",
+                             *self.args(self.candidato, "--brazo"))
+        self.ir_a(self.H)
+        self.bueno(*self.args(self.brazo, "--brazo"))
+        self.parada_sin_pila("el JSON de imagenes es el de un brazo y falta --brazo", *self.args(self.brazo))
+        self.assertEqual(self.docker.ordenes, [])
+
+    def test_u4_un_json_que_no_vale(self):
+        self.bueno(*self.args(self.candidato))
+        original = self.candidato.read_bytes()
+        datos = json.loads(original)
+        del datos["servicios"]["caddy"]
+        for contenido, motivo in (
+                (original[:-20], "el JSON de imagenes no se puede leer: esa construccion no vale"),
+                (json.dumps(datos).encode(),
+                 "el JSON de imagenes no vale: digests anotados: faltan ['caddy'] y sobran []")):
+            with self.subTest(motivo=motivo):
+                self.candidato.write_bytes(contenido)
+                self.parada_sin_pila(motivo, *self.args(self.candidato))
+                self.assertEqual(self.docker.ordenes, [])
+
+    def test_u4_un_json_de_otro_commit(self):
+        # Vale en P, el suyo, y en C, que solo añade docs/.
+        self.ir_a(self.P)
+        self.bueno(*self.args(self.candidato))
+        self.ir_a(self.C)
+        self.bueno(*self.args(self.candidato))
+        casos = []
+        for ruta in ("app/m01.py", "proxy/Dockerfile", "docs_no/x.md"):
+            self.ir_a(self.C)
+            casos.append((TI.commit(self.repo, {ruta: "otro\n"}, "feat: otro"),
+                          f"entre el commit del JSON de imagenes y HEAD cambia algo fuera de docs/: ['{ruta}']"))
+        for head, motivo in casos:
+            with self.subTest(motivo=motivo):
+                self.ir_a(head)
+                self.parada_sin_pila(motivo, *self.args(self.candidato))
+                self.assertEqual(self.docker.ordenes, [])
+        # Un commit posterior, con solo docs/ de diferencia, no es un antepasado.
+        self.ir_a(self.P)
+        posterior = self.escribir_json("posterior.json", self.C)
+        self.parada_sin_pila(f"el commit {self.C} no es {self.P} ni un antepasado suyo", *self.args(posterior))
+
+    def test_u4_un_commit_que_no_existe(self):
+        self.bueno(*self.args(self.candidato))
+        otro = self.escribir_json("otro.json", "0" * 40)
+        codigo, lineas = self.correr(*self.args(otro))
+        self.assertEqual(codigo, 1)
+        self.assertEqual(len([x for x in lineas if x.startswith("PARADA: git merge-base falla (codigo 128): ")]), 1)
+        self.assertEqual(self.docker.ordenes, [])
+
+    # --- U3: el brazo ---
+    def test_u3_el_brazo_bueno_con_uno_y_dos_merges(self):
+        self.ir_a(self.H)
+        lineas = self.bueno(*self.args(self.brazo, "--brazo"))
+        self.assertIn("PASA  brazo: app/ de e2bd349 y nada mas distinto del commit del candidato, salvo docs/", lineas)
+        self.assertIn(f"=== identidad de las seis imagenes (brazo, commit {self.B})", lineas)
+        # La errata, sobre C y traída con otro merge.
+        self.ir_a(self.C)
+        errata = TI.commit(self.repo, {"docs/errata.md": "e\n"}, "docs: errata")
+        self.ir_a(self.H)
+        TI.git(self.repo, "merge", "-q", "--no-ff", "-m", "merge", errata)
+        self.bueno(*self.args(self.brazo, "--brazo"))
+
+    def test_u3_un_merge_con_tests_o_proxy(self):
+        self.ir_a(self.H)
+        self.bueno(*self.args(self.brazo, "--brazo"))
+        for ruta in ("tests/t.py", "proxy/Dockerfile"):
+            with self.subTest(ruta=ruta):
+                self.ir_a(self.C)
+                traido = TI.commit(self.repo, {ruta: "cambiado\n"}, "feat: otro")
+                self.ir_a(self.H)
+                TI.git(self.repo, "merge", "-q", "--no-ff", "-m", "merge", traido)
+                self.parada_sin_pila("entre el commit del JSON de imagenes y HEAD cambia algo fuera de docs/: "
+                                     f"['{ruta}']", *self.args(self.brazo, "--brazo"))
+                self.assertEqual(self.docker.ordenes, [])
+
+    def test_u3_un_commit_del_brazo_con_algo_mas(self):
+        """Los cambios van en el propio commit del JSON: la regla de docs/ no los
+        ve y los tienen que ver las guardas del brazo, una por una."""
+        self.ir_a(self.H)
+        self.bueno(*self.args(self.brazo, "--brazo"))
+        cuatro = "'app/limitador.py', 'app/personal.py', 'app/principal.py', 'app/rutas_personal.py'"
+        for extra, motivo in (
+                ({"app/personal.py": "version = 3\n"}, None),
+                ({"tests/t.py": "t = 2\n"},
+                 "brazo: HEAD:tests no es el del commit del candidato: se mediria con otro lanzador"),
+                ({"docs_no/x.md": "x\n"},
+                 ("brazo: entre el commit del candidato y HEAD, sin docs/, no cambian exactamente los cuatro ficheros "
+                  f"de app/: [{cuatro}, 'docs_no/x.md']")),
+                ({"proxy/Dockerfile": "FROM y\n"},
+                 ("brazo: entre el commit del candidato y HEAD, sin docs/, no cambian exactamente los cuatro ficheros "
+                  f"de app/: [{cuatro}, 'proxy/Dockerfile']"))):
+            with self.subTest(extra=extra):
+                self.ir_a(self.P)
+                otro = TI.commit(self.repo, {**TI.APP_BRAZO, **extra}, "feat: brazo")
+                if motivo is None:
+                    motivo = (f"brazo: HEAD:app es {TI.git(self.repo, 'rev-parse', 'HEAD:app')} y no el de e2bd349 "
+                              "(8ea513896e0c220fe5678058557bbeb2850ae14c)")
+                self.parada_sin_pila(motivo, *self.args(self.escribir_json("otro.json", otro, self.P), "--brazo"))
+                self.assertEqual(self.docker.ordenes, [])
+
+    def test_u3_un_commit_del_candidato_que_no_es_antepasado(self):
+        self.ir_a(self.H)
+        self.bueno(*self.args(self.brazo, "--brazo"))
+        # El mismo árbol que P en otro commit: solo lo distingue el parentesco.
+        self.ir_a(self.P)
+        TI.git(self.repo, "commit", "-q", "--allow-empty", "-m", "feat: hermano")
+        hermano = TI.git(self.repo, "rev-parse", "HEAD")
+        self.ir_a(self.H)
+        self.parada_sin_pila(f"el commit {hermano} no es {self.H} ni un antepasado suyo",
+                             *self.args(self.escribir_json("otro.json", self.B, hermano), "--brazo"))
+        self.assertEqual(self.docker.ordenes, [])
+
+    # --- U1 y U9: los digests antes de la pila ---
+    def test_u1_y_u9_cada_imagen_cambiada_o_ausente(self):
+        self.bueno(*self.args(self.candidato))
+        corto = self.P[:12]
+        for servicios in (("redis",), ("postgres",), ("caddy",), ("api", "broker", "gestion")):
+            with self.subTest(servicios=servicios):
+                otra = [TI.config_imagen((TI.E,), ["otra"]), ID_OTRA]
+                cambios = {f"canario_q13-{s}:{corto}": otra for s in servicios}
+                with mock.patch.dict(self.docker.nombres, cambios):
+                    self.parada_sin_pila(f"digests distintos de los anotados en {list(servicios)}",
+                                         *self.args(self.candidato))
+                self.bueno(*self.args(self.candidato))
+        for servicio in SEIS_FIJADAS:
+            with self.subTest(ausente=servicio), mock.patch.dict(self.docker.nombres):
+                del self.docker.nombres[f"canario_q13-{servicio}:{corto}"]
+                self.parada_sin_pila(f"docker save de canario_q13-{servicio}:{corto} falla (codigo 1): 'fallo simulado'",
+                                     *self.args(self.candidato))
+        with mock.patch.dict(self.docker.nombres, {f"canario_q13-broker:{corto}": [config_de("caddy"), ID_OTRA]}):
+            self.parada_sin_pila("digests leidos: api, broker y gestion no son la misma imagen",
+                                 *self.args(self.candidato))
+        # Un carácter cambiado en el JSON, con las imágenes intactas.
+        datos = json.loads(self.candidato.read_bytes())
+        digest = datos["servicios"]["redis"]["digest"]
+        datos["servicios"]["redis"]["digest"] = digest[:-1] + ("0" if digest[-1] != "0" else "1")
+        self.candidato.write_bytes(json.dumps(datos).encode())
+        self.parada_sin_pila("digests distintos de los anotados en ['redis']", *self.args(self.candidato))
+
+    def test_sin_disco_para_el_tar_es_parada(self):
+        self.bueno(*self.args(self.candidato))
+        with mock.patch.object(tempfile, "TemporaryDirectory", side_effect=OSError("disco lleno")):
+            self.parada_sin_pila("carpeta temporal de docker save: OSError: disco lleno", *self.args(self.candidato))
+
+    def test_el_id_de_cada_nombre_antes_de_la_pila(self):
+        """El digest intacto y otro .Id: sin esta guarda, la PARADA llegaría con
+        la pila arrancada o, en broker y gestion, al terminar."""
+        self.bueno(*self.args(self.candidato))
+        nombres = {s: f"canario_q13-{s}:{self.P[:12]}" for s in SEIS_FIJADAS}
+        for servicios in (*((s,) for s in SEIS_FIJADAS), ("redis", "gestion")):
+            with self.subTest(servicios=servicios):
+                cambios = {nombres[s]: [config_de(s), ID_OTRA] for s in servicios}
+                with mock.patch.dict(self.docker.nombres, cambios):
+                    self.parada_sin_pila("antes de la pila, hay nombres de imagen sin su .Id anotado: "
+                                         f"{[f'{nombres[s]} ya no tiene su .Id' for s in servicios]}",
+                                         *self.args(self.candidato))
+        self.bueno(*self.args(self.candidato))
+        # Mal anotado en el JSON, con las imágenes intactas.
+        datos = json.loads(self.candidato.read_bytes())
+        datos["servicios"]["broker"]["id"] = ID_OTRA
+        self.candidato.write_bytes(json.dumps(datos).encode())
+        self.parada_sin_pila("antes de la pila, hay nombres de imagen sin su .Id anotado: "
+                             f"['{nombres['broker']} ya no tiene su .Id']", *self.args(self.candidato))
+
+    def test_ctrl_c_durante_docker_save_es_parada(self):
+        self.bueno(*self.args(self.candidato))
+        real, vistas = self.docker.suelta, []
+
+        def interrumpir(args):
+            if args[1] == "save" and "-api:" in args[4]:
+                # Control: la carpeta temporal existe en ese momento.
+                vistas.extend((self.dir / "tmp").glob("canario_estres_imagenes_*"))
+                raise KeyboardInterrupt
+            return real(args)
+        with mock.patch.object(self.docker, "suelta", interrumpir):
+            try:
+                self.parada_sin_pila("interrumpido con Ctrl+C", *self.args(self.candidato))
+            except KeyboardInterrupt:
+                # Si sale de main, unittest se pararía aquí sin decir qué falla.
+                self.fail("el Ctrl+C sale de main sin PARADA")
+        self.assertEqual(len(vistas), 1)
+        self.assertEqual(list((self.dir / "tmp").glob("canario_estres_imagenes_*")), [])
+
+    # --- U9: los contenedores, en cada arranque de pila ---
+    def test_u9_un_contenedor_de_otra_imagen(self):
+        self.bueno(*self.args(self.candidato))
+        for servicio in ("redis", "postgres", "api", "caddy"):
+            for rep_mala in (1, 2):
+                with self.subTest(servicio=servicio, rep=rep_mala):
+                    def cambiar(rep, servicio=servicio, rep_mala=rep_mala):
+                        self.docker.corren[servicio] = ID_OTRA if rep == rep_mala else ID_FIJADO[servicio]
+                    self.antes_de_repeticion = cambiar
+                    codigo, lineas = self.correr(*self.args(self.candidato))
+                    self.assertEqual(codigo, 1)
+                    self.assertEqual([x for x in lineas if x.startswith(("PARADA", "ERROR"))],
+                                     [(f"PARADA: repeticion {rep_mala}: la imagen del contenedor no es la anotada en el "
+                                       f"JSON de imagenes: {servicio} ({ID_FIJADO[servicio]} frente a '{ID_OTRA}')")])
+                    # Antes de dar de alta la empresa de esa repetición.
+                    self.assertEqual(len([o for o in self.ordenes() if " gestion alta-empresa " in o]), rep_mala - 1)
+                    self.docker.corren[servicio] = ID_FIJADO[servicio]
+        self.antes_de_repeticion = lambda rep: None
+        self.bueno(*self.args(self.candidato))
+
+    # --- tras la limpieza ---
+    def test_los_seis_nombres_siguen_tras_la_limpieza(self):
+        linea = "PASA  tras la limpieza, los seis nombres de imagen siguen con su .Id"
+        self.assertIn(linea, self.bueno(*self.args(self.candidato)))
+        for servicio in SEIS_FIJADAS:
+            nombre = f"canario_q13-{servicio}:{self.P[:12]}"
+            for al_bajar, motivo in (
+                    (lambda nombre=nombre: self.docker.nombres.pop(nombre),
+                     f"docker image inspect de {nombre} falla (codigo 1): 'fallo simulado'"),
+                    (lambda nombre=nombre: self.docker.nombres[nombre].__setitem__(1, ID_OTRA),
+                     f"{nombre} ya no tiene su .Id")):
+                with self.subTest(motivo=motivo):
+                    original = list(self.docker.nombres[nombre])
+                    self.docker.al_bajar = al_bajar
+                    codigo, lineas = self.correr(*self.args(self.candidato))
+                    self.docker.nombres[nombre] = original
+                    self.assertEqual(codigo, 1)
+                    self.assertEqual([x for x in lineas if x.startswith(("FALLA", "PARADA", "ERROR"))],
+                                     [f"FALLA tras la limpieza, los seis nombres de imagen siguen con su .Id {[motivo]}"])
+                    # El resto del finally sigue corriendo.
+                    self.assertIn(f"PASA  el commit no cambia durante la prueba ({self.C})", lineas)
+        self.docker.al_bajar = lambda: None
+        self.assertIn(linea, self.bueno(*self.args(self.candidato)))
+
+    def test_los_seis_nombres_se_miran_tambien_con_conservar(self):
+        linea = "al terminar, sin limpieza (--conservar), los seis nombres de imagen siguen con su .Id"
+        argv = self.args(self.candidato, "--conservar")
+        lineas = self.bueno(*argv)
+        self.assertIn("PASA  " + linea, lineas)
+        self.assertEqual([x for x in lineas if "tras la limpieza" in x], [])
+        nombre = f"canario_q13-gestion:{self.P[:12]}"
+
+        def mover(rep):
+            if rep == 3:
+                self.docker.nombres[nombre] = [config_de("gestion"), ID_OTRA]
+        self.antes_de_repeticion = mover
+        codigo, lineas = self.correr(*argv)
+        self.assertEqual((codigo, lineas[-1]), (1, "RESULTADO GLOBAL: NO OK (hay FALLA o SIN CONCLUSION)"))
+        self.assertEqual([x for x in lineas if x.startswith(("FALLA", "PARADA", "ERROR"))],
+                         [f"FALLA {linea} ['{nombre} ya no tiene su .Id']"])
+
+    # --- U13 ---
+    def test_u13_la_muerte_de_la_api_en_el_brazo_es_falla(self):
+        self.ir_a(self.H)
+        self.assertIn("PASA  l2: PASA", self.bueno(*self.args(self.brazo, "--brazo")))
+        self.muertes = ["FALLA"]
+        codigo, lineas = self.correr(*self.args(self.brazo, "--brazo"))
+        self.assertEqual(codigo, 1)
+        self.assertIn("FALLA l2: FALLA (murio un servicio de Canario)", lineas)
+
+
+class MuerteDeLaApiEnL2(GuardaSinProcesos, unittest.TestCase):
+    """U13, el tramo entre el evento y el veredicto: del die de la API en el
+    stream de docker events a la FALLA de la repetición, sin sustituir
+    evaluar_vigilancia. El otro tramo, de ahí a la consola, es
+    test_u13_la_muerte_de_la_api_en_el_brazo_es_falla."""
+
+    @staticmethod
+    def analizar(eventos):
+        ej = types.SimpleNamespace(eventos=types.SimpleNamespace(copia=lambda: list(eventos)), mantenimientos=[],
+                                   reinicios={}, d2=False)
+        k6 = {"registro": "", "codigo": 0, "oom": False, "sin_conclusion": [], "desfase": None,
+              "motivo_desfase": "sin medir", "inicio_vm": None, "fin_vm": None, "k6_id": ID_K6}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(L, "p", lambda *a: None):
+            salida = pathlib.Path(d)
+            return L.analizar_repeticion_fases(ej, "l2", 1, salida, salida / "no_existe", k6, L.fases_de("l2"), None, [],
+                                               salida / "stats.txt", [], 1000.0, [], True, 1010.0, None)
+
+    def test_un_die_de_la_api_es_falla(self):
+        # Control: sin eventos no hay muertes ni ese motivo.
+        sana = self.analizar([])
+        if sana["muertes"] != [] or "murio un servicio de Canario" in sana["veredictos"]["l2"][1]:
+            self.fail(f"SIN CONCLUSION: sin eventos ya hay una muerte: {sana}")
+        muerta = self.analizar([ev("die", t=1005.0, codigo="137")])
+        self.assertEqual(muerta["muertes"], ["FALLA"])
+        self.assertEqual(muerta["veredictos"]["l2"][0], "FALLA")
+        self.assertEqual(muerta["veredictos"]["l2"][1][0], "murio un servicio de Canario")
+
+
+class CargaDeImagenes(MainConDocker):
+    """F7: hay dos lanzar.py cargados y una sola clase Parada."""
+
+    def test_f7_no_queda_nada_de_la_copia(self):
+        img = L.cargar_imagenes()
+        self.assertIs(img.Parada, L.Parada)
+        self.assertIs(img.ESTRES, L)
+        self.assertIs(img.p, L.p)
+        # Si imagenes.py guarda al cargarse otra cosa de su copia, se ve aquí.
+        self.assertEqual([n for n, v in vars(img).items()
+                          if "canario_estres_lanzar" in (getattr(v, "__module__", None), getattr(v, "__name__", None))], [])
+        # Control: la copia existe de verdad y se llama así.
+        self.assertEqual(TI.IMG.Parada.__module__, "canario_estres_lanzar")
+
+    def test_f7_un_imagenes_que_no_se_puede_cargar(self):
+        argv = ["--l2", "--t", "0.0196", "--imagenes", str(self.dir / "no_existe.json")]
+        codigo, lineas = self.correr(*argv)
+        if codigo != 1 or not any(x.startswith("PARADA: leer el JSON de imagenes: FileNotFoundError") for x in lineas):
+            self.fail(f"SIN CONCLUSION: imagenes.py de verdad no llega a leer el JSON: {lineas}")
+        for contenido, motivo in (("raise SystemExit('PARADA: x no existe')\n", "x no existe"),
+                                  ("raise ValueError('x')\n",
+                                   "no se puede cargar tests/estres/imagenes.py: ValueError: x"),
+                                  (None, "tests/estres/imagenes.py no es un fichero normal")):
+            with self.subTest(motivo=motivo):
+                carpeta = pathlib.Path(tempfile.mkdtemp(dir=self.dir))
+                if contenido is None:
+                    (carpeta / "imagenes.py").mkdir()
+                else:
+                    TI.escribir(carpeta, "imagenes.py", contenido)
+                with mock.patch.object(L, "DIR_ESTRES", carpeta):
+                    self.parada_sin_pila(motivo, *argv)
+                self.assertEqual(self.docker.ordenes, [])
+
+    def test_f7_en_un_proceso_de_verdad(self):
+        """El lanzador como __main__, en un repo temporal con sus ficheros: la
+        PARADA de imagenes.py sale como PARADA. Llega antes de tocar Docker.
+        También con una ruta que no cabe en cp1252 (la consola redirigida)."""
+        for relativa in ("tests/estres/lanzar.py", "tests/estres/imagenes.py", "tests/produccion/lanzar.py",
+                         "tests/security/verificar_escaneos.py", "tests/security/modos_montaje.py",
+                         "tests/security/literales_dependencias.py"):
+            destino = self.repo / relativa
+            destino.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(RAIZ_REPO / relativa, destino)
+        TI.commit(self.repo, {}, "test: lanzadores")
+        entorno = {**os.environ, "PYTHONIOENCODING": "cp1252", "TEMP": str(self.dir / "tmp"),
+                   "TMP": str(self.dir / "tmp"), "TMPDIR": str(self.dir / "tmp")}
+        for nombre, impreso in (("no_existe.json", "no_existe.json"), ("no_existe_\u0142.json", "no_existe_\\u0142.json")):
+            with self.subTest(nombre=nombre):
+                r = subprocess.run([sys.executable, "-B", str(self.repo / "tests" / "estres" / "lanzar.py"), "--l2", "--t",
+                                    "0.0196", "--imagenes", str(self.dir / nombre)], capture_output=True, timeout=120,
+                                   check=False, env=entorno)
+                lineas = r.stdout.decode("cp1252").splitlines()
+                self.assertEqual((r.returncode, r.stderr), (1, b""))
+                self.assertEqual(lineas[-1], "RESULTADO GLOBAL: NO OK (PARADA)")
+                self.assertTrue(lineas[-2].startswith("PARADA: leer el JSON de imagenes: FileNotFoundError: "), lineas)
+                self.assertIn(impreso, lineas[-2])
 
 
 if __name__ == "__main__":

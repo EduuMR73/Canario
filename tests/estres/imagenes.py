@@ -283,6 +283,29 @@ def rutas_cambiadas(desde, hasta):
     return sorted(ruta for ruta in salida.split("\0") if ruta)
 
 
+def comprobar_antepasado(desde, hasta):
+    """PARADA si `desde` no es `hasta` ni un antepasado suyo. El código 1 es la
+    respuesta "no"; cualquier otro, que git no ha podido contestar."""
+    with fallos_como_parada("git merge-base"):
+        r = ESTRES.ejecutar(["git", "-C", str(ESTRES.RAIZ), "merge-base", "--is-ancestor", desde, hasta],
+                            timeout=PLAZO_CORTO_S)
+    if r.rc == 1:
+        raise Parada(f"el commit {desde} no es {hasta} ni un antepasado suyo")
+    if r.rc != 0:
+        raise Parada(f"git merge-base falla (codigo {r.rc}): {r.err.strip()[-300:]!r}")
+
+
+def comprobar_commit_json(commit, head):
+    """La regla del commit (§4.3.1): las imágenes de `commit` valen para medir o
+    escanear en `head` si es el mismo commit o si desde él solo cambia docs/ (la
+    congelación y las erratas). Aquí y no en el lanzador porque la usan los dos,
+    el lanzador y los escaneos."""
+    comprobar_antepasado(commit, head)
+    fuera = [ruta for ruta in rutas_cambiadas(commit, head) if not ruta.startswith("docs/")]
+    if fuera:
+        raise Parada(f"entre el commit del JSON de imagenes y HEAD cambia algo fuera de docs/: {fuera[:10]}")
+
+
 def comprobar_brazo(commit_base):
     """Que HEAD es el commit B del brazo (§2.2): app/ de e2bd349 y nada más
     distinto del commit que midió el candidato, salvo docs/."""
