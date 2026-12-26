@@ -118,6 +118,16 @@ marcha y conexión a internet):
 
     python tests/security/verificar_escaneos.py
 
+Con --imagenes <imagenes.json> (I13) escanea las imágenes que ya construyó
+tests/estres/imagenes.py, que son las que se miden y se despliegan, en vez de
+construir otras:
+
+    python tests/security/verificar_escaneos.py --imagenes <imagenes.json>
+
+Antes de escanear nada comprueba el commit, el digest de configuración y el
+.Id de las seis, y al terminar, que siguen ahí. Solo construye mailpit, que es
+de desarrollo y no se mide. En el CI no se usa: sin la opción, todo es igual.
+
 Necesita red para descargar las imágenes de las herramientas, los paquetes de
 pip-audit y bandit (con hashes), la base de datos de Trivy, los avisos de OSV
 y las fechas de publicación del registro de npm.
@@ -148,6 +158,7 @@ el resultado global es OK.
 
 Solo usa la biblioteca estándar.
 """
+import argparse
 import collections
 import datetime
 import hashlib
@@ -890,6 +901,9 @@ FORMA_DESCONOCIDA_E = "forma desconocida"
 
 TEMPORAL = None
 ESTADO_GIT_ARRANQUE = None
+# Con --imagenes, lo leído del JSON y ya comprobado (fijar_imagenes). None: la
+# batería construye sus cinco imágenes, como en el CI.
+FIJADAS = None
 NOMBRES = {}
 
 
@@ -1677,6 +1691,123 @@ def seccion_c_d():
 
 
 # ---------------------------------------------------------------------------
+# --imagenes: escanear lo ya construido (I13, §4.5)
+# ---------------------------------------------------------------------------
+def cargar_imagenes():
+    """tests/estres/imagenes.py, cargado por la ruta de este fichero (como
+    modos_montaje) y enlazado a ESTA batería. Solo se llama con --imagenes.
+
+    imagenes.py carga a su vez lanzar.py y otra copia de esta batería, y cada
+    módulo trae su clase Parada: una PARADA suya no la recogería el except de
+    main y saldría como un error inesperado. Por eso se cambian las dos que
+    pueden lanzar, la de imagenes.py y la de su lanzador, por la de aquí. Vale
+    porque sus funciones buscan ese nombre al llamarlas, no al cargarse. La de
+    tests/produccion/lanzar.py ya la convierte imagenes.py. De su copia de esta
+    batería solo usa id_config_tar, que no lanza. También se cambia p: la
+    identidad de lo escaneado tiene que quedar en verificacion_escaneos.txt."""
+    ruta = pathlib.Path(__file__).resolve().parent.parent / "estres" / "imagenes.py"
+    try:
+        if not stat.S_ISREG(os.lstat(ruta).st_mode):
+            raise Parada("tests/estres/imagenes.py no es un fichero normal")
+        espec = importlib.util.spec_from_file_location("canario_estres_imagenes", ruta)
+        img = importlib.util.module_from_spec(espec)
+        espec.loader.exec_module(img)
+    except Parada:
+        raise
+    except SystemExit as e:
+        # Lo que da imagenes.py si no puede cargar los ficheros que usa.
+        raise Parada(str(e).removeprefix("PARADA: ")) from None
+    except Exception as e:  # noqa: BLE001 - cualquier fallo al cargarlo es PARADA, con su causa
+        raise Parada(f"no se puede cargar tests/estres/imagenes.py: {type(e).__name__}: {e}") from None
+    img.Parada = img.ESTRES.Parada = Parada
+    img.p = p
+    return img
+
+
+def fijar_imagenes(ruta):
+    """Comprueba las seis imágenes de un imagenes.json y deja las que se
+    escanean listas para e), f) y h). Va antes de la primera sección: si algo no
+    cuadra, PARADA sin haber construido ni escaneado nada. Devuelve lo leído y
+    el commit HEAD.
+
+    Los tar que se comparan con el JSON son los mismos que después lee Trivy, y
+    NOMBRES lleva el .Id anotado y no el nombre: un nombre se puede mover a otra
+    imagen a mitad de la batería."""
+    p("=== imagenes ya construidas (--imagenes)")
+    img = cargar_imagenes()
+    # Las guardas de git miran el repositorio de imagenes.py, y los Dockerfile y
+    # el VEX salen del directorio actual: tienen que ser el mismo.
+    if RAIZ.resolve() != img.ESTRES.RAIZ:
+        raise Parada("--imagenes: hay que ejecutarla desde la raiz de su propio repositorio")
+    datos, resumen = img.leer_json(ruta)
+    # e) abre la puerta del despliegue, y el brazo no se despliega nunca.
+    if datos["brazo"]:
+        raise Parada("--imagenes: el JSON es el de un brazo y tiene que ser el del candidato")
+    head = img.comprobar_origen()
+    # El commit del JSON vale también con commits de docs/ encima: sin esta
+    # línea, la consola no diría si se escaneó antes o después de congelar.
+    p(f"=== commit: {head}")
+    img.comprobar_commit_json(datos["commit"], head)
+    pasa(True, "el commit de las imagenes es HEAD o un antepasado con solo docs/ de diferencia")
+    fijadas = img.ESTRES.ImagenesFijadas(img, datos, resumen)
+    carpeta = TEMPORAL / "imagenes"
+    carpeta.mkdir()
+    leidos = {}
+    for servicio, nombre in fijadas.de_cada_servicio("nombre").items():
+        tar = carpeta / f"{servicio}.tar"
+        img.orden(["docker", "save", "-o", str(tar), nombre], f"docker save de {nombre}", img.PLAZO_SAVE_S)
+        leidos[servicio] = img.digest_de_tar(tar)
+        if servicio not in IMAGENES:
+            # broker y gestion son la imagen de la api: solo cuenta su digest.
+            tar.unlink()
+    motivo = img.motivo_digests(fijadas.de_cada_servicio("digest"), leidos)
+    if motivo is not None:
+        raise Parada(motivo)
+    motivos = img.ESTRES.nombres_sin_su_id(fijadas)
+    if motivos:
+        raise Parada(f"antes de escanear, hay nombres de imagen sin su .Id anotado: {motivos}")
+    pasa(True, "las seis imagenes tienen el digest de configuracion y el .Id anotados en el JSON")
+    img.imprimir_identidad(datos, resumen)
+    NOMBRES.update({s: ident for s, ident in fijadas.de_cada_servicio("id").items() if s in IMAGENES})
+    return fijadas, head
+
+
+def comprobar_imagen_escaneada(nombre, informe):
+    """Con --imagenes, que la imagen del informe de Trivy es la anotada en el
+    JSON: lo dice el propio escaneo (Metadata.ImageID, el digest de
+    configuración) y no la orden que lo lanzó. mailpit no está en el JSON."""
+    if FIJADAS is None or nombre not in FIJADAS.datos["servicios"]:
+        return
+    escaneada = (informe.get("Metadata") or {}).get("ImageID")
+    pasa(escaneada == FIJADAS.datos["servicios"][nombre]["digest"],
+         f"e) {nombre}: la imagen que ha escaneado Trivy es la anotada en el JSON ({escaneada})")
+
+
+def comprobar_nombres_al_final():
+    """Con --imagenes, FALLA si alguno de los seis nombres falta o se ha movido
+    al terminar: la medida y el despliegue los necesitan. La limpieza no los
+    toca (son del proyecto canario y con otros nombres), y aquí se comprueba.
+    No lanza: corre en el finally de main."""
+    if FIJADAS is None:
+        return
+    motivos = FIJADAS.img.ESTRES.nombres_sin_su_id(FIJADAS)
+    pasa(not motivos, f"tras la limpieza, los seis nombres de imagen siguen con su .Id {motivos or ''}".strip())
+
+
+def comprobar_commit_al_final(head):
+    """Con --imagenes, que HEAD es el mismo que al empezar: el VEX y los
+    Dockerfile se leen del árbol durante la batería, y git status sale igual de
+    limpio en otro commit."""
+    if FIJADAS is None:
+        return
+    veredicto, texto = FIJADAS.img.ESTRES.comparar_head(head, FIJADAS.img.ESTRES.head_repo())
+    if veredicto == "SIN CONCLUSION":
+        sinc(texto)
+    else:
+        pasa(veredicto == "PASA", texto)
+
+
+# ---------------------------------------------------------------------------
 # e) Imágenes (Trivy)
 # ---------------------------------------------------------------------------
 def trivy(args, montajes=(), red=False, timeout=900):
@@ -1832,15 +1963,18 @@ def preparar_imagenes():
     # Dockerfile propio (los arreglos de Alpine). mailpit está bajo el perfil
     # desarrollo. Construir descarga paquetes de los espejos de Debian y de
     # Alpine: si fallan, SinRed (SIN CONCLUSION), nunca PASA.
-    r = dc("--profile", "desarrollo", "build", "redis", "postgres", "api", "caddy", "mailpit")
+    # Con --imagenes solo mailpit: las otras cuatro ya están construidas, con su
+    # tar exportado y comprobado (fijar_imagenes).
+    a_construir = ("redis", "postgres", "api", "caddy", "mailpit") if FIJADAS is None else ("mailpit",)
+    r = dc("--profile", "desarrollo", "build", *a_construir)
     if r.rc != 0:
         # La salida de la orden va aparte, sangrada y con !r; la SIN CONCLUSION lleva solo literal (K5a).
         p(f"   {r.err.strip()[-300:]!r}")
         raise SinRed("no se pudieron construir las imagenes")
-    for servicio in IMAGENES:
+    for servicio in a_construir:
         NOMBRES[servicio] = f"{PROYECTO}-{servicio}"
-    (TEMPORAL / "imagenes").mkdir()
-    for nombre in IMAGENES:
+    (TEMPORAL / "imagenes").mkdir(exist_ok=FIJADAS is not None)
+    for nombre in [n for n in IMAGENES if n in a_construir]:
         r = ejecutar(["docker", "save", "-o", str(TEMPORAL / "imagenes" / f"{nombre}.tar"), NOMBRES[nombre]])
         if r.rc != 0:
             # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
@@ -2016,6 +2150,7 @@ def seccion_e():
             # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
             p(f"   {r.err.strip()[-300:]!r}")
             raise Parada(f"Trivy no produjo JSON para {nombre}")
+        comprobar_imagen_escaneada(nombre, informe)
         vulns, suprimidas, secretos_img = hallazgos(informe)
         con_arreglo = sorted(graves_con_arreglo(vulns))
         sin_arreglo = sorted({(v["VulnerabilityID"], v["PkgName"], v.get("Status")) for _, v in vulns if not v.get("FixedVersion")})
@@ -3605,7 +3740,13 @@ def recursos_previos():
 
 
 def main():
-    global ESTADO_GIT_ARRANQUE, TEMPORAL
+    global ESTADO_GIT_ARRANQUE, FIJADAS, TEMPORAL
+    analizador = argparse.ArgumentParser(description="Bateria de escaneos de seguridad de Canario",
+                                         # Una opción a medio escribir es un error, no otra opción.
+                                         allow_abbrev=False)
+    analizador.add_argument("--imagenes", type=pathlib.Path, metavar="JSON",
+                            help="escanea las imagenes ya construidas de este imagenes.json (tests/estres/imagenes.py)")
+    argumentos = analizador.parse_args()
     ESTADO_GIT_ARRANQUE = estado_git()
     NOMBRES.update(cache=f"{PROYECTO}_trivy", red=f"{PROYECTO}_alpn", salida_gitleaks=f"{PROYECTO}_gitleaks",
                    salida_python=f"{PROYECTO}_python", salida_sbom=f"{PROYECTO}_sbom")
@@ -3628,8 +3769,10 @@ def main():
             p(f"PARADA: secrets/{fichero} no existe (scripts/generar_secretos.py)")
             terminar(parada=True)
     TEMPORAL = pathlib.Path(tempfile.mkdtemp(prefix="canario_escaneos_"))
-    parada = None
+    parada = head = None
     try:
+        if argumentos.imagenes is not None:
+            FIJADAS, head = fijar_imagenes(argumentos.imagenes)
         for seccion in (seccion_a, seccion_b, seccion_c_d, seccion_e, seccion_f, seccion_g, seccion_h, seccion_i,
                         seccion_j):
             try:
@@ -3654,6 +3797,8 @@ def main():
             limpiar()
         else:
             seccion_s()
+        comprobar_nombres_al_final()
+        comprobar_commit_al_final(head)
         shutil.rmtree(TEMPORAL, ignore_errors=True)
     terminar(parada=parada is not None)
 

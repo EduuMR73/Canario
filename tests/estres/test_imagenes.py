@@ -1,5 +1,6 @@
-"""Pruebas de tests/estres/imagenes.py, sin Docker (se simula) y con git de
-verdad sobre un repo temporal propio:
+"""Pruebas de tests/estres/imagenes.py y de la opción --imagenes de
+tests/security/verificar_escaneos.py, sin Docker (se simula) y con git de verdad
+sobre un repo temporal propio:
 
     python -m unittest tests.estres.test_imagenes
 
@@ -11,6 +12,7 @@ ruta + NUL + longitud + NUL + contenido. Cada
 negativa parte de un caso bueno comprobado en la misma prueba: si ese control
 falla, la prueba falla con SIN CONCLUSION, nunca es un PASA vacío.
 """
+import contextlib
 import copy
 import hashlib
 import io
@@ -1058,6 +1060,527 @@ class Entrada(ConRepo):
         with mock.patch.object(IMG.ESTRES, "ejecutar", side_effect=subprocess.TimeoutExpired(["docker"], 1)):
             self.parada("docker image ls: no responde en el plazo", IMG.orden, ["docker", "image", "ls"],
                         "docker image ls")
+
+
+# --- verificar_escaneos.py --imagenes (§4.5) ------------------------------------
+# Aquí y no en tests/security: allí todo .py es una batería con Docker que vigila
+# verificar_ci.py, y esta prueba necesita el repo temporal y el Docker simulado
+# de este fichero.
+SECRETOS_FALSOS = ("contrasena_redis.txt", "redis_acl.conf", "contrasena_postgres_superusuario.txt",
+                   "contrasena_migrador.txt", "contrasena_aplicacion.txt", "contrasena_plataforma.txt",
+                   "clave_maestra.txt", "clave_hmac_codigos.txt", "clave_firma_tokens.txt",
+                   "clave_hmac_identidades.txt", "clave_flujo_externo.txt", "google_client_id.txt",
+                   "google_client_secret.txt", "smtp_usuario.txt", "smtp_contrasena.txt")
+SECCIONES = ("seccion_a", "seccion_b", "seccion_c_d", "seccion_e", "seccion_f", "seccion_g", "seccion_h", "seccion_i",
+             "seccion_j")
+COMPOSE_ESCANEOS = ["docker", "compose", "-p", "canario_escaneos", "-f", "docker-compose.yml"]
+CONFIG_COMPOSE = {
+    "services": {**{s: {"build": {"context": "."}, "read_only": True} for s in ("api", "broker", "cartero", "gestion")},
+                 "mailpit": {"networks": {"correo": None}}},
+    "networks": {"correo": {"internal": True}}}
+
+
+class DockerDeEscaneos(DockerFalso):
+    """Además, las órdenes de la batería. Lo que no importa aquí contesta vacío:
+    las comprobaciones de e), f) y h) dan entonces FALLA, y lo que se mira es
+    qué imágenes piden."""
+
+    def __init__(self, bateria):
+        super().__init__()
+        self.bateria = bateria
+        self.al_limpiar = lambda: None
+        self.no_responde = None
+
+    def ejecutar(self, args, entrada=None, timeout=900, cwd=None, entorno=None):
+        if args[0] == "git":
+            r = subprocess.run(args, input=entrada, capture_output=True, timeout=timeout, check=False,
+                               cwd=cwd or self.bateria.RAIZ, env=entorno)
+            return self.bateria.R(r.returncode, r.stdout.decode("utf-8"), r.stderr.decode("utf-8"))
+        self.ordenes.append(list(args))
+        if self.no_responde is not None and self.no_responde in args:
+            raise subprocess.TimeoutExpired(args, timeout)
+        codigo, salida = getattr(self, "d_" + args[1], lambda _: (0, ""))(args)
+        return self.bateria.R(codigo, salida, "" if codigo == 0 else "fallo simulado")
+
+    def d_compose(self, args):
+        if args[:6] != COMPOSE_ESCANEOS:
+            return super().d_compose(args)
+        if "build" in args:
+            for servicio in args[args.index("build") + 1:]:
+                self.imagenes[f"canario_escaneos-{servicio}"] = config_imagen((E,), ["escaneos", servicio])
+            self.al_construir()
+        elif "down" in args:
+            self.al_limpiar()
+        return 0, json.dumps(CONFIG_COMPOSE) if "config" in args else ""
+
+    def d_image(self, args):
+        if args[2] == "rm":
+            for nombre in args[3:]:
+                self.imagenes.pop(nombre, None)
+            return 0, ""
+        if args[2] == "inspect" and args[4] != "{{.Id}}":
+            return 0, ""
+        return super().d_image(args)
+
+    def d_run(self, args):
+        if "--pull" in args:
+            # Las de imagenes.py al construir, que son las únicas con esa opción.
+            return super().d_run(args)
+        if "/x/centinela.json" in args:
+            return 0, '{"centinela": "canario_escaneos"}'
+        if "adapt" in args:
+            return 0, '{"apps": {"http": {"servers": {}}}}'
+        if "--input" in args and "cyclonedx" not in args:
+            tar = self.bateria.TEMPORAL / "imagenes" / args[args.index("--input") + 1].removeprefix("/img/")
+            # Como Trivy: el ImageID sale del tar que lee, no de la orden.
+            with tarfile.open(tar) as archivo:
+                config = json.loads(archivo.extractfile("manifest.json").read())[0]["Config"]
+                contenido = archivo.extractfile(config).read()
+            return 0, json.dumps({"Metadata": {"ImageID": "sha256:" + hashlib.sha256(contenido).hexdigest()}})
+        return 0, "{}" if "rootfs" in args else ""
+
+
+class ConBateria(ConRepo):
+    """main de verificar_escaneos.py entera, con las secciones sustituidas."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.bat = IMG._cargar("canario_escaneos_en_prueba", "tests/security/verificar_escaneos.py")
+        # Una sola carga para toda la clase; la carga en cada main se prueba en
+        # CargaEnEscaneos.
+        cls.cargar = staticmethod(cls.bat.cargar_imagenes)
+        cls.img = cls.cargar()
+
+    def setUp(self):
+        super().setUp()
+        self.docker = DockerDeEscaneos(self.bat)
+        self.secciones = []
+        (self.repo / ".git" / "info").mkdir(exist_ok=True)
+        (self.repo / ".git" / "info" / "exclude").write_text("secrets/\n", encoding="utf-8")
+        for nombre in SECRETOS_FALSOS:
+            escribir(self.repo, f"secrets/{nombre}", "")
+        temporal = self.dir / "tmp"
+        temporal.mkdir()
+        self.salida = self.dir / "verificacion_escaneos.txt"
+        parches = [mock.patch.object(IMG.ESTRES, "ejecutar", self.docker.ejecutar),
+                   mock.patch.object(self.bat, "ejecutar", self.docker.ejecutar),
+                   mock.patch.object(self.bat, "RAIZ", self.repo),
+                   mock.patch.object(self.bat, "SALIDA", self.salida),
+                   mock.patch.object(self.bat, "DIR_SBOM", self.dir / "sbom"),
+                   mock.patch.object(tempfile, "tempdir", str(temporal)),
+                   # Sin red, tampoco por descuido.
+                   mock.patch.object(self.bat, "leer_url", lambda *_args, **_claves: None),
+                   *self.parches_de_la_carga(self.img)]
+        parches += [mock.patch.object(self.bat, nombre, lambda nombre=nombre: self.secciones.append(nombre))
+                    for nombre in SECCIONES]
+        for parche in parches:
+            parche.start()
+            self.addCleanup(parche.stop)
+        self.json = self.candidato()
+
+    def parches_de_la_carga(self, img):
+        return [mock.patch.object(self.bat, "cargar_imagenes", lambda: img),
+                *(mock.patch.object(modulo, "RAIZ", self.repo) for modulo in (img.ESTRES, img.PRODUCCION)),
+                mock.patch.object(img.ESTRES, "ejecutar", self.docker.ejecutar),
+                mock.patch.object(img, "HASH_APP_BRAZO", HASH_BRAZO)]
+
+    def correr(self, *argv):
+        """main entera: (código, líneas de la consola)."""
+        self.docker.ordenes.clear()
+        self.secciones.clear()
+        consola = io.StringIO()
+        with mock.patch.object(sys, "argv", ["verificar_escaneos.py", *argv]), contextlib.redirect_stdout(consola), \
+                mock.patch.multiple(self.bat, lineas_salida=[], pendientes=[], NOMBRES={}, FIJADAS=None, TEMPORAL=None,
+                                    ESTADO_GIT_ARRANQUE=None), \
+                mock.patch.dict(self.bat.estado, {"falla": False, "sin_conclusion": False}), \
+                self.assertRaises(SystemExit) as ctx:
+            self.bat.main()
+        self.assertEqual(list((self.dir / "tmp").iterdir()), [], "queda la carpeta temporal")
+        return ctx.exception.code, consola.getvalue().splitlines()
+
+    def bueno(self, ruta=None):
+        """El control: con el JSON del candidato, todo OK y las nueve secciones."""
+        codigo, lineas = self.correr("--imagenes", str(ruta or self.json))
+        if codigo != 0 or lineas[-1] != "RESULTADO GLOBAL: OK" or self.secciones != list(SECCIONES):
+            self.fail(f"SIN CONCLUSION: el caso bueno no termina en OK: {lineas}")
+        return lineas
+
+    def parada_sin_escanear(self, motivo, ruta=None):
+        codigo, lineas = self.correr("--imagenes", str(ruta or self.json))
+        self.assertEqual([x for x in lineas if x.startswith(("PARADA", "ERROR INESPERADO"))], [f"PARADA: {motivo}"])
+        self.assertEqual((codigo, lineas[-1]), (1, "RESULTADO GLOBAL: NO OK (PARADA)"))
+        self.assertEqual(self.secciones, [])
+        self.assertEqual([o for o in self.docker.ordenes if "build" in o or o[1] == "run"], [])
+        return lineas
+
+    def con_json(self, cambio):
+        """El JSON del candidato con un cambio, en otro fichero."""
+        datos = json.loads(self.json.read_bytes())
+        cambio(datos["servicios"])
+        ruta = self.dir / "cambiado.json"
+        ruta.write_bytes(json.dumps(datos).encode())
+        return ruta
+
+
+class EscaneosFijados(ConBateria):
+    """--imagenes a través de main: antes de la primera sección, cada fallo es
+    PARADA con su motivo exacto y sin haber construido ni escaneado nada."""
+
+    # --- el recorrido bueno ---
+    def test_imprime_los_seis_digests_y_el_sha256_del_json(self):
+        lineas = self.bueno()
+        anotado = json.loads(self.json.read_bytes())["servicios"]
+        identidad = [f"=== identidad de las seis imagenes (candidato, commit {self.p})",
+                     *(f"   {s} ({anotado[s]['digest']})"
+                       for s in ("redis", "postgres", "api", "broker", "gestion", "caddy")),
+                     "   SHA-256 de imagenes.json: " + hashlib.sha256(self.json.read_bytes()).hexdigest()]
+        i = lineas.index(identidad[0])
+        self.assertEqual(lineas[i - 2:i], [
+            "PASA  el commit de las imagenes es HEAD o un antepasado con solo docs/ de diferencia",
+            "PASA  las seis imagenes tienen el digest de configuracion y el .Id anotados en el JSON"])
+        self.assertEqual(lineas[:i - 2], ["=== imagenes ya construidas (--imagenes)", f"=== commit: {self.p}"])
+        self.assertEqual(lineas[i:i + 8], identidad)
+        self.assertIn("PASA  tras la limpieza, los seis nombres de imagen siguen con su .Id", lineas)
+        # Y también en verificacion_escaneos.txt.
+        self.assertEqual(self.salida.read_text(encoding="utf-8").splitlines(), lineas)
+
+    def test_sin_la_opcion_no_se_carga_ni_se_comprueba_nada(self):
+        with mock.patch.object(self.bat, "cargar_imagenes", side_effect=AssertionError("no se pidio --imagenes")):
+            codigo, lineas = self.correr()
+        self.assertEqual((codigo, self.secciones), (0, list(SECCIONES)))
+        self.assertEqual(lineas, [
+            "=== s) limpieza", "down -v --rmi local -> codigo 0",
+            "PASA  s) ningun contenedor con prefijo canario_escaneos",
+            "PASA  s) ningun red con prefijo canario_escaneos",
+            "PASA  s) ningun volumen con prefijo canario_escaneos",
+            "PASA  s) ningun imagen con prefijo canario_escaneos",
+            "PASA  s) la bateria no ha modificado el repo (git status igual al del arranque)",
+            "PENDIENTES (no cambian el resultado global): 0", "RESULTADO GLOBAL: OK"])
+        self.assertEqual([o for o in self.docker.ordenes if o[1] == "save" or "{{.Id}}" in o], [])
+
+    def test_argumentos_que_no_son_la_opcion(self):
+        """Sin esto, una opción mal escrita escanearía otras imágenes, las que
+        construye la batería, y podría terminar en OK."""
+        self.bueno()
+        ruta = str(self.json)
+        for argv in (["--imagenez", ruta], [ruta], ["--imagenes"], ["--imag", ruta], ["--imagenes", ruta, "x"]):
+            with self.subTest(argv=argv):
+                error = io.StringIO()
+                with contextlib.redirect_stderr(error):
+                    codigo, lineas = self.correr(*argv)
+                self.assertEqual((codigo, lineas, self.docker.ordenes, self.secciones), (2, [], [], []))
+                self.assertIn("error: ", error.getvalue())
+        self.bueno()
+
+    def test_el_commit_de_la_consola_es_head_y_no_el_del_json(self):
+        congelacion = commit(self.repo, {"docs/c.md": "c\n"}, "docs: congelacion")
+        lineas = self.bueno()
+        self.assertEqual([x for x in lineas if x.startswith("=== commit")], [f"=== commit: {congelacion}"])
+        self.assertIn(f"PASA  el commit no cambia durante la prueba ({congelacion})", lineas)
+
+    def test_un_commit_a_mitad_es_falla(self):
+        self.bueno()
+        nuevos = []
+        # Solo docs/ y con commit: ni la regla del commit ni git status lo ven.
+        with mock.patch.object(self.bat, "seccion_e",
+                               lambda: nuevos.append(commit(self.repo, {"docs/c.md": "c\n"}, "docs: otro"))):
+            codigo, lineas = self.correr("--imagenes", str(self.json))
+        self.assertEqual([x for x in lineas if x.startswith(("FALLA", "SIN CONCLUSION", "PARADA"))],
+                         [f"FALLA el commit cambia durante la prueba: {self.p} -> {nuevos[0]}"])
+        self.assertEqual((codigo, lineas[-1]), (1, "RESULTADO GLOBAL: NO OK (hay FALLA o SIN CONCLUSION)"))
+
+    def test_un_commit_final_que_no_se_lee_no_es_pasa(self):
+        self.bueno()
+        with mock.patch.object(self.img.ESTRES, "head_repo", side_effect=[self.p, None]):
+            codigo, lineas = self.correr("--imagenes", str(self.json))
+        self.assertEqual([x for x in lineas if x.startswith(("FALLA", "SIN CONCLUSION", "PARADA"))],
+                         ["SIN CONCLUSION no se pudo leer el commit al terminar"])
+        self.assertEqual((codigo, lineas[-1]), (1, "RESULTADO GLOBAL: NO OK (hay FALLA o SIN CONCLUSION)"))
+
+    def test_cada_servicio_con_su_id(self):
+        vistos = []
+        with mock.patch.object(self.bat, "seccion_a", lambda: vistos.append(dict(self.bat.NOMBRES))):
+            codigo, lineas = self.correr("--imagenes", str(self.json))
+        self.assertEqual(codigo, 0, lineas)
+        anotado = json.loads(self.json.read_bytes())["servicios"]
+        cuatro = {s: anotado[s]["id"] for s in ("api", "caddy", "postgres", "redis")}
+        self.assertEqual(len(set(cuatro.values())), 4, "SIN CONCLUSION: dos servicios comparten .Id")
+        self.assertEqual({s: v for s, v in vistos[0].items() if s in anotado or s == "mailpit"}, cuatro)
+
+    def test_el_ci_lanza_la_bateria_sin_opciones(self):
+        texto = (RAIZ_REAL / "tests" / "security" / "ejecutar_ci.py").read_text(encoding="utf-8")
+        self.assertEqual(texto.count("ejecutar_a_fichero([python, \"-I\", str(guion)], temporal"), 1)
+        self.assertNotIn("--imagenes", texto)
+
+    # --- el JSON y git ---
+    def test_el_json_de_un_brazo(self):
+        self.bueno()
+        self.pasar_a_brazo()
+        self.vale(IMG.construir, self.dir / "brazo", self.json)
+        self.parada_sin_escanear("--imagenes: el JSON es el de un brazo y tiene que ser el del candidato",
+                                 self.dir / "brazo" / "imagenes.json")
+
+    def test_un_json_que_no_vale(self):
+        self.bueno()
+        malo = self.dir / "malo.json"
+        malo.write_bytes(self.json.read_bytes()[:-20])
+        self.parada_sin_escanear("el JSON de imagenes no se puede leer: esa construccion no vale", malo)
+        self.parada_sin_escanear("el JSON de imagenes no vale: digests anotados: faltan ['caddy'] y sobran []",
+                                 self.con_json(lambda s: s.pop("caddy")))
+        malo.unlink()
+        _, lineas = self.correr("--imagenes", str(malo))
+        self.assertEqual([x[:59] for x in lineas if x.startswith(("PARADA", "ERROR"))],
+                         ["PARADA: leer el JSON de imagenes: FileNotFoundError: [Errno"])
+        self.assertEqual(self.secciones, [])
+
+    def test_la_regla_del_commit(self):
+        commit(self.repo, {"docs/c.md": "c\n"}, "docs: congelacion")
+        self.bueno()
+        commit(self.repo, {"tests/t.py": "t = 2\n"}, "test: otro")
+        self.parada_sin_escanear("entre el commit del JSON de imagenes y HEAD cambia algo fuera de docs/: "
+                                 "['tests/t.py']")
+
+    def test_las_guardas_de_git(self):
+        self.bueno()
+        escribir(self.repo, "docs/d.md", "otro\n")
+        self.parada_sin_escanear(f"git status --porcelain no esta vacio: el arbol tiene que estar limpio para medir el "
+                                 f"commit {self.p} (1 rutas:  M docs/d.md)")
+        escribir(self.repo, "docs/d.md", "d\n")
+        self.bueno()
+        escribir(self.repo, "proxy/estatico/tls.key", "x")
+        self.parada_sin_escanear("hay ficheros ignorados por git en lo que copian las imagenes: proxy/estatico/tls.key")
+
+    def test_desde_la_raiz_de_otro_repositorio(self):
+        self.bueno()
+        otro = self.dir / "otro"
+        shutil.copytree(self.repo, otro)
+        with mock.patch.object(self.bat, "RAIZ", otro):
+            self.parada_sin_escanear("--imagenes: hay que ejecutarla desde la raiz de su propio repositorio")
+
+    # --- las seis imágenes ---
+    def test_cada_digest_cambiado(self):
+        self.bueno()
+        for servicios, motivo in DIGESTS_CAMBIADOS:
+            with self.subTest(servicios=servicios):
+                self.parada_sin_escanear(motivo, self.con_json(
+                    lambda s, servicios=servicios: [s[x].update(digest=E) for x in servicios]))
+        self.bueno()
+
+    def test_cada_id_cambiado_con_el_digest_intacto(self):
+        self.bueno()
+        for servicio in ("redis", "postgres", "api", "broker", "gestion", "caddy"):
+            with self.subTest(servicio=servicio):
+                self.parada_sin_escanear(
+                    "antes de escanear, hay nombres de imagen sin su .Id anotado: "
+                    f"['canario_q13-{servicio}:{self.p[:12]} ya no tiene su .Id']",
+                    self.con_json(lambda s, servicio=servicio: s[servicio].update(id=E)))
+        self.bueno()
+
+    def test_cada_imagen_ausente(self):
+        self.bueno()
+        for servicio in ("redis", "postgres", "api", "broker", "gestion", "caddy"):
+            with self.subTest(servicio=servicio):
+                nombre = f"canario_q13-{servicio}:{self.p[:12]}"
+                config = self.docker.imagenes.pop(nombre)
+                self.parada_sin_escanear(f"docker save de {nombre} falla (codigo 1): 'fallo simulado'")
+                self.docker.imagenes[nombre] = config
+        self.bueno()
+
+    def test_un_nombre_movido_a_otra_imagen(self):
+        self.bueno()
+        with mock.patch.dict(self.docker.imagenes, {f"canario_q13-gestion:{self.p[:12]}": CONFIG_CADDY}):
+            self.parada_sin_escanear("digests leidos: api, broker y gestion no son la misma imagen")
+
+    def test_docker_save_que_no_responde(self):
+        self.bueno()
+        self.docker.no_responde = "save"
+        self.parada_sin_escanear(f"docker save de canario_q13-redis:{self.p[:12]}: no responde en el plazo")
+
+    def test_una_imagen_perdida_en_la_limpieza_es_falla(self):
+        self.bueno()
+        for servicio in ("redis", "postgres", "api", "broker", "gestion", "caddy"):
+            with self.subTest(servicio=servicio):
+                nombre = f"canario_q13-{servicio}:{self.p[:12]}"
+                config = self.docker.imagenes[nombre]
+                self.docker.al_limpiar = lambda nombre=nombre: self.docker.imagenes.pop(nombre)
+                codigo, lineas = self.correr("--imagenes", str(self.json))
+                fallos = [x for x in lineas if x.startswith("FALLA")]
+                perdida = f"docker image inspect de {nombre} falla (codigo 1): 'fallo simulado'"
+                self.assertEqual(fallos, [("FALLA tras la limpieza, los seis nombres de imagen siguen con su .Id "
+                                           f"[\"{perdida}\"]")])
+                self.assertEqual((codigo, lineas[-1]), (1, "RESULTADO GLOBAL: NO OK (hay FALLA o SIN CONCLUSION)"))
+                self.docker.al_limpiar = lambda: None
+                self.docker.imagenes[nombre] = config
+
+
+class SeccionesFijadas(ConBateria):
+    """Las secciones que usan imágenes, e), f) y h), de verdad: qué construyen y
+    qué miran. Las demás no usan ninguna de las cinco."""
+
+    CINCO = ("/img/api.tar", "/img/caddy.tar", "/img/postgres.tar", "/img/redis.tar", "/img/mailpit.tar")
+
+    def setUp(self):
+        reales = {n: getattr(self.bat, n) for n in ("seccion_e", "seccion_f", "seccion_h")}
+        super().setUp()
+
+        def caddyfile(destino, _cambios):
+            escribir(destino, "Caddyfile", "x\n")
+            return destino / "Caddyfile"
+
+        for parche in (*(mock.patch.object(self.bat, n, f) for n, f in reales.items()),
+                       mock.patch.object(self.bat, "caddyfile_control", caddyfile),
+                       # Del lock de la SPA, no de una imagen.
+                       mock.patch.object(self.bat, "seccion_h_spa", lambda _volumen: None),
+                       mock.patch.object(self.bat, "VEX", RAIZ_REAL / "tests" / "security" / "canario.openvex.json"),
+                       mock.patch.object(self.bat, "DOCKERFILE_API", RAIZ_REAL / "Dockerfile")):
+            parche.start()
+            self.addCleanup(parche.stop)
+
+    # Escrita a mano: una lectura de la imagen de otro servicio cambia la lista.
+    COMPARADOR = '-c while [ "$#" -gt 1 '
+    USOS = (
+        ("postgres", "-c test -e /usr/local/"), ("postgres", "{{.Config.User}}"), ("caddy", "-c apk info -e curl >/"),
+        ("postgres", "{{json .Config.Env}}"),
+        ("api", COMPARADOR), ("api", "/var/lib/dpkg/status"),
+        ("caddy", COMPARADOR), ("caddy", "/lib/apk/db/installed"),
+        ("postgres", COMPARADOR), ("postgres", "/lib/apk/db/installed"),
+        ("redis", COMPARADOR), ("redis", "/lib/apk/db/installed"),
+        ("canario_escaneos-mailpit", COMPARADOR), ("canario_escaneos-mailpit", "/lib/apk/db/installed"),
+        ("redis", "{{.Config.User}}"), ("canario_escaneos-mailpit", "{{.Config.User}}"),
+        ("redis", "/etc/passwd"), ("canario_escaneos-mailpit", "/etc/passwd"),
+        # f): la configuración local, los tres controles, la de producción, el
+        # usuario de la api y los dos Caddy de la prueba de ALPN.
+        ("caddy", "adapt --config /etc/ca"), ("caddy", "adapt --config /c/Cadd"), ("caddy", "adapt --config /c/Cadd"),
+        ("caddy", "adapt --config /c/Cadd"), ("caddy", "adapt --config /etc/ca"), ("api", "{{.Config.User}}"),
+        ("caddy", ""), ("caddy", ""))
+
+    def recorrido(self, *argv):
+        """Las líneas de un recorrido que llega al final de h)."""
+        _, lineas = self.correr(*argv)
+        if any(x.startswith(("PARADA", "ERROR", "SIN CONCLUSION seccion")) for x in lineas) or \
+                "=== h) SBOM CycloneDX por imagen" not in lineas:
+            self.fail(f"SIN CONCLUSION: el recorrido no llega al final: {lineas}")
+        return lineas
+
+    def usadas(self, orden="run"):
+        """Las imágenes propias que nombran las órdenes de docker de ese tipo."""
+        propias = {n: n for n in self.docker.imagenes} | {f"canario_escaneos-{s}": f"canario_escaneos-{s}" for s in (
+            "api", "caddy", "postgres", "redis", "mailpit")}
+        propias |= {v["id"]: s for s, v in json.loads(self.json.read_bytes())["servicios"].items()
+                    if s in ("api", "caddy", "postgres", "redis")}
+        return {propias[a] for o in self.docker.ordenes if o[1] == orden for a in o if a in propias}
+
+    def usos(self):
+        """(imagen, qué se le pide) de cada inspect y cada run de una imagen
+        propia, en orden: las anotadas, por su servicio; las que construye la
+        batería, por su nombre. De la orden, solo el comienzo."""
+        servicio = {f"canario_escaneos-{s}": f"canario_escaneos-{s}"
+                    for s in ("api", "caddy", "postgres", "redis", "mailpit")}
+        servicio |= {v["id"]: s for s, v in json.loads(self.json.read_bytes())["servicios"].items()
+                     if s in ("api", "caddy", "postgres", "redis")}
+        usos = []
+        for o in self.docker.ordenes:
+            if o[1] == "run" or (o[1:3] == ["image", "inspect"] and o[4] != "{{.Id}}"):
+                for a in (x for x in o if x in servicio):
+                    usos.append((servicio[a], o[4] if o[1] == "image" else " ".join(o[o.index(a) + 1:])[:22]))
+        return usos
+
+    def escaneadas(self, formato):
+        return [o[o.index("--input") + 1] for o in self.docker.ordenes if "--input" in o and formato in o
+                and (formato == "cyclonedx" or "/vex/canario.openvex.json" in o)]
+
+    def test_solo_se_construye_mailpit_y_se_miran_las_anotadas(self):
+        lineas = self.recorrido("--imagenes", str(self.json))
+        self.assertEqual([o for o in self.docker.ordenes if "build" in o],
+                         [[*COMPOSE_ESCANEOS, "--profile", "desarrollo", "build", "mailpit"]])
+        self.assertEqual(self.usos(), list(self.USOS))
+        self.assertEqual([o[4] for o in self.docker.ordenes if o[1] == "save"],
+                         [*(f"canario_q13-{s}:{self.p[:12]}" for s in ("redis", "postgres", "api", "broker", "gestion",
+                                                                       "caddy")), "canario_escaneos-mailpit"])
+        self.assertEqual(self.escaneadas("json"), list(self.CINCO))
+        self.assertEqual(self.escaneadas("cyclonedx"), list(self.CINCO))
+        anotado = json.loads(self.json.read_bytes())["servicios"]
+        self.assertEqual([x for x in lineas if "la imagen que ha escaneado Trivy" in x],
+                         [f"PASA  e) {s}: la imagen que ha escaneado Trivy es la anotada en el JSON "
+                          f"({anotado[s]['digest']})" for s in ("api", "caddy", "postgres", "redis")])
+        self.assertIn("PASA  tras la limpieza, los seis nombres de imagen siguen con su .Id", lineas)
+
+    def test_sin_la_opcion_se_construyen_las_cinco(self):
+        lineas = self.recorrido()
+        self.assertEqual([o for o in self.docker.ordenes if "build" in o],
+                         [[*COMPOSE_ESCANEOS, "--profile", "desarrollo", "build", "redis", "postgres", "api", "caddy",
+                           "mailpit"]])
+        cinco = {f"canario_escaneos-{s}" for s in ("api", "caddy", "postgres", "redis", "mailpit")}
+        self.assertEqual((self.usadas(), self.usadas("save")), (cinco, cinco))
+        self.assertEqual(self.escaneadas("json"), list(self.CINCO))
+        self.assertEqual([x for x in lineas if "anotada en el JSON" in x or "siguen con su .Id" in x], [])
+
+    def test_un_tar_cambiado_despues_de_comprobarlo_es_falla(self):
+        self.recorrido("--imagenes", str(self.json))
+        otra = config_imagen((A,), ["otra"])
+        digest = "sha256:" + hashlib.sha256(json.dumps(otra).encode()).hexdigest()
+        for servicio in ("api", "caddy", "postgres", "redis"):
+            with self.subTest(servicio=servicio):
+                # Al construir mailpit, que es después de fijar_imagenes.
+                self.docker.al_construir = lambda servicio=servicio: escribir_tar(
+                    self.bat.TEMPORAL / "imagenes" / f"{servicio}.tar", otra)
+                lineas = self.recorrido("--imagenes", str(self.json))
+                self.assertEqual([x for x in lineas if x.startswith("FALLA") and "anotada en el JSON" in x],
+                                 [(f"FALLA e) {servicio}: la imagen que ha escaneado Trivy es la anotada en el JSON "
+                                   f"({digest})")])
+
+
+class CargaEnEscaneos(ConBateria):
+    """La carga cruzada: imagenes.py trae otras copias de los módulos, cada una
+    con su clase Parada, y un fallo suyo tiene que salir como PARADA."""
+
+    def test_una_sola_parada_y_una_sola_salida(self):
+        self.assertIs(self.img.Parada, self.bat.Parada)
+        self.assertIs(self.img.ESTRES.Parada, self.bat.Parada)
+        self.assertIs(self.img.p, self.bat.p)
+        # La de esta prueba es otra: si fueran la misma, no se probaría nada.
+        self.assertIsNot(IMG.Parada, self.bat.Parada)
+
+    def test_main_la_carga_de_verdad(self):
+        """Sin la carga compartida de la clase. El repo de esa copia es el de
+        verdad, así que tiene que verse que no es el temporal."""
+        self.bueno()
+        with mock.patch.object(self.bat, "cargar_imagenes", self.cargar):
+            self.parada_sin_escanear("--imagenes: hay que ejecutarla desde la raiz de su propio repositorio")
+
+    def test_una_parada_de_las_otras_copias(self):
+        self.bueno()
+        for modulo, nombre, clase in ((self.img.PRODUCCION, "git_bytes", self.img.PRODUCCION.Parada),
+                                      (self.img.ESTRES, "head_repo", self.img.ESTRES.Parada)):
+            with self.subTest(nombre=nombre), mock.patch.object(modulo, nombre, side_effect=clase("motivo ajeno")):
+                self.parada_sin_escanear("motivo ajeno")
+
+    def test_imagenes_que_no_se_puede_cargar(self):
+        self.bueno()
+        real = self.bat.importlib.util.spec_from_file_location
+        for fallo, motivo in ((SystemExit("PARADA: tests/x.py no existe o no es un fichero normal"),
+                               "tests/x.py no existe o no es un fichero normal"),
+                              (ImportError("x"), "no se puede cargar tests/estres/imagenes.py: ImportError: x")):
+            with self.subTest(motivo=motivo), mock.patch.object(self.bat, "cargar_imagenes", self.cargar), \
+                    mock.patch.object(self.bat.importlib.util, "spec_from_file_location", side_effect=fallo):
+                self.parada_sin_escanear(motivo)
+        self.assertIs(self.bat.importlib.util.spec_from_file_location, real)
+        with mock.patch.object(self.bat, "cargar_imagenes", self.cargar), \
+                mock.patch.object(self.bat, "__file__", str(self.repo / "tests" / "security" / "x.py")):
+            self.parada_sin_escanear("no se puede cargar tests/estres/imagenes.py: FileNotFoundError: "
+                                     + self.no_existe(self.repo / "tests" / "estres" / "imagenes.py"))
+            (self.repo / "tests" / "estres" / "imagenes.py").mkdir(parents=True)
+            self.parada_sin_escanear("tests/estres/imagenes.py no es un fichero normal")
+
+    @staticmethod
+    def no_existe(ruta):
+        """El texto del sistema operativo, que cambia con el idioma de Windows."""
+        try:
+            os.lstat(ruta)
+        except OSError as e:
+            return str(e)
+        raise RuntimeError("SIN CONCLUSION: la ruta existe")
 
 
 if __name__ == "__main__":
