@@ -8,6 +8,24 @@ local parada:
     python tests\\estres\\lanzar.py --l5 [--repeticiones N] [--conservar]
     python tests\\estres\\lanzar.py --l6 [--humo] [--conservar]
     python tests\\estres\\lanzar.py --d2 --t 0.0196 [--conservar]
+    python tests\\estres\\lanzar.py --l2|--pico|--l3b --t 0.0196 --imagenes <imagenes.json> --evidencia <carpeta>
+        [--brazo]
+
+--imagenes mide las seis imagenes que construyo tests/estres/imagenes.py, sin
+construir ninguna: antes de la pila comprueba el commit y los digests del JSON,
+en cada arranque de pila que los contenedores son de esas imagenes y, tras la
+limpieza, que siguen ahi. --brazo dice que son las del brazo de control (app/
+de e2bd349): va con el JSON de un brazo, y solo con el. Sin estas opciones no
+cambia nada.
+
+--evidencia va siempre con --imagenes: una carpeta que ya existe, fuera del
+repo y de cualquier otro repositorio de git, de %TEMP% y de OneDrive. Cada
+prueba deja en ella una carpeta con la
+copia de la salida, comprobada fichero a fichero, y verificacion_estres.txt.
+INCOMPLETA.txt esta desde justo antes de arrancar la pila hasta que todo
+coincide; mientras quede uno, la prueba siguiente da PARADA. Un fallo de copia
+es FALLA y cuenta en el resultado. NO_PUBLICAR.txt dice que el anti-fuga no dio
+PASA: la consola tampoco se publica hasta revisarla.
 
 --d2 (diagnostico D2, "donde espera el login") levanta la pila y la carga de
 una repeticion de L2 con tests/estres/diag_hilos.py como proceso de la API
@@ -85,15 +103,18 @@ import contextlib
 import csv
 import datetime
 import heapq
+import importlib.util
 import itertools
 import json
 import math
+import os
 import pathlib
 import re
 import secrets
 import shutil
 import signal
 import socket
+import stat
 import statistics
 import subprocess
 import sys
@@ -566,14 +587,17 @@ def sinc(texto):
     estado["sin_conclusion"] = True
 
 
-def terminar():
+def terminar(evidencia=None):
     if estado["falla"] or estado["sin_conclusion"]:
         resultado = "NO OK (hay FALLA o SIN CONCLUSION)"
     else:
         resultado = "OK"
     p("RESULTADO GLOBAL: " + resultado)
     SALIDA_TEXTO.write_text("\n".join(lineas_salida) + "\n", encoding="utf-8", newline="\n")
-    sys.exit(0 if resultado == "OK" else 1)
+    # Lo único que se hace después del resultado: el texto que se guarda tiene que
+    # llevarlo. Si falla, se ve y el código es 1 aunque el resultado sea OK.
+    guardada = evidencia is None or evidencia.cerrar()
+    sys.exit(0 if resultado == "OK" and guardada else 1)
 
 
 def terminar_con_parada():
@@ -1572,7 +1596,7 @@ def comprobar_limites_api(ident, linea=LINEA_LIMITES):
     pasa(reinicios == "0", f"la API recien arrancada tiene RestartCount 0 (vale {reinicios!r})")
 
 
-def argumentos_arranque(rep, servicios=("api", "caddy")):
+def argumentos_arranque(rep, servicios=("api", "caddy"), fijadas=False):
     """Argumentos de `docker compose` para levantar la pila de la repetición
     `rep`. Solo la repetición 1 construye. ¿Por qué? Con el almacén containerd
     de Docker Desktop, cada `up --build`, aunque salga entero de la caché,
@@ -1580,14 +1604,17 @@ def argumentos_arranque(rep, servicios=("api", "caddy")):
     list), y la imagen de la repetición anterior deja de estar donde la buscan
     el lector y el control (el 23/11: "No such image" al empezar la repetición
     2). Con --no-build las repeticiones 2 y siguientes reutilizan la imagen de
-    la 1, y siguen siendo independientes: down -v, BD y Redis nuevos."""
-    construccion = "--build" if rep == 1 else "--no-build"
+    la 1, y siguen siendo independientes: down -v, BD y Redis nuevos.
+
+    Con `fijadas` (--imagenes) tampoco construye la repetición 1: se mide lo que
+    ya se construyó y se anotó, nunca otra construcción."""
+    construccion = "--build" if rep == 1 and not fijadas else "--no-build"
     return ["up", "-d", construccion, "--wait", *servicios]
 
 
-def arrancar(servicios, cpus_canario, linea=LINEA_LIMITES, rep=1):
+def arrancar(servicios, cpus_canario, linea=LINEA_LIMITES, rep=1, fijadas=False):
     p(f"=== arranque de la pila ({', '.join(servicios)})")
-    argumentos = argumentos_arranque(rep, servicios)
+    argumentos = argumentos_arranque(rep, servicios, fijadas)
     r = dc(*argumentos, timeout=1800)
     p(f"{' '.join(argumentos)} -> codigo {r.rc}")
     if r.rc != 0:
@@ -2652,6 +2679,8 @@ def ids_servicios():
 
 
 PATRON_IMAGEN = re.compile(r"sha256:[0-9a-f]{64}")
+# Las que se comparan entre repeticiones. Con --imagenes son las cuatro de la
+# pila (SERVICIOS_PILA), que entonces tienen su .Id anotado.
 SERVICIOS_IMAGEN = ("api", "caddy")
 
 
@@ -2701,19 +2730,29 @@ def comprobar_imagenes(ej, rep):
     guardan como referencia (ej.imagenes) y ej.imagen, la de la API que usan el
     lector, el control, el cliente de control y la sonda de descartes, se fija
     una sola vez. En las siguientes se comparan con la referencia, ANTES de
-    lanzar ningún lector."""
-    actuales = {s: leer_imagen(ej.ids[s], f"{s} en la repeticion {rep}") for s in SERVICIOS_IMAGEN}
+    lanzar ningún lector. Con --imagenes se leen las cuatro de la pila y, en
+    todas las repeticiones, son las del JSON: que las cuatro sean iguales entre
+    sí no diría que son las que se construyeron."""
+    servicios = SERVICIOS_IMAGEN if ej.ids_fijados is None else SERVICIOS_PILA
+    actuales = {s: leer_imagen(ej.ids[s], f"{s} en la repeticion {rep}") for s in servicios}
+    if ej.ids_fijados is not None:
+        distintas = [f"{s} ({ej.ids_fijados[s]} frente a {actuales[s]!r})" for s in servicios
+                     if actuales[s] != ej.ids_fijados[s]]
+        if distintas:
+            raise Parada(f"repeticion {rep}: la imagen del contenedor no es la anotada en el JSON de imagenes: "
+                         f"{', '.join(distintas)}")
+        pasa(True, f"repeticion {rep}: {', '.join(servicios)} corren las imagenes anotadas en el JSON")
     if rep == 1:
-        for s in SERVICIOS_IMAGEN:
+        for s in servicios:
             # Con la propia lectura como referencia solo se valida el formato.
             comprobar_misma_imagen(actuales[s], actuales[s], s, rep)
         ej.imagenes = actuales
         ej.imagen = actuales["api"]
-        p(f"   repeticion 1: imagenes de referencia, api {actuales['api']} y caddy {actuales['caddy']}")
+        p(f"   repeticion 1: imagenes de referencia, api ({actuales['api']}) y caddy ({actuales['caddy']})")
         return
     if ej.imagenes is None:
         raise Parada(f"la repeticion {rep} empieza sin la imagen de referencia de la repeticion 1")
-    for s in SERVICIOS_IMAGEN:
+    for s in servicios:
         comprobar_misma_imagen(ej.imagenes[s], actuales[s], s, rep)
     pasa(True, f"repeticion {rep}: misma imagen que la repeticion 1 en api ({actuales['api']}) y caddy "
                f"({actuales['caddy']})")
@@ -2728,7 +2767,11 @@ def preparar_repeticion(ej, rep):
     ejecutar_repeticion_fases (L2, pico y la repetición 1 de L3 y L3b)."""
     if rep > 1:
         bajar_pila(ej)
-    arrancar(("api", "caddy"), ej.cpus_canario, ej.linea_limites, rep)
+    if rep == 1 and ej.evidencia is not None:
+        # Aquí y no en main: ejecutar_modo tiene sus propias precondiciones, y
+        # una PARADA suya no puede dejar una carpeta que haya que limpiar.
+        ej.evidencia.abrir()
+    arrancar(("api", "caddy"), ej.cpus_canario, ej.linea_limites, rep, fijadas=ej.ids_fijados is not None)
     ej.ids = ids_servicios()
     comprobar_imagenes(ej, rep)
     comprobar_postgres_args(ej)
@@ -2771,6 +2814,9 @@ class Ejecucion:
         self.ids = {}
         self.imagen = None  # .Image de la API (la misma en todas las repeticiones)
         self.imagenes = None  # {servicio: .Image} de la repetición 1, para compararlas
+        self.ids_fijados = None  # {servicio: .Id} del JSON con --imagenes; None sin la opción
+        self.evidencia = None  # Evidencia con --evidencia; None sin la opción
+        self.fuga_carpeta = None  # veredicto de escanear_salida; None si no llegó a terminar
         self.identificador = None
         self.reinicios = {}
         self.todos = []
@@ -6099,6 +6145,72 @@ def texto_senales(pseudo):
                      for n, s in pseudo.get("senales", {}).items() if s["total"])
 
 
+def aislar_informacion(dato, funcion, *args):
+    """Llama a una función que solo informa y devuelve lo que ella devuelva, o
+    None si falla. ¿Por qué un except Exception, que el resto del lanzador
+    evita? Estas líneas van después del veredicto de la repetición y no deciden
+    nada, pero una excepción suya subiría hasta main: la repetición ya medida se
+    perdería, las siguientes no se lanzarían y se gastaría un intento por un
+    dato informativo. El fallo no se calla: sale una línea con el dato que falta
+    y la clase de la excepción. El mensaje no se imprime, porque puede llevar
+    texto del log. Parada sigue subiendo (es una orden de parar, no un dato que
+    falta), y KeyboardInterrupt también: no es una Exception."""
+    try:
+        return funcion(*args)
+    except Parada:
+        raise
+    except Exception as e:  # noqa: BLE001 - un dato informativo no puede tirar la medida; queda visible
+        p(f"   {dato} (informacion): sin dato (error: {type(e).__name__})")
+        return None
+
+
+def publicar_causas_limitador(rep, salida_rep, fases, t0, log_api_completo):
+    """Causas de limitador_no_disponible por fase y en toda la repetición
+    (información: solo imprime, no decide nada). Para L2, L3b y pico.
+
+    El total se cuenta aparte, sobre el log entero y cada línea UNA vez: cada
+    fase se ensancha 1 s por lado, como en senales_escalon, así que una línea de
+    la frontera sale en dos fases y la suma de las fases daría de más. Las
+    líneas que no caen en ninguna fase (los controles previos, el reposo) se
+    dicen aparte, para que la diferencia con las fases tenga explicación.
+
+    Un log incompleto, ausente o sin ninguna línea (la API siempre escribe al
+    arrancar) da "sin dato", nunca un 0 que parecería una medida. Solo salen
+    recuentos y nombres del conjunto cerrado: un valor ajeno cuenta en
+    fuera_de_conjunto, pero su texto, que viene del log, no se imprime. Tampoco
+    se nombra el fichero del log: un nombre con "api" seguido de un valor es lo
+    que buscan los filtros de publicación."""
+    cabecera = f"   repeticion {rep}, causas del limitador"
+    if not log_api_completo:
+        p(f"{cabecera} (informacion): sin dato (log incompleto)")
+        return
+    leido = leer_log_api(salida_rep / "log_api.txt")
+    if leido is None or not leido["lineas"]:
+        # Un log con texto y ninguna marca no está vacío: se dice cuántas líneas trae.
+        motivo = ("log ausente" if leido is None else "log sin lineas" if not leido["sin_marca"]
+                  else f"sin lineas con marca de tiempo; {leido['sin_marca']} sin ella")
+        p(f"{cabecera} (informacion): sin dato ({motivo})")
+        return
+
+    def texto(lineas):
+        # Sin arranques de Redis: aquí solo se usan el total y las causas.
+        lim = resumir_limitador(lineas, [])
+        return f"n={lim['total']} " + " ".join(f"{causa}={n}" for causa, n in lim["causas"].items())
+
+    fuera = "sin dato"
+    if t0 is None:
+        p(f"{cabecera} por fase (informacion): sin dato (no hay reloj de fases)")
+    else:
+        ventanas = [(f["nombre"], t0 + f["desde_s"] - 1, t0 + f["hasta_s"] + 1) for f in fases]
+        for nombre, a, b in ventanas:
+            p(f"{cabecera} en {nombre} (informacion): {texto([x for x in leido['lineas'] if a <= x[0] <= b])}")
+        fuera = resumir_limitador([x for x in leido["lineas"] if not any(a <= x[0] <= b for _, a, b in ventanas)],
+                                  [])["total"]
+    p(f"{cabecera} en total (informacion; cada linea una vez, no es la suma de las fases): {texto(leido['lineas'])}; "
+      f"fuera de las fases {fuera}"
+      + (f"; {leido['sin_marca']} lineas del log sin marca de tiempo, sin contar" if leido["sin_marca"] else ""))
+
+
 # --- E/S con Docker ---------------------------------------------------------
 # Segundos de margen entre ahora y la frontera a la que se alinea la carga de
 # L3 y L3b: k6 tiene que arrancar y inicializar hasta 765 VUs antes de que
@@ -6689,6 +6801,78 @@ def lineas_sonda_login_b(res, filas):
     return salida
 
 
+# Goodput de la sonda del login de B: un 401 cuenta si tardó 1500 ms o menos, el
+# SLO del login (SLO_RUTAS_MS). Es un literal propio, en segundos como el inicio y
+# el fin de la sonda. Es la misma cifra, pero no la misma medida: la sonda abre
+# una conexión por petición y toma el inicio antes de abrirla, así que su tiempo
+# incluye la conexión y el TLS; el SLO se compara con http_req_duration de k6
+# (leer_csv_fases), que no incluye el tiempo de conexión (ventana_de_peticion).
+GOODPUT_SONDA_B_S = 1.5
+
+
+def goodput_sonda_b(salida_rep, t0, fases, fin_vm_k6):
+    """Goodput de la sonda del login de B en la INUNDACION: cuántas respuestas
+    son un 401 con fin menos inicio de 1500 ms o menos. Información: no entra en
+    ningún veredicto ni en la validez.
+
+    Lee los mismos ficheros y aplica la misma regla que la fracción admitida
+    (resumir_sonda_login_b): si la sonda no concluye, None, nunca un 0. Una
+    omitida y una abandonada no tienen respuesta y no cuentan; se devuelven
+    aparte: las omitidas son de la INUNDACION (cada una lleva su hora) y las
+    abandonadas, de toda la repetición (el cierre solo trae el total). Un fin
+    anterior al inicio (un salto del reloj de la VM) no es una duración: ese 401
+    no cuenta y se dice en fin_antes. n incluye las de estado 0, que no
+    tuvieron respuesta HTTP (n0)."""
+    lineas, estado_sonda, motivo = leer_sonda_login_b(salida_rep)
+    if motivo is not None:
+        return None
+    res = resumir_sonda_login_b(lineas, estado_sonda, t0, fases, fin_vm_k6)
+    if res["motivo"] is not None:
+        return None
+    duraciones = [r["fin"] - r["inicio"] for r in res["respuestas"]
+                  if r["estado"] == 401 and fase_de_instante(r["inicio"], t0, fases) == "carga"]
+    return {"n": res["inundacion"]["n"], "n0": res["inundacion"]["n0"], "n401": res["inundacion"]["n401"],
+            "a_tiempo": sum(1 for d in duraciones if 0 <= d <= GOODPUT_SONDA_B_S),
+            "fin_antes": sum(1 for d in duraciones if d < 0),
+            "omitidas": res["omitidas_por_fase"]["carga"], "abandonadas": res["abandonadas"]}
+
+
+def publicar_goodput_sonda_b(titulo, goodput):
+    """La línea del goodput de una repetición o de la suma (información: solo
+    imprime). No repite el motivo de la sonda: puede llevar texto de su
+    registro y ya sale en su propia línea."""
+    cabecera = f"   {titulo}, goodput de la sonda del login de B en la INUNDACION (informacion)"
+    if goodput is None:
+        p(f"{cabecera}: sin dato (la sonda no concluye o no hay medida)")
+        return
+    p(f"{cabecera}: {goodput['a_tiempo']} de {goodput['n']} respuestas son 401 en 1500 ms o menos (401 en total "
+      f"{goodput['n401']}, {goodput['fin_antes']} de ellos sin contar por tener el fin anterior al inicio; con estado 0, "
+      f"sin respuesta HTTP, {goodput['n0']}); aparte: omitidas en la INUNDACION {goodput['omitidas']}, abandonadas al "
+      f"cerrar la sonda (toda la repeticion) {goodput['abandonadas']}")
+
+
+def sumar_goodput_sonda_b(repeticiones):
+    """La suma de las repeticiones con dato, o None si no lo tiene ninguna."""
+    con_dato = [g for g in repeticiones if g is not None]
+    return {c: sum(g[c] for g in con_dato) for c in con_dato[0]} if con_dato else None
+
+
+def informar_goodput_repeticion(rep, salida_rep, filas, t0, fases, fin_vm_k6):
+    """Calcula y publica el goodput de una repetición, y lo devuelve para la
+    suma. En una sola función para que aislar_informacion cubra las dos cosas:
+    si falla cualquiera, None, y la suma no cuenta un dato que no se publicó."""
+    # Sin peticiones de k6 no hubo inundación: un goodput alto no diría nada.
+    goodput = goodput_sonda_b(salida_rep, t0, fases, fin_vm_k6) if t0 is not None and filas else None
+    publicar_goodput_sonda_b(f"repeticion {rep}", goodput)
+    return goodput
+
+
+def informar_goodput_suma(goodputs, total):
+    """La suma de las repeticiones y cuántas la dan, de `total`."""
+    publicar_goodput_sonda_b(f"suma de {sum(1 for g in goodputs if g is not None)} de {total} repeticiones",
+                             sumar_goodput_sonda_b(goodputs))
+
+
 def esperar_ventana(periodo_s, minimo_s):
     """Si quedan menos de minimo_s segundos para que acabe la ventana actual
     (de periodo_s, alineada con el reloj UTC), espera a la siguiente. Reloj de
@@ -7226,6 +7410,19 @@ def analizar_repeticion_fases(ej, modo, rep, salida_rep, salida_k6, k6, fases, f
             partes[nombre]["detalle"]["cpu_api_m1"] = cpu_m1
             partes[nombre]["detalle"]["huecos_m1"] = huecos_m1
             p(linea_m1_repeticion(rep, nombre, veredictos[nombre], partes[nombre]["detalle"]))
+    # Información por repetición (I13): va después de los veredictos, no los toca
+    # y, si falla, no se lleva la repetición (aislar_informacion).
+    if modo in ("l2", "l3b", "pico"):
+        aislar_informacion(f"repeticion {rep}, causas del limitador", publicar_causas_limitador, rep, salida_rep, fases,
+                           t0, log_api_completo)
+    if modo == "pico":
+        aislar_informacion(f"repeticion {rep}, tasa de errores en el PICO", publicar_tasas_pico, rep, filas, datos, t0,
+                           fases)
+    # En D2 la sonda del login de B no se lanza: ahí no hay goodput que publicar.
+    if usa_sonda_login_b(modo, ej.d2):
+        partes["l2"]["detalle"]["goodput_sonda_b"] = aislar_informacion(
+            f"repeticion {rep}, goodput de la sonda del login de B", informar_goodput_repeticion, rep, salida_rep, filas,
+            t0, fases, k6["fin_vm"])
     # t_ini (el valor final, tras la espera de medianoche) y fin_reposo_vm: el
     # tramo en que el lanzador toca la pila, para la franja de L7 (P-L7).
     return {"modo": modo, "repeticion": rep, "muertes": vig["muertes"], "reinicios": vig["reinicios"], "comun": comun,
@@ -7313,6 +7510,35 @@ def descartes_de_rutas(descartes_csv, t0):
 def descartes_en_tramo(descartes, desde_s, hasta_s):
     """Cuantos descartes (segundos relativos) caen en [desde_s, hasta_s)."""
     return sum(1 for d in descartes if desde_s <= d < hasta_s)
+
+
+def publicar_tasas_pico(rep, filas, datos, t0, fases):
+    """Tasa de errores de cada víctima en el PICO y si llega al 1 %, incluido
+    (información: solo imprime; el veredicto del pico no la mira). Los errores
+    son los de la línea PICO (resumen_filas: estado distinto del esperado). Los
+    descartes de k6 van aparte: son peticiones que no salieron, no están en n.
+
+    La decisión se toma con enteros (errores * 100 >= n) y el porcentaje se
+    trunca en vez de redondearse: 3 de 301 es un 0,9967 %, no llega, y
+    redondeado saldría "1,00 %" al lado de un "no llega"."""
+    cabecera = f"   repeticion {rep}, tasa de errores en el PICO"
+    if t0 is None or not filas:
+        p(f"{cabecera} (informacion): sin dato (sin reloj de fases o sin peticiones de k6)")
+        return
+    carga = fase_por_nombre(fases, "carga")
+    descartes = descartes_de_rutas(datos["descartes"], t0)
+    for ruta in SLO_VICTIMAS_MS:
+        r = resumen_filas([f for f in filas if f["nombre"] == ruta and f["fase"] == "carga"], ESTADO_RUTAS[ruta])
+        n, errores = r["peticiones"], r["errores"]
+        if n:
+            centesimas = errores * 10000 // n
+            tasa = (f"{errores}/{n} = {centesimas // 100},{centesimas % 100:02d} % (truncado), "
+                    f"{'llega' if errores * 100 >= n else 'no llega'} al 1 %")
+        else:
+            # Sin peticiones no hay tasa: ni 0 % ni una división por cero.
+            tasa = "sin dato (n=0)"
+        p(f"{cabecera}, {ruta} (informacion): {tasa}; descartes de k6 aparte: "
+          f"{descartes_en_tramo(descartes[ruta], carga['desde_s'], carga['hasta_s'])}")
 
 
 def analizar_pico(filas, datos, t0, fases, insuficientes, reinicios=0):
@@ -7676,6 +7902,11 @@ def agregar_fases(modo, repeticiones, tamano_pedido, fallos_globales=(), control
                   + (f" = {texto_coma(n401 / n, 2)}" if n else "")
                   + f" frente a c/lambda = {texto_coma(C_LOGIN_HASH / TASA_INUNDACION_CONGELADA, 2)}; con 24 "
                   "respuestas por repeticion el error binomial es de unos 10 puntos y con 72, de unos 6")
+            goodputs = [d["goodput_sonda_b"] for d in detalles if "goodput_sonda_b" in d]
+            if goodputs:
+                # Información (I13): el goodput sumado, con cuántas repeticiones lo dan.
+                aislar_informacion("suma de las repeticiones, goodput de la sonda del login de B", informar_goodput_suma,
+                                   goodputs, len(repeticiones))
         if nombre in ("l2", "l3b-b", "l7"):
             if detalles and all("victimas" in d for d in detalles):
                 medianas = victimas_medianas([d["victimas"] for d in detalles])
@@ -8343,17 +8574,20 @@ def escanear_texto_final(ej):
     veredictos) tambien se escanea. El control positivo va DENTRO del texto real
     que se escanea (no en una cadena aparte): se anade un centinela al final de
     ese mismo texto, se exige encontrarlo y despues se descuenta de los
-    hallazgos. Si el escaner no lo encuentra, SIN CONCLUSION."""
+    hallazgos. Si el escaner no lo encuentra, SIN CONCLUSION. Devuelve el
+    veredicto, el que decide NO_PUBLICAR.txt."""
     control = "Centinela ó " + secrets.token_hex(6)
     texto = "\n".join(lineas_salida) + "\n" + control
     hallazgos = buscar_en_bytes(texto.encode("utf-8"), {**ej.literales, **ids_a_escanear(ej), "centinela": control},
                                 [("codigo", PATRON_CODIGO)])
     if "centinela" not in hallazgos:
         sinc("anti-fuga del texto de la salida: el escaner de texto no encuentra su centinela")
-        return
+        return "SIN CONCLUSION"
     hallazgos = [h for h in hallazgos if h != "centinela"]
     if hallazgos:
         sinc(f"anti-fuga: valores sembrados en el texto de la salida: {hallazgos}")
+        return "SIN CONCLUSION"
+    return "PASA"
 
 
 def comprobar_origen_produccion():
@@ -8604,12 +8838,15 @@ def emitir_d2(ej, hecha, globales):
     return r
 
 
-def ejecutar_modo(modo, t, datos, salida, cpus_canario, cpus_k6, repeticiones, humo=False, d2=False):
+def ejecutar_modo(modo, t, datos, salida, cpus_canario, cpus_k6, repeticiones, humo=False, d2=False,
+                  ids_fijados=None, evidencia=None):
     """--l2, --pico, --l3, --l3b, --l5, --l6 o --l7: comprobaciones, controles en
     sándwich, las repeticiones, el escáner anti-fuga, el veredicto agregado y su
     emisión. L5 y L6 no usan t (no derivan ninguna tasa de ella). d2: la
     repetición única de L2 con el proceso de diagnóstico de D2 en la API; en
-    lugar del veredicto de L2 se emite el de D2."""
+    lugar del veredicto de L2 se emite el de D2. ids_fijados: con --imagenes,
+    el .Id anotado de cada servicio, el que tiene que tener su contenedor.
+    evidencia: la Evidencia de --evidencia, que se abre al arrancar la pila."""
     if d2:
         motivo = motivo_modo_d2(modo, repeticiones)
         if motivo is not None:
@@ -8656,6 +8893,7 @@ def ejecutar_modo(modo, t, datos, salida, cpus_canario, cpus_k6, repeticiones, h
     ej.modo, ej.tasas, ej.plan_ips = modo, tasas, plan
     # PY-6: la sonda del login de B lo lee (usa_sonda_login_b); D2 no la lanza.
     ej.d2 = d2
+    ej.ids_fijados, ej.evidencia = ids_fijados, evidencia
     ej.literales = literales_siembra()
     ej.contrasena, ej.texto_humo = ej.literales["contrasena"], ej.literales["texto_humo"]
     ej.id_a = ej.id_b = None
@@ -8703,6 +8941,7 @@ def ejecutar_modo(modo, t, datos, salida, cpus_canario, cpus_k6, repeticiones, h
             sinc(t_fuga)
             globales.append(fallo(t_fuga))
         else:
+            ej.fuga_carpeta = v_fuga
             p(f"   anti-fuga: {v_fuga}: {t_fuga}")
             if v_fuga != "PASA":
                 globales.append(fallo("anti-fuga: " + t_fuga))
@@ -8741,6 +8980,7 @@ def ejecutar_modo(modo, t, datos, salida, cpus_canario, cpus_k6, repeticiones, h
         if not ej.escaneado:
             try:
                 v_fuga, t_fuga = escanear_salida(ej)
+                ej.fuga_carpeta = v_fuga
                 emitir(v_fuga, f"anti-fuga (ejecucion abortada): {t_fuga}")
             except Exception as e:  # noqa: BLE001 - igual que arriba
                 sinc(f"anti-fuga no completado: {type(e).__name__}: {e}")
@@ -8841,6 +9081,383 @@ def comparar_head(arranque, final):
     return "FALLA", f"el commit cambia durante la prueba: {arranque} -> {final}"
 
 
+# --- --imagenes y --brazo: medir lo ya construido (I13, §2.2 y §4.3) ---------
+class ImagenesFijadas:
+    """Lo leído de --imagenes: el módulo imagenes.py ya cargado, el contenido
+    comprobado del JSON y el SHA-256 de su fichero."""
+
+    def __init__(self, img, datos, resumen):
+        self.img, self.datos, self.resumen = img, datos, resumen
+
+    def de_cada_servicio(self, clave):
+        """{servicio: nombre, digest o id}, en el orden de imagenes.py."""
+        return {s: self.datos["servicios"][s][clave] for s in self.img.SERVICIOS}
+
+
+def cargar_imagenes():
+    """tests/estres/imagenes.py, cargado por su ruta (fichero normal, como hace
+    él con los suyos) y enlazado a ESTE lanzador.
+
+    imagenes.py carga su propia copia de lanzar.py, con otra clase Parada: una
+    PARADA suya no la recogería ningún except de aquí y saldría como un error
+    inesperado (F7). Por eso se le cambia la copia por este módulo, que es la
+    única definición de Parada, de ejecutar y de RAIZ en todo el proceso. Vale
+    porque sus funciones buscan esos nombres al llamarlas, no al cargarse. También
+    p: la identidad de lo medido tiene que quedar en verificacion_estres.txt.
+
+    Solo se llama con --imagenes: sin la opción no se carga nada."""
+    ruta = DIR_ESTRES / "imagenes.py"
+    try:
+        if not stat.S_ISREG(os.lstat(ruta).st_mode):
+            raise Parada("tests/estres/imagenes.py no es un fichero normal")
+        espec = importlib.util.spec_from_file_location("canario_estres_imagenes", ruta)
+        img = importlib.util.module_from_spec(espec)
+        espec.loader.exec_module(img)
+    except Parada:
+        raise
+    except SystemExit as e:
+        # Lo que da imagenes.py si no puede cargar los ficheros que usa.
+        raise Parada(str(e).removeprefix("PARADA: ")) from None
+    except Exception as e:  # noqa: BLE001 - cualquier fallo al cargarlo es PARADA, con su causa
+        raise Parada(f"no se puede cargar tests/estres/imagenes.py: {type(e).__name__}: {e}") from None
+    img.ESTRES, img.Parada, img.p = sys.modules[__name__], Parada, p
+    return img
+
+
+def motivo_opciones_imagenes(argumentos):
+    """Motivo de PARADA de --imagenes, --brazo y --evidencia con el resto de
+    opciones, o None. Pura. Solo los tres modos que mide la puerta: en los
+    demás, --imagenes parecería fijar algo que nadie ha revisado. --imagenes y
+    --evidencia van siempre juntas: una medida de la puerta no se queda solo en
+    %TEMP%, y sin --imagenes no hay medida de la puerta que guardar."""
+    if argumentos.brazo and argumentos.imagenes is None:
+        return "--brazo solo vale con --imagenes"
+    if argumentos.imagenes is not None and not (argumentos.l2 or argumentos.l3b or argumentos.pico):
+        return "--imagenes solo vale con --l2, --l3b y --pico"
+    if argumentos.evidencia is not None and argumentos.imagenes is None:
+        return "--evidencia solo vale con --imagenes"
+    if argumentos.imagenes is not None and argumentos.evidencia is None:
+        return "--imagenes exige --evidencia"
+    return None
+
+
+def comprobar_commit_brazo(img, commit_base, head):
+    """Que HEAD mide el brazo (§2.2): el app/ de e2bd349 y, fuera de docs/, nada
+    más distinto del commit del candidato (el del JSON base). Con ese commit y no
+    con HEAD^: tras un merge de la congelación, HEAD^ es otro."""
+    arbol = img.git("rev-parse", f"{head}:app").strip()
+    if arbol != img.ARBOL_APP_BRAZO:
+        raise Parada(f"brazo: HEAD:app es {arbol} y no el de e2bd349 ({img.ARBOL_APP_BRAZO})")
+    img.comprobar_antepasado(commit_base, head)
+    if img.git("rev-parse", f"{head}:tests").strip() != img.git("rev-parse", f"{commit_base}:tests").strip():
+        raise Parada("brazo: HEAD:tests no es el del commit del candidato: se mediria con otro lanzador")
+    cambiadas = [ruta for ruta in img.rutas_cambiadas(commit_base, head) if not ruta.startswith("docs/")]
+    if cambiadas != list(img.FICHEROS_BRAZO):
+        raise Parada("brazo: entre el commit del candidato y HEAD, sin docs/, no cambian exactamente los cuatro "
+                     f"ficheros de app/: {cambiadas[:10]}")
+
+
+def leer_imagenes_fijadas(ruta, brazo, head):
+    """El JSON de --imagenes con todo lo que se comprueba sin Docker: que se lee,
+    que es de un brazo si y solo si se pidió --brazo, y que HEAD mide lo que se
+    construyó. Devuelve ImagenesFijadas, o PARADA."""
+    img = cargar_imagenes()
+    datos, resumen = img.leer_json(ruta)
+    if datos["brazo"] and not brazo:
+        raise Parada("el JSON de imagenes es el de un brazo y falta --brazo")
+    if brazo and not datos["brazo"]:
+        raise Parada("--brazo con el JSON del candidato: tiene que ser el del brazo")
+    img.comprobar_commit_json(datos["commit"], head)
+    if brazo:
+        comprobar_commit_brazo(img, datos["commit_base"], head)
+        pasa(True, "brazo: app/ de e2bd349 y nada mas distinto del commit del candidato, salvo docs/")
+    pasa(True, "el commit de las imagenes es HEAD o un antepasado con solo docs/ de diferencia")
+    return ImagenesFijadas(img, datos, resumen)
+
+
+def nombres_sin_su_id(fijadas):
+    """Los motivos de los nombres de imagen que faltan o cuyo .Id no es el
+    anotado en el JSON; vacía si los seis están bien. Todos, y no solo el
+    primero: así se arreglan de una vez."""
+    motivos = []
+    for servicio, nombre in fijadas.de_cada_servicio("nombre").items():
+        try:
+            actual = fijadas.img.id_imagen(nombre)
+        except Parada as e:
+            motivos.append(str(e))
+            continue
+        if actual != fijadas.datos["servicios"][servicio]["id"]:
+            motivos.append(f"{nombre} ya no tiene su .Id")
+    return motivos
+
+
+def comprobar_digests_fijados(fijadas):
+    """Exporta las seis imágenes por su nombre y compara el digest de
+    configuración de cada una con el del JSON: un nombre se puede mover a otra
+    imagen y su .Id depende del almacén de Docker. Después, el .Id de los seis:
+    el mismo digest puede tener otro .Id, y sin mirarlo aquí la PARADA llegaría
+    con la pila ya arrancada, que gasta un intento (F5). Imprime los seis digests
+    y el SHA-256 del JSON, que tienen que ser los de la congelación (F1)."""
+    img, leidos = fijadas.img, {}
+    with img.fallos_como_parada("carpeta temporal de docker save"), \
+            tempfile.TemporaryDirectory(prefix="canario_estres_imagenes_") as carpeta:
+        for servicio, nombre in fijadas.de_cada_servicio("nombre").items():
+            tar = pathlib.Path(carpeta) / f"{servicio}.tar"
+            img.orden(["docker", "save", "-o", str(tar), nombre], f"docker save de {nombre}", img.PLAZO_SAVE_S)
+            leidos[servicio] = img.digest_de_tar(tar)
+            # De uno en uno: los seis a la vez ocuparían seis veces el disco.
+            tar.unlink()
+    motivo = img.motivo_digests(fijadas.de_cada_servicio("digest"), leidos)
+    if motivo is not None:
+        raise Parada(motivo)
+    motivos = nombres_sin_su_id(fijadas)
+    if motivos:
+        raise Parada(f"antes de la pila, hay nombres de imagen sin su .Id anotado: {motivos}")
+    pasa(True, "las seis imagenes tienen el digest de configuracion y el .Id anotados en el JSON")
+    img.imprimir_identidad(fijadas.datos, fijadas.resumen)
+
+
+def yaml_imagenes(nombres):
+    """Override de compose de --imagenes, con el patrón de
+    compose.produccion.yaml: build anulado, el nombre ya construido y sin
+    buscarlo en ningún registro. Si falta una imagen, compose falla y se ve, en
+    vez de construirla o de bajar otra. Pura."""
+    lineas = ["services:"]
+    for servicio, nombre in nombres.items():
+        lineas += [f"  {servicio}:", "    build: !reset null", f"    image: {nombre}", "    pull_policy: never"]
+    return "\n".join(lineas) + "\n"
+
+
+def preparar_override_imagenes(temporal, nombres):
+    """Los seis servicios, también broker y gestion: gestion se construía sin
+    decirlo en el primer alta de empresa (dc run).
+
+    Límite declarado: gestion se resuelve por su nombre en cada dc run y su
+    contenedor no se mira. El nombre se comprueba antes de la pila y al
+    terminar: si se moviera y se devolviera entre medias, no se vería. Solo da
+    de alta la empresa de prueba; no sirve carga."""
+    fichero = temporal / "imagenes_fijadas.yml"
+    fichero.write_text(yaml_imagenes(nombres), encoding="utf-8", newline="\n")
+    BASE.extend(["-f", str(fichero)])
+
+
+def comprobar_nombres_al_final(fijadas, conservar):
+    """FALLA si alguno de los seis nombres falta o se ha movido: durante la
+    prueba (también con --conservar, que no limpia) o por down --rmi local. La
+    prueba siguiente y D8 los necesitan. Una imagen perdida no lanza, es FALLA:
+    corre en el finally de main, y la excepción taparía lo que queda de él."""
+    motivos = nombres_sin_su_id(fijadas)
+    momento = "al terminar, sin limpieza (--conservar)" if conservar else "tras la limpieza"
+    pasa(not motivos, f"{momento}, los seis nombres de imagen siguen con su .Id {motivos or ''}".strip())
+
+
+# --- --evidencia: la salida, copiada fuera de %TEMP% (I13, §5) ---------------
+# %TEMP% se borra solo: el 04/12/2026 se perdieron así las carpetas de salida, y
+# con ellas la posibilidad de auditar las medidas.
+INCOMPLETA = "INCOMPLETA.txt"
+NO_PUBLICAR = "NO_PUBLICAR.txt"
+SUMAS = "SHA256SUMS.txt"
+# Los que se publican por su SHA-256: con él, una copia hecha a mano se puede
+# comprobar contra la consola.
+FICHEROS_CON_SHA256 = ("log_api.txt", "k6.csv", "resultados.json")
+# De esos, los que deja cada repetición; el otro es uno por prueba.
+FICHEROS_POR_REPETICION = ("log_api.txt", "k6.csv")
+
+
+def comprobar_evidencia(img, directorio):
+    """La carpeta de --evidencia, resuelta, o PARADA. Antes de tocar Docker. Se
+    exige que exista: con una ruta mal escrita, creada al vuelo, no se vería la
+    evidencia sin completar que hay en la buena."""
+    with img.fallos_como_parada("--evidencia"):
+        motivo = img.motivo_zona(directorio, img.zonas_prohibidas())
+        if motivo is not None:
+            raise Parada(f"--evidencia: {motivo}")
+        real = directorio.resolve()
+        if not real.is_dir():
+            raise Parada(f"--evidencia: {directorio} no existe o no es una carpeta")
+        # El repo es público: en otro clon, un git add subiría la evidencia. .git
+        # es una carpeta en un clon y un fichero en un worktree.
+        for carpeta in (real, *real.parents):
+            if (carpeta / ".git").exists():
+                raise Parada(f"--evidencia: {directorio} esta dentro de un repositorio de git ({carpeta})")
+        # listdir y no exists(): una carpeta que no se puede leer es PARADA, no
+        # "no hay ninguna pendiente".
+        carpetas = [real, *sorted(x for x in real.iterdir() if x.is_dir())]
+        pendientes = [str(x) for x in carpetas if INCOMPLETA in os.listdir(x)]
+    if pendientes:
+        raise Parada(f"--evidencia: hay evidencia sin completar ({INCOMPLETA}), se resuelve a mano antes de seguir: "
+                     f"{pendientes}")
+    return real
+
+
+def sumas_de(img, raiz):
+    """{ruta relativa con /: SHA-256} de todos los ficheros de raiz, o PARADA si
+    algo no se puede leer o no es un fichero normal ni una carpeta: un enlace
+    copiaría lo que haya en otro sitio. Una junction de Windows es para lstat una
+    carpeta más: se mira aparte."""
+    def relanzar(error):
+        # os.walk calla los errores: faltaría una carpeta entera sin decirlo.
+        raise error
+
+    sumas = {}
+    with img.fallos_como_parada(f"leer la carpeta {raiz}"):
+        for carpeta, subcarpetas, ficheros in os.walk(raiz, onerror=relanzar):
+            for nombre in sorted(subcarpetas + ficheros):
+                ruta = pathlib.Path(carpeta) / nombre
+                modo = os.lstat(ruta).st_mode
+                if stat.S_ISREG(modo):
+                    sumas[ruta.relative_to(raiz).as_posix()] = img.sha256_fichero(ruta)
+                elif not stat.S_ISDIR(modo) or os.path.isjunction(ruta):
+                    raise Parada(f"{ruta} no es un fichero normal ni una carpeta")
+    return sumas
+
+
+class Evidencia:
+    """La copia de la carpeta de salida de una prueba. Nunca escribe ni borra en
+    el origen ni en la evidencia de otra prueba: su carpeta es siempre nueva y,
+    si algo falla, se queda como esté, con INCOMPLETA.txt."""
+
+    def __init__(self, img, directorio, salida):
+        self.img, self.salida = img, salida
+        self.carpeta = directorio / salida.name
+        self.abierta = False
+        self.copiada = False
+
+    def abrir(self):
+        """Crea la carpeta con INCOMPLETA.txt, justo antes de arrancar la pila.
+        Si no se puede, PARADA sin dejar nada: aún no hay nada que guardar. Con un
+        Ctrl+C, lo mismo, y sigue su camino."""
+        try:
+            with self.img.fallos_como_parada("crear la carpeta de evidencia"):
+                # Sin exist_ok: si ya existe es de otra prueba, y no se toca.
+                self.carpeta.mkdir()
+            self.abierta = True
+            self.img.escribir_nuevo(self.carpeta / INCOMPLETA, (
+                f"Evidencia sin completar. El origen es {self.salida}\n"
+                "La prueba siguiente da PARADA mientras exista este fichero. Se copia a mano lo que falte y se "
+                "comprueba con los SHA-256 de la consola. Si la consola no los tiene, se comparan origen y copia, y se "
+                "anota que no hay SHA-256 publicado. Si la consola no llega a RESULTADO GLOBAL, ni esta carpeta ni la "
+                "consola se publican hasta revisarlas.\n"))
+        except BaseException:
+            # Solo si la carpeta la creó esta prueba: abierta lo dice.
+            if self.abierta:
+                self.abierta = False
+                with contextlib.suppress(OSError):
+                    (self.carpeta / INCOMPLETA).unlink(missing_ok=True)
+                    self.carpeta.rmdir()
+            raise
+
+    def intentar(self, paso):
+        """Ejecuta un paso y devuelve su motivo de fallo, o None. No deja salir
+        nada, tampoco un Ctrl+C: se llama desde el finally de main y después del
+        resultado, donde una excepción taparía lo que queda."""
+        try:
+            paso()
+        except KeyboardInterrupt:
+            return "interrumpido con Ctrl+C"
+        except Parada as e:
+            return str(e)
+        except Exception as e:  # noqa: BLE001 - cualquier otro fallo también cuenta y se ve
+            return f"error inesperado: {type(e).__name__}: {e}"
+        return None
+
+    def guardar(self, publicable):
+        """Antes de RESULTADO GLOBAL: la copia comprobada y, si el anti-fuga no
+        dio PASA, NO_PUBLICAR.txt, también cuando la copia falla. Cada fallo es
+        FALLA y cuenta en el resultado."""
+        if not self.abierta:
+            p("   evidencia: la pila no llego a arrancar, no hay nada que guardar")
+            return
+        pasos = [self.copiar_salida]
+        if not publicable:
+            pasos.append(self.marcar_no_publicar)
+        motivos = [motivo for motivo in map(self.intentar, pasos) if motivo is not None]
+        for motivo in motivos:
+            pasa(False, f"evidencia: {motivo}")
+        self.copiada = not motivos
+        # isfile no lanza: aquí una excepción taparía RESULTADO GLOBAL.
+        if motivos and os.path.isfile(self.carpeta / INCOMPLETA):
+            p(f"   {INCOMPLETA} se queda en {self.carpeta}; el origen sigue en {self.salida}")
+        elif motivos:
+            p(f"   {INCOMPLETA} no esta en {self.carpeta}: la prueba siguiente no quedara bloqueada por ella; el "
+              f"origen sigue en {self.salida}")
+
+    def comprobar_abierta(self):
+        # Si alguien la borró o la cerró a mitad de prueba, copytree crearía otra
+        # sin INCOMPLETA.txt y un corte a medias parecería una copia buena.
+        if not (self.carpeta / INCOMPLETA).is_file():
+            raise Parada(f"falta {INCOMPLETA} en {self.carpeta}: alguien ha tocado la carpeta durante la prueba")
+
+    def copiar_salida(self):
+        self.comprobar_abierta()
+        origen = sumas_de(self.img, self.salida)
+        if not origen:
+            raise Parada(f"la carpeta de salida {self.salida} esta vacia")
+        with self.img.fallos_como_parada("leer la carpeta de salida"):
+            repeticiones = sorted(x.name for x in self.salida.iterdir() if re.fullmatch(r"rep\d+", x.name))
+        # Antes de copiar: si la copia se corta, ya se sabe qué tiene que dar.
+        p("=== evidencia: SHA-256 de origen")
+        for nombre in FICHEROS_CON_SHA256:
+            rutas = [ruta for ruta in origen if ruta.rsplit("/", 1)[-1] == nombre]
+            if nombre in FICHEROS_POR_REPETICION and repeticiones:
+                faltan = [rep for rep in repeticiones if not any(ruta.startswith(f"{rep}/") for ruta in rutas)]
+            else:
+                faltan = [] if rutas else ["la salida"]
+            for lugar in faltan:
+                p(f"   {nombre}: no hay ninguno en {lugar}")
+            for ruta in rutas:
+                # Entre paréntesis, como en imprimir_identidad: "api" seguido de
+                # dos puntos y un hash es un falso positivo de gitleaks.
+                p(f"   {ruta} ({origen[ruta]})")
+        with self.img.fallos_como_parada("copiar la carpeta de salida"):
+            shutil.copytree(self.salida, self.carpeta / "salida")
+        destino = sumas_de(self.img, self.carpeta / "salida")
+        distintos = sorted(ruta for ruta in origen.keys() | destino.keys() if origen.get(ruta) != destino.get(ruta))
+        if distintos:
+            raise Parada(f"la copia no es igual que el origen en {distintos[:10]}")
+        self.img.escribir_nuevo(self.carpeta / SUMAS,
+                                "".join(f"{suma}  salida/{ruta}\n" for ruta, suma in sorted(destino.items())))
+        # Con el SHA-256 de la lista, la consola fija todos los ficheros copiados.
+        pasa(True, f"evidencia: {len(destino)} ficheros copiados y comprobados en {self.carpeta}; "
+                   f"{SUMAS} ({self.img.sha256_fichero(self.carpeta / SUMAS)})")
+
+    def marcar_no_publicar(self):
+        # El aviso, siempre: también si alguien ha borrado INCOMPLETA.txt o la
+        # carpeta entera, que ya es FALLA en copiar_salida.
+        p(f"   evidencia: {NO_PUBLICAR}: el anti-fuga no da PASA; la consola tampoco se publica hasta revisarla")
+        if not self.carpeta.is_dir():
+            return
+        self.img.escribir_nuevo(self.carpeta / NO_PUBLICAR, (
+            "El anti-fuga de la carpeta o el del texto no dio PASA. Ni esta carpeta ni la consola se publican hasta "
+            "revisarlas.\n"))
+
+    def copiar_texto(self):
+        self.comprobar_abierta()
+        copia = self.carpeta / SALIDA_TEXTO.name
+        origen = self.img.sha256_fichero(SALIDA_TEXTO)
+        with self.img.fallos_como_parada(f"copiar {SALIDA_TEXTO.name}"), open(copia, "xb") as fichero:
+            fichero.write(SALIDA_TEXTO.read_bytes())
+        if self.img.sha256_fichero(copia) != origen:
+            raise Parada(f"la copia de {SALIDA_TEXTO.name} no es igual que el origen")
+
+    def quitar_incompleta(self):
+        with self.img.fallos_como_parada(f"borrar {INCOMPLETA}"):
+            (self.carpeta / INCOMPLETA).unlink()
+
+    def cerrar(self):
+        """Después de RESULTADO GLOBAL. True si no queda nada pendiente.
+        INCOMPLETA.txt se borra lo último y solo si todo lo anterior coincidió."""
+        if not self.abierta:
+            return True
+        motivo = self.intentar(self.copiar_texto)
+        if motivo is None and self.copiada:
+            motivo = self.intentar(self.quitar_incompleta)
+        if motivo is not None:
+            p(f"FALLA evidencia: {motivo}")
+            p(f"   copie {SALIDA_TEXTO} antes de lanzar otra orden: la siguiente lo sobrescribe, aunque de PARADA")
+        return motivo is None and self.copiada
+
+
 def main():
     analizador = argparse.ArgumentParser(description="Prueba de estres L1 de Canario")
     modo = analizador.add_mutually_exclusive_group(required=True)
@@ -8866,6 +9483,14 @@ def main():
                             help="solo con --l6: la sonda B (Redis pequeno, relleno de 600 s y fase 2 de 30 s)")
     analizador.add_argument("--conservar", action="store_true",
                             help="no borra la pila ni los temporales (solo para desarrollar)")
+    analizador.add_argument("--imagenes", type=pathlib.Path,
+                            help="solo con --l2, --l3b y --pico: el imagenes.json de las imagenes que se miden, ya "
+                                 "construidas (tests/estres/imagenes.py)")
+    analizador.add_argument("--brazo", action="store_true",
+                            help="solo con --imagenes: el JSON es el del brazo de control (app/ de e2bd349)")
+    analizador.add_argument("--evidencia", type=pathlib.Path,
+                            help="obligatorio con --imagenes, y solo con ella: carpeta que ya existe, fuera de "
+                                 "cualquier repositorio de git, de %%TEMP%% y de OneDrive, donde se copia la salida")
     argumentos = analizador.parse_args()
     con_t = (argumentos.l1 or argumentos.l2 or argumentos.pico or argumentos.l3 or argumentos.l3b or argumentos.l7
              or argumentos.d2)
@@ -8892,6 +9517,10 @@ def main():
     if argumentos.humo and not argumentos.l6:
         p("PARADA: --humo solo vale con --l6")
         terminar_con_parada()
+    motivo_imagenes = motivo_opciones_imagenes(argumentos)
+    if motivo_imagenes is not None:
+        p(f"PARADA: {motivo_imagenes}")
+        terminar_con_parada()
     if con_t and argumentos.t is None:
         # Sin t congelada, las tasas no serían las de la hipótesis publicada
         # antes de medir (sección 3, primera y segunda congelación).
@@ -8916,6 +9545,20 @@ def main():
         p(f"PARADA: {motivo_git}")
         terminar_con_parada()
     p("   git status --porcelain vacio al arrancar; sin ignorados en app/ ni ficheros ocultos a git status")
+    fijadas = None
+    if argumentos.imagenes is not None:
+        # El motivo puede llevar la ruta del JSON: un carácter que la consola no
+        # tiene (cp1252 al redirigir) cambiaría la PARADA por un
+        # UnicodeEncodeError. Solo con la opción: sin ella, la salida es la de siempre.
+        with contextlib.suppress(AttributeError, ValueError):
+            sys.stdout.reconfigure(errors="backslashreplace")
+        # Antes de tocar Docker: no necesita más que el JSON y git.
+        try:
+            fijadas = leer_imagenes_fijadas(argumentos.imagenes, argumentos.brazo, head_arranque)
+            dir_evidencia = comprobar_evidencia(fijadas.img, argumentos.evidencia)
+        except Parada as e:
+            p(f"PARADA: {e}")
+            terminar_con_parada()
     # Precondiciones: si fallan, no se limpia nada (podrían ser recursos ajenos).
     comprobaciones_previas()
     try:
@@ -8923,6 +9566,13 @@ def main():
             comprobar_literales_argon2()
         hermanas = leer_topologia()
         canario, k6, texto, sin_smt = elegir_cpus(hermanas)
+        # La última: exportar seis imágenes es lo que más tarda.
+        if fijadas is not None:
+            try:
+                comprobar_digests_fijados(fijadas)
+            except KeyboardInterrupt:
+                # Son minutos: un Ctrl+C aquí es una PARADA más, no un traceback.
+                raise Parada("interrumpido con Ctrl+C") from None
     except Parada as e:
         p(f"PARADA: {e}")
         terminar_con_parada()
@@ -8943,6 +9593,9 @@ def main():
     for fichero in preparar_overrides(temporal, canario, None if produccion else LIMITES_ESTRES,
                                       caddy_produccion=produccion):
         BASE.extend(["-f", str(fichero)])
+    if fijadas is not None:
+        preparar_override_imagenes(temporal, fijadas.de_cada_servicio("nombre"))
+    evidencia = None if fijadas is None else Evidencia(fijadas.img, dir_evidencia, salida)
 
     parada = None
     try:
@@ -8959,7 +9612,9 @@ def main():
             medir_hash(salida)
         elif modo_nuevo is not None:
             ejecutar_modo(modo_nuevo, argumentos.t, datos, salida, canario, k6, argumentos.repeticiones,
-                          humo=argumentos.humo, d2=argumentos.d2)
+                          humo=argumentos.humo, d2=argumentos.d2,
+                          ids_fijados=None if fijadas is None else fijadas.de_cada_servicio("id"),
+                          evidencia=evidencia)
         else:
             ejecutar_l1(argumentos.t, datos, salida, canario, k6, argumentos.repeticiones)
     except Parada as e:
@@ -8994,6 +9649,8 @@ def main():
             pasa(not restos, f"ningun contenedor, red, volumen ni imagen con prefijo {PROYECTO} {restos or ''}".strip())
             shutil.rmtree(temporal, ignore_errors=True)
             shutil.rmtree(datos, ignore_errors=True)
+        if fijadas is not None:
+            comprobar_nombres_al_final(fijadas, argumentos.conservar)
         git_final = estado_git()
         if git_arranque is None or git_final is None:
             sinc("no se pudo comparar el estado de Git")
@@ -9007,16 +9664,23 @@ def main():
         # mezclaría dos versiones en una sola medida.
         emitir(*comparar_head(head_arranque, head_repo()))
         p(f"Salida (CSV y panel de k6, logs, docker stats, resultados): {salida}")
+        fuga_texto = None
         if ACTUAL["ej"] is not None:
             # S7: el texto que acaba de salir por pantalla (PARADA, traceback,
             # veredictos) tambien se escanea en busca de lo sembrado.
             try:
-                escanear_texto_final(ACTUAL["ej"])
+                fuga_texto = escanear_texto_final(ACTUAL["ej"])
             except Exception as e:  # noqa: BLE001 - un fallo del escaner deja SIN CONCLUSION, visible
                 sinc(f"anti-fuga del texto no completado: {type(e).__name__}: {e}")
+        if evidencia is not None:
+            # Lo último del finally: necesita el veredicto del anti-fuga, y así
+            # ni un fallo suyo ni un Ctrl+C quitan nada de lo anterior. Un
+            # anti-fuga que no llegó a correr no es un PASA.
+            evidencia.guardar(publicable=ACTUAL["ej"] is not None and ACTUAL["ej"].fuga_carpeta == "PASA"
+                              and fuga_texto == "PASA")
     if parada is not None:
         estado["falla"] = True
-    terminar()
+    terminar(evidencia)
 
 
 if __name__ == "__main__":

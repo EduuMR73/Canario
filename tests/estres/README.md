@@ -153,7 +153,7 @@ python tests\estres\lanzar.py --l3 --t 0.0196
 python tests\estres\lanzar.py --l3b --t 0.0196
 ```
 
-`--repeticiones N` (3 por defecto; con menos de 3 el veredicto es `SIN CONCLUSION`, A1) y `--conservar` (solo para depurar) funcionan igual que en L1. Las pruebas de las funciones puras no necesitan Docker:
+`--repeticiones N` (3 por defecto; con menos de 3 el veredicto es `SIN CONCLUSION`, A1) y `--conservar` (solo para depurar) funcionan igual que en L1. Para medir imágenes ya construidas en vez de construirlas aquí, [Medir con imágenes ya construidas](#medir-con-imágenes-ya-construidas---imagenes). Las pruebas de las funciones puras no necesitan Docker:
 
 ```powershell
 python -m unittest tests/estres/test_lanzar.py
@@ -304,3 +304,183 @@ python -m unittest tests.estres.test_lanzar tests.estres.test_diag_hilos
 ```
 
 Solo admite una repetición. Deja en %TEMP% lo mismo que L2 (`verificacion_estres.txt` y `canario_estres_salida_*`): las muestras quedan en `rep1/log_api.txt`.
+
+# Medir con imágenes ya construidas (`--imagenes`)
+
+Sirve para que lo que se mide, lo que se escanea y lo que se despliega sean las mismas imágenes, y no tres construcciones distintas del mismo commit. Se construyen una vez con `imagenes.py`, su identidad queda anotada en un `imagenes.json` y, desde ahí, el lanzador solo acepta esas. Vale para `--l2`, `--l3b` y `--pico`. Sin `--imagenes`, todo lo anterior de este README sigue igual.
+
+Hay dos construcciones:
+
+- **El candidato:** el commit que se quiere desplegar.
+- **El brazo de control:** el `app/` que corre en producción (`e2bd349`) sobre la plataforma del candidato. Solo lleva propia la imagen de la API; redis, PostgreSQL y Caddy son las del candidato. Sirve para comparar las dos versiones de la aplicación en igualdad de condiciones. **No es la imagen que corre en el VPS** y no se despliega nunca.
+
+Las comprobaciones de este apartado están probadas sin Docker (`tests/estres/test_lanzar.py` y `tests/estres/test_imagenes.py`). La primera ejecución completa con Docker es un ensayo declarado de antemano en [docs/informe-pruebas.md, sección 10](../../docs/informe-pruebas.md#10-ensayo-de-la-construcción-única-y-del-brazo-de-control-declaración-previa), que al escribir esto no se ha ejecutado.
+
+## Construir (PowerShell 5, desde la raíz del repo)
+
+Las rutas son un ejemplo. La carpeta de cada construcción no puede existir, pero sí la que la contiene; ninguna puede estar en el repo, en `%TEMP%` ni en OneDrive. `construir` solo detecta el propio repo, `%TEMP%` y OneDrive. `--evidencia` detecta además otros clones de git. Que la carpeta de las construcciones no esté dentro de ningún clon ni de una carpeta que sincronice otro programa se comprueba a mano.
+
+**1. El candidato**, con el clon en su commit y el árbol limpio:
+
+```powershell
+New-Item -ItemType Directory -Force "C:\canario-medida\evidencia" | Out-Null
+python tests\estres\imagenes.py construir --destino "C:\canario-medida\candidato"
+```
+
+**2. El brazo**, justo después. Es un commit hijo del candidato que solo cambia `app/`, en su propia rama, que nunca se fusiona en `main`:
+
+```powershell
+$rama = "brazo/<nombre>"
+git switch -c $rama "<commit del candidato>"; if ($LASTEXITCODE -eq 0) { git checkout e2bd349 -- app; git commit -m "chore: app de e2bd349 para el brazo de control"; git push -u origin $rama } else { "PARAR: la rama ya existe" }
+python tests\estres\imagenes.py construir --destino "C:\canario-medida\brazo" --brazo --base "C:\canario-medida\candidato\imagenes.json"
+```
+
+Van seguidas porque las dos imágenes de la API tienen que compartir las capas anteriores a la copia de `app/`. Eso lo da la caché de Docker, que no lo garantiza: si no coinciden, es `PARADA` y hay que reconstruir **las dos**.
+
+Lo que comprueba `construir`; cualquier fallo es `PARADA` y deja la construcción sin `imagenes.json`, es decir, sin valor:
+
+| Cuándo | Qué |
+|---|---|
+| Antes de construir | El destino y los nombres de imagen están libres (nunca se sobrescribe nada). El árbol está limpio, no hay ficheros ignorados por git en lo que copian las imágenes y los bytes en disco son los del commit |
+| Antes de construir, con `--brazo` | Los seis tar del candidato son los anotados y redis, PostgreSQL y Caddy siguen en Docker con su `.Id`; `app/` es el de `e2bd349`; respecto al commit anterior cambian exactamente cuatro ficheros de `app/`; y entre el candidato y ese commit anterior solo cambia `docs/` |
+| Después de construir | `api`, `broker` y `gestion` son la misma imagen con tres nombres. El `app/` de dentro de la imagen es el del commit, con un control que añade un byte a una copia y exige que el resultado cambie. Con `--brazo`, además, las capas comunes |
+| Al final | El commit y el árbol siguen igual que al empezar. Solo entonces se escribe `imagenes.json` |
+
+Las imágenes se llaman `canario_q13-<servicio>:<12 primeros caracteres del commit>`. En el destino quedan un tar por imagen construida (seis en el candidato y tres en el brazo) e `imagenes.json`, con el commit y, por servicio, el nombre, el digest de configuración, el `.Id` de Docker y el SHA-256 del tar. La consola termina con los seis digests y el SHA-256 de `imagenes.json`.
+
+Si `construir` se corta a medias, la línea `Construccion sin completar` dice qué carpeta y qué nombres hay que borrar a mano antes de repetir. Lo que no se puede ejecutar entre `construir` y el despliegue, y cómo recuperar una imagen perdida, está en [docs/operacion.md](../../docs/operacion.md#lo-que-no-se-puede-ejecutar-hasta-desplegar).
+
+## Medir (PowerShell 5, desde la raíz del repo)
+
+Requisitos: los de [L2, L3, L3b y L4](#cómo-ejecutar-powershell-5-desde-la-raíz-del-repo), con la pila local parada (`docker compose -p canario down`, sin `-v` y **sin `--rmi`**), y espacio libre en el disco:
+
+```powershell
+[math]::Round((Get-PSDrive C).Free / 1GB, 1)
+```
+
+Cuánto hace falta no está medido. Se ocupan a la vez los nueve tar de las dos construcciones, la salida de la prueba en `%TEMP%` y su copia en la carpeta de evidencia; el lanzador añade un tar temporal, de uno en uno.
+
+El candidato, en su commit o en uno posterior que solo cambie `docs/`:
+
+```powershell
+python tests\estres\lanzar.py --pico --t 0.0196 --imagenes "C:\canario-medida\candidato\imagenes.json" --evidencia "C:\canario-medida\evidencia" 2>&1 | Tee-Object -FilePath "$env:TEMP\canario_candidato_pico_1.txt"
+python tests\estres\lanzar.py --l2 --t 0.0196 --imagenes "C:\canario-medida\candidato\imagenes.json" --evidencia "C:\canario-medida\evidencia" 2>&1 | Tee-Object -FilePath "$env:TEMP\canario_candidato_l2_1.txt"
+python tests\estres\lanzar.py --l3b --t 0.0196 --imagenes "C:\canario-medida\candidato\imagenes.json" --evidencia "C:\canario-medida\evidencia" 2>&1 | Tee-Object -FilePath "$env:TEMP\canario_candidato_l3b_1.txt"
+```
+
+El brazo, en su rama y con `--brazo`:
+
+```powershell
+python tests\estres\lanzar.py --l2 --t 0.0196 --imagenes "C:\canario-medida\brazo\imagenes.json" --brazo --evidencia "C:\canario-medida\evidencia" 2>&1 | Tee-Object -FilePath "$env:TEMP\canario_brazo_l2_1.txt"
+python tests\estres\lanzar.py --l3b --t 0.0196 --imagenes "C:\canario-medida\brazo\imagenes.json" --brazo --evidencia "C:\canario-medida\evidencia" 2>&1 | Tee-Object -FilePath "$env:TEMP\canario_brazo_l3b_1.txt"
+python tests\estres\lanzar.py --pico --t 0.0196 --imagenes "C:\canario-medida\brazo\imagenes.json" --brazo --evidencia "C:\canario-medida\evidencia" 2>&1 | Tee-Object -FilePath "$env:TEMP\canario_brazo_pico_1.txt"
+```
+
+El orden entre pruebas, el día y qué ejecución cuenta los fija la congelación de cada campaña, no este README.
+
+- `--imagenes` y `--evidencia` van siempre juntas. `--brazo` va con el JSON de un brazo, y solo con él.
+- Todas las órdenes, del brazo y del candidato, usan **la misma carpeta de evidencia**, porque una prueba sin completar solo bloquea la siguiente si las dos miran la misma. Tiene que existir y estar fuera de cualquier repositorio de git (el repo es público y un `git add` la subiría), de `%TEMP%` y de OneDrive. Conviene un nombre neutro: su ruta sale en la consola que se publica.
+
+Qué se comprueba y cuándo:
+
+| Cuándo | Qué | Si falla |
+|---|---|---|
+| Antes de tocar Docker | El JSON es legible y es de un brazo si y solo si va `--brazo`. El commit de las imágenes es HEAD o un antepasado con solo `docs/` de diferencia. Con `--brazo`, `app/` es el de `e2bd349` y, fuera de `docs/`, solo cambian sus cuatro ficheros respecto al candidato. La carpeta de evidencia vale y no tiene ninguna `INCOMPLETA.txt` | `PARADA` |
+| Antes de arrancar la pila | Las seis imágenes se exportan otra vez: su digest de configuración y su `.Id` son los anotados. La consola imprime los seis digests y el SHA-256 del JSON | `PARADA` |
+| En cada arranque de la pila | Los contenedores de la API, Caddy, PostgreSQL y Redis corren las imágenes anotadas. Compose no construye ni descarga ninguna | `PARADA` |
+| Tras la limpieza (o al terminar, con `--conservar`) | Los seis nombres siguen con su `.Id` | `FALLA` |
+| Antes de `RESULTADO GLOBAL` | La salida se copia a la carpeta de evidencia y se compara fichero a fichero | `FALLA` |
+
+## Qué se publica por repetición
+
+Además de lo que ya salía. Es información: no cambia ningún veredicto. Sale también sin `--imagenes`.
+
+| Dato | Pruebas | Qué dice |
+|---|---|---|
+| Causas del limitador | L2, L3b y pico | Cuántos eventos `limitador_no_disponible` hay por causa en cada fase, y un total en el que cada línea del log cuenta una vez. El total no es la suma de las fases: cada una se ensancha 1 s por lado y una línea de la frontera sale en dos |
+| Tasa de errores del PICO | pico | Errores entre peticiones de cada víctima y si llega al 1 %, incluido. El porcentaje va truncado. Los descartes de k6 van aparte |
+| Respuestas a tiempo de la sonda del login de la empresa B (`goodput`) | L2 | Cuántas respuestas de la INUNDACIÓN son un 401 en 1500 ms o menos, por repetición y sumadas. Ese tiempo incluye abrir la conexión y el TLS, así que no es la misma medida que el SLO del login |
+
+Cuando un dato no se puede calcular sale `sin dato` con su motivo, nunca un 0.
+
+## La carpeta de evidencia
+
+Cada prueba crea en ella una carpeta con el nombre de su salida (`canario_estres_salida_*`):
+
+- `INCOMPLETA.txt`: está desde justo antes de arrancar la pila hasta que todo se ha copiado y coincide. Mientras quede una, la prueba siguiente da `PARADA`.
+- `salida\`: la copia de la carpeta de salida. `SHA256SUMS.txt`: el SHA-256 de cada fichero copiado. El de la propia lista sale en la consola, igual que los de cada `log_api.txt`, `k6.csv` y `resultados.json`.
+- `verificacion_estres.txt`: el texto de la prueba. Es lo único que se copia después de `RESULTADO GLOBAL`.
+- `NO_PUBLICAR.txt`: solo si el escáner anti-fuga no dio PASA. Ni la carpeta ni la consola se publican hasta revisarlas.
+
+La carpeta de evidencia y los `imagenes.json` no se suben a ningún sitio. Se publican la consola y el SHA-256 del JSON.
+
+**Se publica la consola que guarda `Tee-Object`**, no solo `verificacion_estres.txt`: un fallo posterior al resultado solo está en la primera. Al compararlas se aplica esta regla: "Las líneas del tee posteriores a `RESULTADO GLOBAL:` no cuentan para comparar con la copia si son `FALLA evidencia: ...` y su aviso."
+
+### Resolver a mano una `INCOMPLETA.txt`
+
+El propio fichero dice dónde está el origen y qué hay que hacer: "La prueba siguiente da PARADA mientras exista este fichero. Se copia a mano lo que falte y se comprueba con los SHA-256 de la consola. Si la consola no los tiene, se comparan origen y copia, y se anota que no hay SHA-256 publicado. Si la consola no llega a RESULTADO GLOBAL, ni esta carpeta ni la consola se publican hasta revisarlas."
+
+**Antes de lanzar otra orden**, porque la siguiente sobrescribe `verificacion_estres.txt` aunque dé `PARADA`. En PowerShell 5, todo en la misma ventana:
+
+1. Leer el aviso y anotar las dos rutas:
+
+   ```powershell
+   $carpeta = "C:\canario-medida\evidencia\canario_estres_salida_<x>"
+   Get-Content -Encoding UTF8 "$carpeta\INCOMPLETA.txt"
+   $origen = "<la ruta que sigue a: El origen es>"
+   ```
+
+2. Copiar. No toca el origen; en la copia sustituye lo que hubiera quedado a medias. Si `$origen` está vacío o no es una carpeta de salida, no copia nada y lo dice:
+
+   ```powershell
+   New-Item -ItemType Directory -Force "$carpeta\salida" | Out-Null
+   if (-not $origen -or (Split-Path $origen -Leaf) -notlike "canario_estres_salida_*") { throw "origen mal escrito" } else { Copy-Item -Path "$origen\*" -Destination "$carpeta\salida" -Recurse -Force }
+   ```
+
+3. Comparar el origen con la copia. Los dos recuentos tienen que ser iguales y mayores que 0, y `Compare-Object` no tiene que imprimir nada:
+
+   ```powershell
+   function Sumas($raiz) { $raiz = (Get-Item -LiteralPath $raiz).FullName; Get-ChildItem -LiteralPath $raiz -Recurse -File -Force | ForEach-Object { $_.FullName.Substring($raiz.Length + 1).Replace("\", "/") + " (" + (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower() + ")" } }
+   $a = @(Sumas $origen); $b = @(Sumas "$carpeta\salida")
+   "$($a.Count) ficheros en el origen y $($b.Count) en la copia"
+   Compare-Object $a $b
+   ```
+
+4. Comparar con la consola. Estas líneas tienen que ser las mismas que hay bajo `=== evidencia: SHA-256 de origen`. Si la consola no llegó a imprimirlas, vale el paso 3 y se anota, al publicar, que no hay SHA-256 publicado:
+
+   ```powershell
+   $b | Select-String "log_api\.txt|k6\.csv|resultados\.json"
+   ```
+
+5. Copiar el texto de la prueba si falta, después de comprobar que es el de esta y no el de otra orden (su línea `=== commit:` y su línea `Salida (CSV y panel de k6, ...)`, que nombra el origen):
+
+   ```powershell
+   Select-String -Path "$env:TEMP\verificacion_estres.txt" -Pattern "=== commit:", "^Salida ", "^RESULTADO GLOBAL"
+   Copy-Item "$env:TEMP\verificacion_estres.txt" "$carpeta\verificacion_estres.txt"
+   ```
+
+6. Si la consola no llegó a `RESULTADO GLOBAL`, dejar puesto el aviso de no publicar **antes** de borrar la marca. Esa carpeta y su consola no se publican hasta revisarlas, aunque los SHA-256 coincidan: el anti-fuga pudo no terminar:
+
+   ```powershell
+   if (-not (Test-Path "$carpeta\NO_PUBLICAR.txt")) { Set-Content -Encoding ASCII "$carpeta\NO_PUBLICAR.txt" "La consola no llego a RESULTADO GLOBAL. Ni esta carpeta ni la consola se publican hasta revisarlas." }
+   ```
+
+7. Solo si todo coincide, borrar la marca:
+
+   ```powershell
+   Remove-Item "$carpeta\INCOMPLETA.txt"
+   ```
+
+**Si algo no coincide**, se repiten los pasos 2 a 4. **Si sigue sin coincidir o el origen ya no existe**, la evidencia está perdida y la marca no se borra: "La evidencia perdida se declara en una errata, `INCOMPLETA.txt` pasa a `PERDIDA.txt`, el veredicto no cambia y la prueba no se repite. Si es una de las consolas que abren el despliegue del candidato en producción, ese despliegue no es automático: Eduardo decide por escrito." Con la errata ya subida:
+
+```powershell
+Rename-Item "$carpeta\INCOMPLETA.txt" "PERDIDA.txt"
+```
+
+## Límites declarados
+
+- **`gestion` se resuelve por su nombre** cada vez que se usa, y su contenedor no se mira. El nombre se comprueba antes de la pila y al terminar: si se moviera a otra imagen y se devolviera entre medias, no se vería. Solo da de alta la empresa de prueba; no sirve carga.
+- **En L3b, la pila no se baja en las repeticiones 2 y 3.** Solo se recrea la API, y su imagen se compara con la de la repetición 1. La identidad de PostgreSQL, Redis y Caddy se apoya en que su contenedor sigue siendo el mismo: si cambia su id, `PARADA`.
+- **Un `docker save` interrumpido en Windows** (Ctrl+C o plazo agotado) puede dejar el tar abierto un momento, y entonces no se puede borrar la carpeta temporal. Por lectura del código, sin haberlo provocado: el motivo que se ve es `carpeta temporal de docker save: PermissionError` en vez del real. Sigue siendo una `PARADA` antes de la pila; se borra a mano la carpeta `canario_estres_imagenes_*` de `%TEMP%`.
+- **Con el disco lleno**, si tampoco se puede escribir `verificacion_estres.txt`, el lanzador termina con un traceback después de `RESULTADO GLOBAL` y ese fichero puede quedar vacío. `INCOMPLETA.txt` se queda puesta. Por eso se mira el espacio libre antes de medir.
+- **Fuera de `app/`, la identidad de la imagen es su digest**, que dice que es la misma, no de dónde salió cada paquete.

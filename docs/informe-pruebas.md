@@ -1407,3 +1407,238 @@ No repite ninguna consola ni cambia ningún oráculo, umbral, constante o litera
 - **`comprobar_push` sin adaptar. Declarado.** `comprobar_push` (`tests/produccion/lanzar.py:1856-1867`, citado en l.947) compara `git ls-remote origin refs/heads/main` con el `git rev-parse HEAD` local. Con la etiqueta, lo desplegado deja de ser `origin/main`: **antes de cualquier prueba de producción hay que adaptarlo** para que compare `refs/tags/produccion^{}` con el commit esperado literal, con su prueba y su control positivo. Esta errata no toca `tests/`, y hasta ese cambio no se lanza ninguna prueba de producción (como ya fijaba la errata L6-1, l.938). Información para el mismo cambio: C4 compara el HEAD del VPS con el HEAD local (`:2509-2510`, llamado en `:2653`), así que con la etiqueta el PC tiene que lanzar desde el commit de `produccion`.
 - **Límite de "Revertir". Declarado.** Hoy revertir (`docs/operacion.md`, "Revertir") solo cambia las imágenes: el código y el compose del VPS se quedan en la versión nueva. `up -d` lee del árbol del VPS `docker-compose.yml`, `compose.produccion.yaml` y `db/init/`, así que las imágenes viejas arrancan con la configuración nueva, y los `cmp` del reconciliador y de las copias comparan con la versión nueva. Si la versión nueva cambió esos ficheros, la vuelta atrás no es completa. El arreglo (la revisión del repositorio en cada imagen, etiquetas fijas por despliegue y un oráculo de HEAD igual a esa revisión) va en un bloque aparte y está pendiente.
 - **Fuera de esta errata.** El texto de l.939 y l.940 no se reescribe: es la congelación, y esta errata lo sustituye para cualquier despliegue posterior. La etiqueta la crean Eduardo y el VPS a mano, después del commit de esta errata.
+
+## 10. Ensayo de la construcción única y del brazo de control (declaración previa)
+
+Escrita el 26/12/2026, antes de ejecutarlo. **No hay ningún resultado en esta sección**: dice qué se va a hacer, qué tiene que dar y qué lo suspende. El commit que la contiene lleva push antes de la primera orden del ensayo.
+
+**Declaración.** "El ensayo de I13 no cuenta como primera ejecución de Q13. Sus consolas se publican. Ningún umbral, orden ni regla cambia por sus cifras." Excepción: si el anti-fuga no da PASA, o la consola no llega a `RESULTADO GLOBAL`, no se publica hasta revisarla. Si lleva valores sembrados no se publica nunca: se publica en su lugar la declaración de la decisión 16 (l.842).
+
+I13 es el bloque que añade `tests/estres/imagenes.py` y las opciones `--imagenes`, `--brazo` y `--evidencia`. Q13 es la campaña de medida que decidirá si el candidato se despliega, y tendrá su propia congelación.
+
+**Qué se ensaya.** Que las imágenes que se escanean, se miden y se despliegan son las mismas, y que se puede medir el `app/` de producción (`e2bd349`) sobre la plataforma del candidato como control ("el brazo"). Qué comprueba cada herramienta está en [tests/estres/README.md](../tests/estres/README.md#medir-con-imágenes-ya-construidas---imagenes) y en [operacion.md](operacion.md#escanear-medir-y-desplegar-las-mismas-imágenes), con lo que está prohibido mientras existan las imágenes. Lo lanza Eduardo, desde `main` con I13 fusionado. Hasta hoy el código nuevo solo se ha probado sin Docker, y las órdenes de esta sección que usan Docker, git o el VPS no se han ejecutado.
+
+### Pasos y lo que tiene que dar cada uno
+
+Todo va en el PC, en PowerShell 5, desde la raíz del repo y en la misma ventana, salvo lo marcado "en el VPS (bash)". Las consolas se guardan fuera del repo y de `%TEMP%`. Antes de empezar: Docker en marcha, internet, los secretos generados, espacio libre en el disco y la pila local parada con `docker compose -p canario down`, sin `-v` y sin `--rmi`.
+
+**1. Unitarias**, sin Docker:
+
+```powershell
+New-Item -ItemType Directory -Force "C:\canario-ensayo\consolas", "C:\canario-ensayo\evidencia" | Out-Null
+icacls "C:\canario-ensayo" /inheritance:r /grant:r "${env:USERNAME}:(OI)(CI)F"
+cmd /c "python -m unittest tests.estres.test_lanzar 2>&1" | Tee-Object -FilePath "C:\canario-ensayo\consolas\unitarias_lanzar.txt"
+cmd /c "python -m unittest tests.estres.test_imagenes 2>&1" | Tee-Object -FilePath "C:\canario-ensayo\consolas\unitarias_imagenes.txt"
+cmd /c "python -m unittest tests.produccion.test_lanzar 2>&1" | Tee-Object -FilePath "C:\canario-ensayo\consolas\unitarias_produccion.txt"
+```
+
+La orden `icacls` deja la carpeta solo para Eduardo: una carpeta creada en `C:\` hereda permiso de modificación para cualquier usuario autentificado. Se conserva hasta que los resultados de Q13 estén publicados en `main`; después la borra Eduardo.
+
+Las unitarias tienen que terminar en `OK` (el tercero puede decir `OK (skipped=1)`, como el 02/12/2026) con este recuento, contado sin ejecutarlas sobre el árbol en que se escribe esta sección. Se recuentan sobre el árbol final justo antes del push; si cambian, se corrige la tabla:
+
+| Módulo | Pruebas |
+|---|---|
+| `tests.estres.test_lanzar` | 640 |
+| `tests.estres.test_imagenes` | 89 |
+| `tests.produccion.test_lanzar` | 154 |
+
+**2. Construir los dos y escanear.** Dos ramas, y ninguna se fusiona en `main`: `ensayo/i13-e2bd349`, la del brazo, y `ensayo/i13-docs`, un commit que solo toca `docs/` sobre el candidato, que hace el papel de una congelación escrita después de construir.
+
+El candidato, desde `main`, y el brazo, seguido:
+
+```powershell
+git switch main
+git pull --ff-only
+git status --short -uall
+$candidato = git rev-parse HEAD
+python tests\estres\imagenes.py construir --destino "C:\canario-ensayo\candidato" 2>&1 | Tee-Object -FilePath "C:\canario-ensayo\consolas\construir_candidato.txt"
+git switch -c ensayo/i13-e2bd349 $candidato; if ($LASTEXITCODE -eq 0) { git checkout e2bd349 -- app; git commit -m "chore: app de e2bd349 para el brazo del ensayo"; git push -u origin ensayo/i13-e2bd349 } else { "PARAR: la rama ya existe" }
+git rev-parse HEAD:app
+$brazo = git rev-parse HEAD
+python tests\estres\imagenes.py construir --destino "C:\canario-ensayo\brazo" --brazo --base "C:\canario-ensayo\candidato\imagenes.json" 2>&1 | Tee-Object -FilePath "C:\canario-ensayo\consolas\construir_brazo.txt"
+```
+
+`git status` no dice nada. Las dos construcciones terminan con su `imagenes.json` escrito, los seis digests y el SHA-256 del JSON. `git rev-parse HEAD:app` da (`0c3188380bfb29f2eb37fde2663e97aeec4c30d6`), y el hash de `/srv/app` dentro de la imagen del brazo es (`35 aceff36b0911fdc356321d58876e47cf8af4f6b4bd9580c375b2050c21a3f3dd`): 35 ficheros y su SHA-256.
+
+El commit de `docs/`, con la identidad de las dos construcciones copiada de sus consolas:
+
+```powershell
+$lineas = Select-String -Path "C:\canario-ensayo\consolas\construir_candidato.txt", "C:\canario-ensayo\consolas\construir_brazo.txt" -Pattern "^=== identidad", "^   \w+ \(sha256:", "^   SHA-256 de" | ForEach-Object { "- " + $_.Line.Trim() }
+$lineas.Count
+git switch -c ensayo/i13-docs $candidato; if ($LASTEXITCODE -eq 0) { [IO.File]::WriteAllText("$PWD\docs\ensayo-i13.md", "# Identidad de las imagenes del ensayo de I13`n`n" + ($lineas -join "`n") + "`n", (New-Object Text.UTF8Encoding $false)); git add docs/ensayo-i13.md; git commit -m "docs: identidad de las imagenes del ensayo de i13"; git push -u origin ensayo/i13-docs } else { "PARAR: la rama ya existe" }
+```
+
+El recuento es 16: por cada construcción, la cabecera, seis digests y el SHA-256 del JSON. En esa misma rama, que es el candidato con solo `docs/` de diferencia, los escaneos con y sin la opción:
+
+```powershell
+python tests\security\verificar_escaneos.py --imagenes "C:\canario-ensayo\candidato\imagenes.json" 2>&1 | Tee-Object -FilePath "C:\canario-ensayo\consolas\escaneos_con_imagenes.txt"
+python tests\security\verificar_escaneos.py 2>&1 | Tee-Object -FilePath "C:\canario-ensayo\consolas\escaneos_sin_imagenes.txt"
+```
+
+Qué tienen que dar está en la regla de los escaneos, más abajo.
+
+**3. Estrés.** El brazo se mide en la fusión del commit de `docs/` en su rama; el candidato, en `ensayo/i13-docs`:
+
+```powershell
+git switch ensayo/i13-e2bd349
+git merge --no-ff -m "docs: identidad del ensayo en la rama del brazo" ensayo/i13-docs
+git push
+python tests\estres\lanzar.py --l2 --t 0.0196 --repeticiones 1 --imagenes "C:\canario-ensayo\brazo\imagenes.json" --brazo --evidencia "C:\canario-ensayo\evidencia" 2>&1 | Tee-Object -FilePath "C:\canario-ensayo\consolas\brazo_l2_1.txt"
+python tests\estres\lanzar.py --l3b --t 0.0196 --repeticiones 2 --imagenes "C:\canario-ensayo\brazo\imagenes.json" --brazo --evidencia "C:\canario-ensayo\evidencia" 2>&1 | Tee-Object -FilePath "C:\canario-ensayo\consolas\brazo_l3b_1.txt"
+python tests\estres\lanzar.py --pico --t 0.0196 --repeticiones 1 --imagenes "C:\canario-ensayo\brazo\imagenes.json" --brazo --evidencia "C:\canario-ensayo\evidencia" 2>&1 | Tee-Object -FilePath "C:\canario-ensayo\consolas\brazo_pico_1.txt"
+git switch ensayo/i13-docs
+python tests\estres\lanzar.py --l2 --t 0.0196 --repeticiones 2 --imagenes "C:\canario-ensayo\candidato\imagenes.json" --evidencia "C:\canario-ensayo\evidencia" 2>&1 | Tee-Object -FilePath "C:\canario-ensayo\consolas\candidato_l2_1.txt"
+```
+
+Una orden repetida cambia el número final del nombre de su consola, para no pisar la anterior. Las duraciones son el peor caso que calcula el estimador del lanzador (`estimar_total_s`), no una medida, y no incluyen construir, exportar ni copiar: 915 s la L2 del brazo, 3331 s la L3b, 935 s el pico y 1590 s la L2 del candidato. **Total, 6771 s (1 h 53 min).** Con dos repeticiones se recorren los dos caminos: bajar la pila entre repeticiones (L2) y recrear solo la API (L3b).
+
+**4. Controles reales**, en la misma rama `ensayo/i13-docs`. Cada orden tiene que dar `PARADA` con su motivo y sin ninguna línea `=== arranque de la pila (`.
+
+El JSON del candidato con `--brazo`. Motivo: `--brazo con el JSON del candidato: tiene que ser el del brazo`.
+
+```powershell
+python tests\estres\lanzar.py --l2 --t 0.0196 --repeticiones 1 --imagenes "C:\canario-ensayo\candidato\imagenes.json" --brazo --evidencia "C:\canario-ensayo\evidencia" 2>&1 | Tee-Object -FilePath "C:\canario-ensayo\consolas\control_brazo.txt"
+```
+
+Un carácter del digest de redis cambiado en una copia del JSON. Tiene que ser otro hexadecimal en minúscula: con cualquier otro, la PARADA sería por el formato y no por la comparación. Motivo: `digests distintos de los anotados en ['redis']`.
+
+```powershell
+$texto = [IO.File]::ReadAllText("C:\canario-ensayo\candidato\imagenes.json")
+$digest = ($texto | ConvertFrom-Json).servicios.redis.digest
+$otro = if ($digest.EndsWith("0")) { "1" } else { "0" }
+[IO.File]::WriteAllText("C:\canario-ensayo\imagenes-alterado.json", $texto.Replace($digest, $digest.Substring(0, 70) + $otro), (New-Object Text.UTF8Encoding $false))
+python tests\estres\lanzar.py --l2 --t 0.0196 --repeticiones 1 --imagenes "C:\canario-ensayo\imagenes-alterado.json" --evidencia "C:\canario-ensayo\evidencia" 2>&1 | Tee-Object -FilePath "C:\canario-ensayo\consolas\control_digest.txt"
+```
+
+El nombre de broker puesto a la imagen de Caddy, y después devuelto a la de la API. Motivo: `digests leidos: api, broker y gestion no son la misma imagen`.
+
+```powershell
+$v = $candidato.Substring(0, 12)
+docker tag "canario_q13-caddy:$v" "canario_q13-broker:$v"
+python tests\estres\lanzar.py --l2 --t 0.0196 --repeticiones 1 --imagenes "C:\canario-ensayo\candidato\imagenes.json" --evidencia "C:\canario-ensayo\evidencia" 2>&1 | Tee-Object -FilePath "C:\canario-ensayo\consolas\control_broker.txt"
+docker tag "canario_q13-api:$v" "canario_q13-broker:$v"
+docker image inspect --format "{{.Id}}" "canario_q13-broker:$v"
+(Get-Content -Raw "C:\canario-ensayo\candidato\imagenes.json" | ConvertFrom-Json).servicios.broker.id
+```
+
+Las dos últimas líneas tienen que ser iguales: el nombre vuelve a tener su `.Id` anotado.
+
+**5. Identidad en marcha y supervivencia**, con el almacén de imágenes containerd de Docker Desktop.
+
+```powershell
+Select-String -Path "C:\canario-ensayo\consolas\brazo_*.txt", "C:\canario-ensayo\consolas\candidato_*.txt" -Pattern "corren las imagenes anotadas en el JSON"
+Select-String -Path "C:\canario-ensayo\consolas\brazo_*.txt", "C:\canario-ensayo\consolas\candidato_*.txt", "C:\canario-ensayo\consolas\escaneos_con_imagenes.txt" -Pattern "los seis nombres de imagen siguen con su .Id" -SimpleMatch
+```
+
+- La primera da 5 líneas, todas PASA: una en la L2 del brazo, una en la L3b (su repetición 2 no baja la pila; la API recreada sale en `la API recreada tiene la imagen de la repeticion 1`), una en el pico y dos en la L2 del candidato.
+- La segunda da otras 5, todas PASA: las cuatro órdenes de estrés y los escaneos con `--imagenes`.
+- Si se repitió alguna orden, los recuentos son los de la consola que vale de cada una.
+
+Después, cuando no quede ninguna orden por repetir, se contesta la primera pregunta abierta con redis, que tiene un solo nombre. Los dos `.Id` se anotan, sean iguales o no. El `docker image inspect` que va justo detrás de `docker image rm` tiene que fallar: el nombre ya no existe. Solo vale si `docker image rm` imprime alguna línea `Deleted:`: con solo `Untagged:`, la imagen seguía en Docker con otro nombre, la recarga no prueba nada, la pregunta queda sin contestar y no suspende:
+
+```powershell
+docker image inspect --format "{{.Id}}" "canario_q13-redis:$v"
+docker image rm "canario_q13-redis:$v"
+docker image inspect --format "{{.Id}}" "canario_q13-redis:$v"
+docker load -i "C:\canario-ensayo\candidato\redis.tar"
+docker image inspect --format "{{.Id}}" "canario_q13-redis:$v"
+```
+
+**6. VPS, sin tocar lo que corre.** No es un despliegue: no se toca `:latest`, `:anterior`, la etiqueta `produccion` ni ningún contenedor. El tar se llama `canario-ensayo-i13.tar`, nunca `canario-imagenes*.tar`: esos son la versión que corre y la vuelta atrás.
+
+En el PC, etiquetar, guardar y ver cuánto ocupa (en GB):
+
+```powershell
+foreach ($s in "redis", "postgres", "api", "broker", "gestion", "caddy") { docker tag "canario_q13-${s}:$v" "canario_ensayo-${s}:i13" }
+docker save -o "C:\canario-ensayo\canario-ensayo-i13.tar" canario_ensayo-redis:i13 canario_ensayo-postgres:i13 canario_ensayo-api:i13 canario_ensayo-broker:i13 canario_ensayo-gestion:i13 canario_ensayo-caddy:i13
+[math]::Round((Get-Item "C:\canario-ensayo\canario-ensayo-i13.tar").Length / 1GB, 2)
+```
+
+En el VPS (bash), **antes de copiarlo**, el espacio en el directorio personal, en el de datos de Docker y en el de containerd. Si no caben el tar y las imágenes cargadas con margen, no se carga:
+
+```bash
+df -h ~ "$(sudo docker info --format '{{.DockerRootDir}}')" /var/lib/containerd
+```
+
+En el PC, copiar e imprimir la orden de comprobación:
+
+```powershell
+scp "C:\canario-ensayo\canario-ensayo-i13.tar" ovh:canario-ensayo-i13.tar
+python tests\estres\imagenes.py orden-vps --imagenes "C:\canario-ensayo\candidato\imagenes.json" --nombres "canario_ensayo-*:i13" 2>&1 | Tee-Object -FilePath "C:\canario-ensayo\consolas\orden_vps.txt"
+```
+
+En el VPS (bash), cargar y pegar la orden impresa:
+
+```bash
+sudo docker load -i ~/canario-ensayo-i13.tar
+```
+
+La orden tiene que dar `IGUALES 6`. La misma, pegada otra vez con un carácter del digest de redis cambiado por otro hexadecimal en minúscula, `DISTINTO`. La salida de las dos se guarda.
+
+Al acabar se borran los seis nombres `canario_ensayo-*:i13`, uno a uno, y ese tar. Ningún `prune`. En el VPS (bash):
+
+```bash
+for s in redis postgres api broker gestion caddy; do sudo docker image rm "canario_ensayo-${s}:i13"; done
+rm ~/canario-ensayo-i13.tar
+sudo docker image ls --format '{{.Repository}}:{{.Tag}}' | grep '^canario_ensayo-'
+```
+
+La última no tiene que imprimir nada.
+
+**7. Limpieza final en el PC**, con las consolas ya publicadas o revisadas, sin ninguna `INCOMPLETA.txt` pendiente y sin ninguna orden por repetir. Hace falta aunque el ensayo salga bien: `construir` no sobrescribe nombres, y el candidato de la campaña puede ser el mismo commit. Antes de borrar las ramas se anotan en los resultados los commits que imprimen las consolas. Se conservan las consolas, la evidencia y los `imagenes.json`.
+
+```powershell
+foreach ($s in "redis", "postgres", "api", "broker", "gestion", "caddy") { docker image rm "canario_ensayo-${s}:i13" }
+foreach ($s in "redis", "postgres", "api", "broker", "gestion", "caddy") { docker image rm "canario_q13-${s}:$v" }
+$b = $brazo.Substring(0, 12)
+foreach ($s in "api", "broker", "gestion") { docker image rm "canario_q13-${s}:$b" }
+docker image ls --format "{{.Repository}}:{{.Tag}}" | Select-String "^canario_(q13|ensayo)-"
+Remove-Item "C:\canario-ensayo\canario-ensayo-i13.tar", "C:\canario-ensayo\candidato\*.tar", "C:\canario-ensayo\brazo\*.tar"
+git switch main
+git branch -D ensayo/i13-e2bd349 ensayo/i13-docs
+```
+
+La orden `docker image ls` no tiene que imprimir nada. Las ramas remotas se borran después de subir los resultados a `main`, para no dejar antes sin referencia los commits que citan:
+
+```powershell
+git push origin --delete ensayo/i13-e2bd349 ensayo/i13-docs
+```
+
+**Tiempos.** Se anota la hora de inicio y de fin (`Get-Date`) de las construcciones, los `docker save` y las copias de evidencia. Ninguno tiene hoy una medida, y la hora límite de la campaña depende de ellos.
+
+### Qué se espera y qué lo suspende
+
+Suspender es un resultado del ensayo y se publica igual. No cambia ningún umbral. Estado de estas reglas: las de la muerte de un servicio, la evidencia y los escaneos las aprobó Eduardo el 26/12/2026, antes de subir esta sección.
+
+- **SIN CONCLUSION esperada.** Con menos de 3 repeticiones, las cuatro órdenes del paso 3 terminan en SIN CONCLUSION por diseño, salvo que muera un servicio de Canario, que termina en FALLA. Si todas las muertes son `OOM global de la VM`, termina en SIN CONCLUSION con ese motivo, que oculta los demás motivos de validez: se buscan en el resto de la consola. El motivo esperado es `solo <N> repeticiones (A1 exige 3)`, con `<N>` 1 o 2 según la orden. Su `RESULTADO GLOBAL` es NO OK, y eso no suspende.
+- **La BASE.** "Un motivo `la BASE no cumple el SLO` se anota y no suspende el ensayo. Cualquier otro motivo de validez, sí." La única excepción es `OOM global de la VM`, que sigue la regla siguiente.
+- **Muere un servicio de Canario** (`murio un servicio de Canario` u `OOM global de la VM`) en el paso 3: "Se publica y no suspende si la orden completa sus repeticiones sin PARADA ni ERROR INESPERADO, cumple el paso 5 y la causa, escrita a partir de la consola y de `log_api.txt`, es la carga. Si la causa es la imagen, el arranque o el lanzador, o no se puede determinar, suspende. La orden no se repite para obtener una consola sin muerte. Si muere en el candidato, además, Q13 no se congela hasta escribir la causa y la decisión, con los revisores."
+- **`FALLA evidencia`** en el paso 3, antes o después de `RESULTADO GLOBAL`: "Suspende ese paso y no invalida lo medido. Se resuelve a mano con el [README](../tests/estres/README.md#resolver-a-mano-una-incompletatxt), se escribe la causa, se corrige y se repite solo esa orden, entera; las demás siguen valiendo. Q13 no se congela hasta que termine sin `FALLA evidencia` y sin `INCOMPLETA.txt`. Si la corrección cambia código, se repiten las unitarias del paso 1 y el paso 3 entero desde el commit nuevo." El lanzador no admite imágenes de un commit con cambios posteriores fuera de `docs/`, así que en ese caso también hay que repetir antes el paso 2. Antes de repetir el paso 2 se borran las dos ramas, como en el paso 7.
+- **Escaneos en NO OK por los rojos declarados.** "El paso se supera si las dos ejecuciones llegan al final sin PARADA, ERROR INESPERADO ni SIN CONCLUSION, sus líneas `FALLA` son exactamente las declaradas en ['Rojos abiertos del CI'](../README.md#rojos-abiertos-del-ci) del README de ese commit y, con `--imagenes`, dan PASA las comprobaciones de identidad, las cuatro de Trivy, los seis nombres y el commit final. Una línea de más o de menos que salga igual en las dos no suspende el ensayo, pero se estudia y se declara en el README, con push, antes de congelar Q13. Una que salga solo en una de las dos lo suspende hasta explicarla."
+  - Las declaradas son las de la batería `escaneos`, la lista literal del README. Las que añade el lanzador del CI no salen al ejecutarla a mano.
+  - Las comprobaciones con `--imagenes`, por su texto: `las seis imagenes tienen el digest de configuracion y el .Id anotados en el JSON`, `la imagen que ha escaneado Trivy es la anotada en el JSON` (api, caddy, postgres y redis), `los seis nombres de imagen siguen con su .Id` y `el commit no cambia durante la prueba`.
+- **PARADA o ERROR INESPERADO en el paso 2.** "Una PARADA o un ERROR INESPERADO en el paso 2 suspende. Excepción: si `construir --brazo` da PARADA porque las capas anteriores a `COPY app/` no son iguales, se reconstruyen las dos una vez y se publican las consolas; si se repite, suspende." Antes de reconstruir se borran las dos carpetas y los nombres `canario_q13-*` de las dos, como en el paso 7; las ramas no cambian. Primero se reconstruye el candidato, tras `git switch main`, y luego el brazo, tras `git switch ensayo/i13-e2bd349`. Las consolas nuevas llevan otro nombre.
+- **PARADA en el paso 3.** "Una PARADA anterior a `=== arranque de la pila (` por un argumento, la carpeta de evidencia, el árbol de git o la hora se anota, se corrige y se repite; no suspende. Una por la identidad de las imágenes, o posterior a esa línea, sí." Un `ERROR INESPERADO` en el paso 3 suspende siempre.
+- **Pasos 1 y 4.** Suspenden un fallo o un recuento distinto en las unitarias, y un control que no pare, que pare por otro motivo o que pare después de arrancar la pila.
+- **Pasos 5 y 6.** Si falla uno, se para y se rediseña: sin ellos no hay forma de comprobar que lo desplegado es lo medido. La respuesta sobre el `.Id` recargado no es un fallo del paso 5.
+- **Todo lo demás.** "Cualquier otra línea `FALLA` o `SIN CONCLUSION` final del paso 3 que no esté en estas reglas suspende hasta explicarla por escrito. Las FALLA por repetición y por víctima que solo dicen que una víctima va degradada son cifras y no suspenden; en el brazo son lo esperable." Son cifras solo estas, y todas van sangradas:
+  - la de una víctima en la carga, que acaba en `-> FALLA [...]` con su p95, sus errores o sus descartes;
+  - `repeticion <n>, <prueba>: FALLA` sin motivo entre paréntesis;
+  - `victima <ruta> (mediana de los p95): FALLA [...]`;
+  - las de M1, que llevan `informacion` y citan el veredicto de la prueba.
+
+### Criterio propuesto para los escaneos de la campaña
+
+No es del ensayo. Se deja escrito para que su resultado no lo condicione; el texto que vale será el de la congelación de Q13. Q17 es el bloque que pone los escaneos en verde ([README](../README.md#rojos-abiertos-del-ci)).
+
+"Solo cuenta la ejecución con `--imagenes` sobre el JSON congelado, posterior al push de la congelación. Vale aunque su `RESULTADO GLOBAL` sea NO OK solo si sus líneas `FALLA` son exactamente las copiadas una a una en la congelación, todas de caddy o mailpit, dentro de su fecha límite, con la referencia a Q17 y el triaje escrito de las CVE de Caddy. Una `FALLA` en api, postgres o redis, una línea distinta, una PARADA o un SIN CONCLUSION: no se lanza la primera medida. Una CVE nueva se decide por escrito, con errata y push, antes de esa medida; si es CRITICAL, o HIGH alcanzable sin autenticar desde una red expuesta, deciden los revisores. Las de mailpit no se despliegan: cuentan para comprobar que la lista está completa."
+
+### Preguntas abiertas que el ensayo tiene que contestar
+
+Hoy no hay respuesta para ninguna:
+
+- ¿Se conserva el `.Id` de una imagen tras `docker save`, borrarla y `docker load`? Si no, recargar un tar no sirve para seguir midiendo, porque el lanzador exige el `.Id` anotado. Se mira al final del paso 5.
+- ¿Sobrevive el digest de configuración a guardar en el PC, cargar en el VPS y volver a guardar allí? Es el supuesto del que depende el paso 6.
+- ¿Comparten las dos imágenes de la API las capas anteriores a la copia de `app/`? Lo da la caché de Docker, sin garantía.
+- ¿Trae la configuración de la imagen la entrada de `COPY app/` con el texto que busca `imagenes.py`? Si no, `construir --brazo` da `PARADA`.
+- ¿Cuánto tardan las construcciones, los `docker save` y las copias, y cuánto disco ocupan en el PC y en el VPS?

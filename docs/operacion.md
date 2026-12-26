@@ -338,6 +338,69 @@ La alternativa es una etiqueta anotada nueva por versión (por ejemplo, `producc
 
 `comprobar_push` (`tests/produccion/lanzar.py`) todavía compara con `refs/heads/main`: antes de cualquier prueba de producción hay que adaptarlo a la etiqueta y al SHA esperado (errata main-1). Lo mismo con C4 (`tests/produccion/lanzar.py:2509-2510`, llamado en `:2653`), que compara el HEAD del VPS con el del PC: hay que adaptarlo a la etiqueta antes de cualquier prueba de producción.
 
+### Escanear, medir y desplegar las mismas imágenes
+
+El paso 1 de "Primera vez" construye las imágenes en el momento de desplegar: son del mismo commit que se probó, pero de otra construcción. Este procedimiento las construye una sola vez y comprueba, en cada paso, que siguen siendo esas. Cómo se construyen y se miden está en [tests/estres/README.md](../tests/estres/README.md#medir-con-imágenes-ya-construidas---imagenes). Las rutas de ejemplo son las mismas.
+
+**Estado: el despliegue con este procedimiento todavía no se ha hecho.** La herramienta está escrita y probada sin Docker; antes hay un ensayo ([informe de pruebas, sección 10](informe-pruebas.md#10-ensayo-de-la-construcción-única-y-del-brazo-de-control-declaración-previa)) y la medida del candidato. Hasta entonces no cambia el procedimiento de "Actualizar". Cuándo se despliega lo decide la puerta de la campaña.
+
+#### Escanear las imágenes construidas
+
+En el **PC** (PowerShell, en la raíz del repositorio), en el commit del candidato o en uno posterior que solo cambie `docs/`, y antes de medir: si las imágenes no valen, se sabe antes de gastar las horas de la medida.
+
+```powershell
+python tests\security\verificar_escaneos.py --imagenes "C:\canario-medida\candidato\imagenes.json"
+```
+
+Es la misma batería, pero no construye la API, Caddy, PostgreSQL ni Redis: usa las anotadas en el JSON. Solo construye mailpit, que es de desarrollo. Antes de escanear comprueba el commit, el digest de configuración y el `.Id` de las seis, e imprime los seis digests y el SHA-256 del JSON; después, que la imagen que dice haber escaneado Trivy es la anotada; y al terminar, que los seis nombres y el commit no han cambiado. Rechaza el JSON del brazo de control, que no se despliega.
+
+Mientras corre `verificar_escaneos.py --imagenes` no se cambia de commit ni de rama en ese clon, ni se lanza `docker compose -p canario down` o `up --remove-orphans`: sus contenedores de e) y f) llevan la etiqueta de compose `canario`, que heredan de la imagen, y Compose los tomaría por suyos.
+
+Una opción mal escrita termina con código 2 y no reescribe `%TEMP%\verificacion_escaneos.txt`, que sigue siendo el de la ejecución anterior: en ese caso valen la consola y el código de salida del momento.
+
+#### Lo que no se puede ejecutar hasta desplegar
+
+Entre `imagenes.py construir` y el final del despliegue, en el PC, están prohibidos:
+
+- `docker compose down --rmi local` del proyecto `canario`, y `--rmi all` en cualquier caso;
+- cualquier `docker ... prune` (`system`, `image`, `builder`...).
+
+**Por qué.** Compose no decide qué borrar por el nombre de la imagen, sino por la etiqueta del proyecto que la construyó, y estas llevan la de `canario` aunque se llamen `canario_q13-*` (leído en el código de Compose, sin ejecutarlo). Por eso deberían sobrevivir a la limpieza de las pruebas de estrés y de los escaneos, que son otros proyectos (lo comprueba el ensayo), y no a la de `canario`. Un `prune` puede llevarse las que no usa ningún contenedor o la caché que comparten las dos construcciones. Para parar la pila local basta `docker compose -p canario down`.
+
+**Si se pierde una**, no se reconstruye: sería otra imagen. Se recarga su tar, y solo si su SHA-256 es el anotado:
+
+```powershell
+$datos = Get-Content -Raw "C:\canario-medida\candidato\imagenes.json" | ConvertFrom-Json
+$s = "redis"
+(Get-FileHash "C:\canario-medida\candidato\$s.tar" -Algorithm SHA256).Hash.ToLower() -eq $datos.servicios.$s.sha256_tar
+```
+
+Si da `True`, `docker load -i "C:\canario-medida\candidato\$s.tar"`. El digest y el `.Id` los comprueba la orden siguiente, `verificar_escaneos.py` o `lanzar.py` con `--imagenes`, que da PARADA si no son los anotados. Está sin comprobar que el `.Id` se conserve tras recargar; si no se conserva, la recarga no sirve para seguir midiendo.
+
+#### Desplegar las imágenes medidas (pendiente, sin ejecutar)
+
+Solo cuando lo permita la puerta de la campaña de medida. Es "Actualizar" con dos cambios: no se construye nada y, tras la carga, el VPS comprueba que tiene las seis imágenes medidas.
+
+1. En el **PC** (PowerShell, en la raíz del repositorio), en lugar del paso 1. `$v` son los 12 primeros caracteres del commit del candidato:
+
+   ```powershell
+   $v = "<12 caracteres>"
+   foreach ($s in "redis", "postgres", "api", "broker", "gestion", "caddy") { docker tag "canario_q13-${s}:$v" "canario-${s}:latest" }
+   docker save canario-redis:latest canario-postgres:latest canario-api:latest canario-broker:latest canario-gestion:latest canario-caddy:latest -o "$env:TEMP\canario-imagenes.tar"
+   scp "$env:TEMP\canario-imagenes.tar" ovh:canario-imagenes-nueva.tar
+   python tests\estres\imagenes.py orden-vps --imagenes "C:\canario-medida\candidato\imagenes.json" --nombres "canario-*:latest"
+   ```
+
+   La última no se conecta a ningún sitio: imprime el SHA-256 del JSON, que tiene que ser el publicado antes de medir, y una orden de bash de una sola línea con los seis nombres y los seis digests dentro.
+
+2. En el **VPS** (bash), lo de "Actualizar": el código en su etiqueta, las seis `:anterior` y el `docker load`. **Antes de rotar los ficheros y de arrancar nada**, se pega la orden impresa. Exporta cada imagen, lee su digest de configuración y lo compara:
+   - `IGUALES 6`: son las medidas, y se sigue.
+   - `DISTINTO`, con código 1 y las líneas que no coinciden: no se arranca. Un nombre que no se puede leer sale como `ILEGIBLE`. Los contenedores en marcha no han cambiado, pero `:latest` ya apunta a lo cargado: se devuelve a `:anterior` con la primera orden de "Revertir".
+
+   **Si es la primera actualización desde el 15 de diciembre de 2026**, `canario-redis:anterior` no existe ("Actualizar", punto 2): `redis` se quita de los dos bucles, el que crea las `:anterior` y el que vuelve a ellas.
+
+3. Arrancar con `--force-recreate` y comprobar que el `.Image` de cada contenedor es el `.Id` de su imagen, con la última orden de "Revertir". Las dos comprobaciones hacen falta: la del paso 2 dice que la imagen cargada es la medida, y esta, que es la que corre.
+
 ### Reconexión automática de Traefik
 
 Dokploy, cada vez que recrea su Traefik (al actualizarse o al cambiar sus ajustes), lo crea solo en su red, sin `canario_edge`, y no tiene ninguna opción para añadir redes (`traefik-setup.ts` de Dokploy v0.30.10). Sin esa conexión, los tres nombres dejan de responder. `despliegue/reconectar_traefik.py` compara cada minuto el estado real con el deseado y, si hace falta, vuelve a conectar Traefik con `10.88.1.2`. Si otro contenedor tiene esa IP, no toca nada y falla: podría ser alguien haciéndose pasar por Traefik ante Caddy. Los motivos, en el modelo de amenazas (6.20); las pruebas, en `verificar_despliegue.py`, g.
