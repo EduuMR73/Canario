@@ -4515,7 +4515,7 @@ class ParadaEnCurso(unittest.TestCase):
         """Lo que main necesita además: argumentos, precondiciones, topología de
         CPU, directorios temporales dentro de `e.raiz`, overrides, limpieza y el
         final (terminar lanza Fin en vez de salir del proceso)."""
-        def terminar_falso():
+        def terminar_falso(evidencia=None):
             raise self.Fin()
 
         parches = [mock.patch.object(sys, "argv", argv),
@@ -8498,6 +8498,12 @@ class SinLasOpcionesNuevas(MainConDocker):
         for texto in ("JSON", "canario_q13", "identidad", "brazo", "anotad"):
             self.assertEqual([x for x in lineas if texto in x], [], texto)
 
+    def test_sin_evidencia_no_hay_nada_nuevo(self):
+        with mock.patch.object(L, "Evidencia", side_effect=AssertionError("no se pidio --evidencia")):
+            lineas = self.bueno("--l2", "--t", "0.0196")
+        self.assertEqual([x for x in lineas if "videncia" in x or "INCOMPLETA" in x or "SHA-256" in x], [])
+        self.assertEqual((self.dir / "verificacion_estres.txt").read_text(encoding="utf-8").splitlines(), lineas)
+
 
 class ConImagenesFijadas(MainConDocker):
     @classmethod
@@ -8514,6 +8520,8 @@ class ConImagenesFijadas(MainConDocker):
         parche = mock.patch.object(L, "cargar_imagenes", lambda: self.img)
         parche.start()
         self.addCleanup(parche.stop)
+        self.evidencia = self.dir / "evidencia"
+        self.evidencia.mkdir()
         self.candidato = self.escribir_json("candidato.json", self.P)
         self.brazo = self.escribir_json("brazo.json", self.B, self.P)
 
@@ -8534,7 +8542,7 @@ class ConImagenesFijadas(MainConDocker):
         return ruta
 
     def args(self, ruta, *resto, modo="--l2"):
-        return [modo, "--t", "0.0196", "--imagenes", str(ruta), *resto]
+        return [modo, "--t", "0.0196", "--imagenes", str(ruta), "--evidencia", str(self.evidencia), *resto]
 
     def ir_a(self, commit):
         TI.git(self.repo, "switch", "-q", "--detach", commit)
@@ -8883,6 +8891,767 @@ class ConImagenesFijadas(MainConDocker):
         self.assertIn("FALLA l2: FALLA (murio un servicio de Canario)", lineas)
 
 
+class EvidenciaGuardada(MainConDocker):
+    """U10 (§5): main de verdad con --evidencia. Las repeticiones dejan los
+    ficheros de una prueba, con contenidos fijos, y el anti-fuga es el de
+    verdad: el doble de MainConDocker solo sirve a las demás pruebas."""
+
+    ESCANEAR_SALIDA = staticmethod(L.escanear_salida)
+    ESCANEAR_TEXTO = staticmethod(L.escanear_texto_final)
+    REPETICION = staticmethod(L.ejecutar_repeticion_fases)
+    # Contenido y SHA-256 escritos a mano (sha256sum).
+    FICHEROS: ClassVar[dict] = {
+        "log_api.txt": (b"api 1\n", "9282e6ce78a5ea42471d6ca1b279a420cb4daa2f6394816cbdf63a3f772eb657"),
+        "log_redis.txt": (b"redis 1\n", "130d10010a7af12cf41d32d4513a07640cbc363ab97afb536af110bb0e166300"),
+        "l2_rep1/k6.csv": (b"k6 1\n", "0840c24924e30c1d862f8e9fe01ed0107ef91d22d24319fc9f2689cff6cd1f6c")}
+    OK = "RESULTADO GLOBAL: OK"
+    NO_OK = "RESULTADO GLOBAL: NO OK (hay FALLA o SIN CONCLUSION)"
+
+    # El mismo montaje de --imagenes, sin heredar sus pruebas.
+    escribir_json = ConImagenesFijadas.escribir_json
+    args = ConImagenesFijadas.args
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.img = L.cargar_imagenes()
+
+    def setUp(self):
+        # Otros .Id: 32 cifras seguidas del 2 al 7 tienen la forma de un código de
+        # seguimiento, y aquí el anti-fuga es el de verdad.
+        ident = {"redis": "0", "postgres": "1", "api": "8", "broker": "8", "gestion": "8", "caddy": "a"}
+        parche = mock.patch.dict(ID_FIJADO, {s: "sha256:" + c * 64 for s, c in ident.items()})
+        parche.start()
+        self.addCleanup(parche.stop)
+        super().setUp()
+        self.evidencia = self.dir / "evidencia"
+        self.evidencia.mkdir()
+        self.candidato = self.escribir_json("candidato.json", self.P)
+        self.al_medir = lambda ej, rep: None
+        for parche in (mock.patch.object(L, "cargar_imagenes", lambda: self.img),
+                       mock.patch.object(L, "escanear_salida", self.ESCANEAR_SALIDA),
+                       mock.patch.object(L, "escanear_texto_final", self.ESCANEAR_TEXTO),
+                       mock.patch.object(L, "ejecutar_repeticion_fases", self.repeticion_con_ficheros)):
+            parche.start()
+            self.addCleanup(parche.stop)
+
+    def repeticion_con_ficheros(self, ej, modo, rep, n_reps):
+        hecha = self.repeticion(ej, modo, rep, n_reps)
+        if rep == 1:
+            for nombre, (contenido, _) in self.FICHEROS.items():
+                ruta = ej.salida / "rep1" / nombre
+                ruta.parent.mkdir(parents=True, exist_ok=True)
+                ruta.write_bytes(contenido)
+        self.al_medir(ej, rep)
+        return hecha
+
+    # --- lecturas ---
+    def origenes(self):
+        return set((self.dir / "tmp").glob("canario_estres_salida_*"))
+
+    def probar(self, *resto, modo="--l2"):
+        """(código, líneas, carpeta de evidencia o None, carpeta de origen) de una
+        prueba. El origen tiene que seguir ahí siempre."""
+        antes, guardadas = self.origenes(), set(self.evidencia.iterdir())
+        try:
+            codigo, lineas = self.correr(*self.args(self.candidato, *resto, modo=modo))
+        except KeyboardInterrupt:
+            # Si sale de main, unittest se pararía aquí sin decir qué falla.
+            self.fail("el Ctrl+C sale de main")
+        nuevos, nuevas = self.origenes() - antes, set(self.evidencia.iterdir()) - guardadas
+        self.assertLessEqual(len(nuevas), 1)
+        self.assertEqual(len(nuevos), 1)
+        origen = nuevos.pop()
+        carpeta = nuevas.pop() if nuevas else None
+        if carpeta is not None:
+            self.assertEqual(carpeta.name, origen.name)
+        return codigo, lineas, carpeta, origen
+
+    def buena(self, *resto, **opciones):
+        codigo, lineas, carpeta, origen = self.probar(*resto, **opciones)
+        if (codigo, lineas[-1]) != (0, self.OK) or carpeta is None or self.nombres(carpeta) != self.CERRADA:
+            self.fail(f"SIN CONCLUSION: el caso bueno no cierra la evidencia: {codigo} {lineas}")
+        return lineas, carpeta, origen
+
+    CERRADA: ClassVar[list] = ["SHA256SUMS.txt", "salida", "verificacion_estres.txt"]
+
+    @staticmethod
+    def nombres(carpeta):
+        return sorted(x.name for x in carpeta.iterdir())
+
+    @staticmethod
+    def contenido(carpeta):
+        return {x.relative_to(carpeta).as_posix(): x.read_bytes() for x in carpeta.rglob("*") if x.is_file()}
+
+    def fallos(self, lineas):
+        return [x for x in lineas if x.startswith(("FALLA", "SIN CONCLUSION", "PARADA", "ERROR"))]
+
+    def bloqueada_por(self, carpeta):
+        """La orden siguiente da PARADA antes de tocar Docker y no deja nada."""
+        antes = set(self.evidencia.iterdir())
+        self.parada_sin_pila("--evidencia: hay evidencia sin completar (INCOMPLETA.txt), se resuelve a mano antes de "
+                             f"seguir: {[str(carpeta)]}", *self.args(self.candidato))
+        self.assertEqual(self.docker.ordenes, [])
+        self.assertEqual(set(self.evidencia.iterdir()), antes)
+
+    # --- el caso bueno ---
+    def test_u10_la_copia_buena_cierra(self):
+        lineas, carpeta, origen = self.buena()
+        resultados = (origen / "resultados.json").read_bytes()
+        suma = hashlib.sha256(resultados).hexdigest()
+        self.assertEqual(self.contenido(carpeta / "salida"),
+                         {**{"rep1/" + n: c for n, (c, _) in self.FICHEROS.items()}, "resultados.json": resultados})
+        self.assertEqual(self.contenido(origen), self.contenido(carpeta / "salida"))
+        sumas = {n: s for n, (_, s) in self.FICHEROS.items()}
+        self.assertEqual((carpeta / "SHA256SUMS.txt").read_bytes().decode(),
+                         f"{sumas['l2_rep1/k6.csv']}  salida/rep1/l2_rep1/k6.csv\n"
+                         f"{sumas['log_api.txt']}  salida/rep1/log_api.txt\n"
+                         f"{sumas['log_redis.txt']}  salida/rep1/log_redis.txt\n"
+                         f"{suma}  salida/resultados.json\n")
+        lista = hashlib.sha256((carpeta / "SHA256SUMS.txt").read_bytes()).hexdigest()
+        # Lo último antes del resultado, y nada después.
+        self.assertEqual(lineas[-6:], ["=== evidencia: SHA-256 de origen",
+                                       f"   rep1/log_api.txt ({sumas['log_api.txt']})",
+                                       f"   rep1/l2_rep1/k6.csv ({sumas['l2_rep1/k6.csv']})",
+                                       f"   resultados.json ({suma})",
+                                       (f"PASA  evidencia: 4 ficheros copiados y comprobados en {carpeta}; "
+                                        f"SHA256SUMS.txt ({lista})"), self.OK])
+        self.assertEqual((carpeta / "verificacion_estres.txt").read_text(encoding="utf-8").splitlines(), lineas)
+        # Cerrada, no bloquea la siguiente, y la siguiente no la toca.
+        antes = self.contenido(carpeta)
+        for modo in ("--pico", "--l3b"):
+            with self.subTest(modo=modo):
+                self.docker.linea = LINEA_PRODUCCION_LITERAL if modo == "--l3b" else LINEA_ESTRES_LITERAL
+                self.buena(modo=modo)
+        self.assertEqual(self.contenido(carpeta), antes)
+
+    def test_u10_con_conservar_tambien_se_copia(self):
+        self.buena("--conservar")
+
+    def test_u10_un_fichero_que_falta_en_la_salida_se_dice(self):
+        def avisos(lineas):
+            return [x for x in lineas if "no hay ninguno" in x]
+
+        def en_cada_una(*sin):
+            """Los dos ficheros en las tres repeticiones, salvo los de `sin`."""
+            def medir(ej, rep):
+                for nombre in ("log_api.txt", "l2/k6.csv"):
+                    ruta = ej.salida / f"rep{rep}" / nombre
+                    ruta.parent.mkdir(parents=True, exist_ok=True)
+                    ruta.write_bytes(b"x\n")
+                if rep == 1:
+                    (ej.salida / "rep1" / "l2_rep1" / "k6.csv").unlink()
+                for falta in sin:
+                    if falta.startswith(f"rep{rep}/"):
+                        (ej.salida / falta).unlink()
+            return medir
+        self.al_medir = en_cada_una()
+        self.assertEqual(avisos(self.buena()[0]), [])
+        # Falta solo en una, en dos y en todas.
+        self.al_medir = en_cada_una("rep2/l2/k6.csv")
+        self.assertEqual(avisos(self.buena()[0]), ["   k6.csv: no hay ninguno en rep2"])
+        self.al_medir = en_cada_una("rep3/log_api.txt", *(f"rep{n}/l2/k6.csv" for n in (1, 2, 3)))
+        self.assertEqual(avisos(self.buena()[0]), ["   log_api.txt: no hay ninguno en rep3",
+                                                   "   k6.csv: no hay ninguno en rep1",
+                                                   "   k6.csv: no hay ninguno en rep2",
+                                                   "   k6.csv: no hay ninguno en rep3"])
+        # resultados.json es uno por prueba, y sin repeticiones se dice de la salida.
+        self.al_medir = lambda ej, rep: rep == 1 and shutil.rmtree(ej.salida / "rep1")
+        with mock.patch.object(L, "guardar_resultados",
+                               lambda salida, hechas: (salida / "docker_events.err").write_bytes(b"")):
+            self.assertEqual(avisos(self.buena()[0]), ["   log_api.txt: no hay ninguno en la salida",
+                                                       "   k6.csv: no hay ninguno en la salida",
+                                                       "   resultados.json: no hay ninguno en la salida"])
+
+    # --- el orden ---
+    def test_u10_el_orden_de_los_pasos(self):
+        """Lo que hay en la carpeta en cada momento: en cada orden de Docker, al
+        imprimir el resultado y al borrar INCOMPLETA.txt."""
+        self.buena()
+        previas, vistas = set(self.evidencia.iterdir()), []
+
+        def anotar(momento):
+            nuevas = set(self.evidencia.iterdir()) - previas
+            foto = self.nombres(nuevas.pop()) if nuevas else None
+            if not vistas or vistas[-1] != (momento, foto):
+                vistas.append((momento, foto))
+
+        ejecutar, imprimir, borrar = self.docker.ejecutar, L.p, pathlib.Path.unlink
+
+        def orden(args, timeout=900):
+            if args[0] == "docker":
+                anotar("up" if "up" in args else "limpieza" if "--rmi" in args else
+                       "antes" if not any(m in ("up", "despues") for m, _ in vistas) else "despues")
+            return ejecutar(args, timeout=timeout)
+
+        def linea(texto=""):
+            if texto.startswith(("=== evidencia", "PASA  evidencia", "RESULTADO GLOBAL")):
+                anotar(texto.split(":")[0])
+            imprimir(texto)
+
+        def unlink(ruta, *args, **kwargs):
+            if ruta.name == "INCOMPLETA.txt":
+                anotar("borrar")
+            return borrar(ruta, *args, **kwargs)
+        with mock.patch.object(L, "ejecutar", orden), mock.patch.object(L, "p", linea), \
+                mock.patch.object(pathlib.Path, "unlink", unlink):
+            codigo, lineas = self.correr(*self.args(self.candidato, "--repeticiones", "1"))
+        self.assertEqual(self.fallos(lineas), ["SIN CONCLUSION l2: SIN CONCLUSION (solo 1 repeticiones (A1 exige 3))"])
+        self.assertEqual(codigo, 1)
+        abierta, copiada = ["INCOMPLETA.txt"], ["INCOMPLETA.txt", "SHA256SUMS.txt", "salida"]
+        self.assertEqual(vistas, [
+            ("antes", None), ("up", abierta), ("despues", abierta), ("limpieza", abierta), ("despues", abierta),
+            ("=== evidencia", abierta), ("PASA  evidencia", copiada), ("RESULTADO GLOBAL", copiada),
+            ("borrar", [*copiada, "verificacion_estres.txt"])])
+
+    # --- antes de Docker ---
+    def test_u10_opciones(self):
+        self.buena()
+        ruta, carpeta = str(self.candidato), str(self.evidencia)
+        solo = "--imagenes solo vale con --l2, --l3b y --pico"
+        for argv, motivo in (
+                (["--l2", "--t", "0.0196", "--imagenes", ruta], "--imagenes exige --evidencia"),
+                (["--pico", "--t", "0.0196", "--imagenes", ruta], "--imagenes exige --evidencia"),
+                (["--l3b", "--t", "0.0196", "--imagenes", ruta], "--imagenes exige --evidencia"),
+                (["--l2", "--t", "0.0196", "--evidencia", carpeta], "--evidencia solo vale con --imagenes"),
+                (["--hash", "--evidencia", carpeta], "--evidencia solo vale con --imagenes"),
+                (["--l5", "--evidencia", carpeta], "--evidencia solo vale con --imagenes"),
+                (["--l5", "--imagenes", ruta, "--evidencia", carpeta], solo)):
+            with self.subTest(argv=argv):
+                self.parada_sin_pila(motivo, *argv)
+                self.assertEqual(self.docker.ordenes, [])
+
+    def test_u10_donde_no_puede_ir(self):
+        self.buena()
+        nube, fichero = self.dir / "nube", self.dir / "fichero"
+        fichero.write_bytes(b"")
+        casos = [(self.repo / "docs", "esta en el repo", None), (self.dir / "tmp", "esta en %TEMP%", None)]
+        for variable in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
+            casos.append((nube / variable, f"esta en %{variable}%", variable))
+            (nube / variable).mkdir(parents=True)
+        for ruta, motivo, variable in casos:
+            with self.subTest(motivo=motivo), mock.patch.dict(os.environ):
+                for otra in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
+                    os.environ.pop(otra, None)
+                self.evidencia = ruta
+                if variable is not None:
+                    # Control: sin la variable, la misma carpeta vale.
+                    self.buena()
+                    os.environ[variable] = str(ruta)
+                self.parada_sin_pila(f"--evidencia: el destino {ruta} {motivo}", *self.args(self.candidato))
+                self.assertEqual(self.docker.ordenes, [])
+        for ruta in (self.dir / "no_existe", fichero):
+            with self.subTest(ruta=ruta.name):
+                self.evidencia = ruta
+                self.parada_sin_pila(f"--evidencia: {ruta} no existe o no es una carpeta", *self.args(self.candidato))
+                self.assertEqual(self.docker.ordenes, [])
+        self.assertFalse((self.dir / "no_existe").exists())
+
+    def test_u10_dentro_de_otro_repositorio(self):
+        for nombre in ("clon", "worktree"):
+            for relativa in ("", "a/b"):
+                with self.subTest(nombre=nombre, relativa=relativa):
+                    clon = self.dir / f"{nombre}{len(relativa)}"
+                    self.evidencia = clon / relativa
+                    self.evidencia.mkdir(parents=True)
+                    # Control: sin .git, la misma carpeta vale.
+                    self.buena()
+                    if nombre == "clon":
+                        (clon / ".git").mkdir()
+                    else:
+                        (clon / ".git").write_bytes(b"gitdir: x\n")
+                    self.parada_sin_pila(f"--evidencia: {self.evidencia} esta dentro de un repositorio de git ({clon})",
+                                         *self.args(self.candidato))
+                    self.assertEqual(self.docker.ordenes, [])
+
+    def test_u10_una_incompleta_bloquea(self):
+        _, carpeta, _ = self.buena()
+        marca = carpeta / "INCOMPLETA.txt"
+        marca.write_bytes(b"")
+        self.bloqueada_por(carpeta)
+        # Declarada perdida (D2), ya no bloquea.
+        marca.rename(carpeta / "PERDIDA.txt")
+        self.buena()
+        # La propia carpeta de una prueba, dada por error como --evidencia.
+        (self.evidencia / "INCOMPLETA.txt").write_bytes(b"")
+        self.bloqueada_por(self.evidencia)
+        (self.evidencia / "INCOMPLETA.txt").unlink()
+        self.buena()
+        # Una que no se puede leer no es "ninguna pendiente".
+        real = os.listdir
+
+        def listar(ruta="."):
+            if pathlib.Path(ruta) == carpeta:
+                raise PermissionError("sin permiso")
+            return real(ruta)
+        with mock.patch.object(os, "listdir", listar):
+            self.parada_sin_pila("--evidencia: PermissionError: sin permiso", *self.args(self.candidato))
+        self.assertEqual(self.docker.ordenes, [])
+
+    # --- una PARADA de precondición no deja nada ---
+    def test_u10_una_precondicion_no_crea_nada(self):
+        self.buena()
+        antes = set(self.evidencia.iterdir())
+        nombre = f"canario_q13-redis:{self.P[:12]}"
+        with mock.patch.dict(self.docker.nombres, {nombre: [config_de("caddy"), ID_OTRA]}):
+            self.parada_sin_pila("digests distintos de los anotados en ['redis']", *self.args(self.candidato))
+        self.assertEqual(set(self.evidencia.iterdir()), antes)
+        # Las que llegan dentro del try de main, ya con las carpetas temporales.
+        def falla(*args):
+            raise L.Parada("origen simulado")
+        # La primera llamada a comprobar_literales_argon2 es la de main, fuera del try.
+        literales = mock.Mock(side_effect=[None, L.Parada("argon2")])
+        for parche, motivo, modo in (
+                (mock.patch.object(L, "comprobar_literales_argon2", literales), "argon2", "--l2"),
+                (mock.patch.object(L, "comprobar_origen_produccion", falla), "origen simulado", "--l3b"),
+                (mock.patch.object(L, "EventosDocker", falla), "origen simulado", "--l2")):
+            with self.subTest(motivo=motivo, modo=modo), parche:
+                codigo, lineas, carpeta, _ = self.probar(modo=modo)
+                self.assertEqual((codigo, carpeta), (1, None))
+                self.assertEqual(self.fallos(lineas), ["PARADA: " + motivo])
+                self.assertIn("   evidencia: la pila no llego a arrancar, no hay nada que guardar", lineas)
+                self.assertEqual([o for o in self.ordenes() if " up " in o], [])
+        self.buena()
+
+    def test_u10_se_abre_al_preparar_la_repeticion(self):
+        """Ni antes del bucle de repeticiones ni antes de la espera de medianoche
+        de l3b, que puede durar horas: un corte ahí no deja nada."""
+        self.buena()
+
+        def cortar(rep):
+            raise L.Parada("antes de preparar")
+        self.antes_de_repeticion = cortar
+        codigo, lineas, carpeta, _ = self.probar()
+        self.assertEqual((codigo, carpeta), (1, None))
+        self.assertEqual(self.fallos(lineas), ["PARADA: antes de preparar"])
+        self.antes_de_repeticion = lambda rep: None
+        # La espera, con la repetición de verdad y el reloj de la VM a las 23:50.
+        suelta, esperas = self.docker.suelta, []
+
+        def de_noche(args):
+            return (0, "2026-12-26T23:50:00Z\n") if args[-1] == "{{.SystemTime}}" else suelta(args)
+
+        def dormir(segundos):
+            esperas.append(segundos)
+            raise KeyboardInterrupt
+        eventos = types.SimpleNamespace(parar=lambda: None, ilegibles=0, copia=list)
+        with mock.patch.object(L, "ejecutar_repeticion_fases", self.REPETICION), \
+                mock.patch.object(L, "EventosDocker", lambda inicio, ruta: eventos), \
+                mock.patch.object(self.docker, "suelta", de_noche), mock.patch.object(L.time, "sleep", dormir):
+            codigo, lineas, carpeta, _ = self.probar(modo="--l3b")
+        if len(esperas) != 1 or esperas[0] < 600:
+            self.fail(f"SIN CONCLUSION: no se llega a la espera de medianoche: {esperas} {lineas}")
+        self.assertEqual((codigo, carpeta), (1, None))
+        self.assertEqual(self.fallos(lineas),
+                         ["PARADA: interrumpido con Ctrl+C (se limpia y se escribe lo medido hasta ahora)"])
+        self.assertIn("   evidencia: la pila no llego a arrancar, no hay nada que guardar", lineas)
+        self.buena()
+
+    def test_u10_abrir_nunca_pisa_ni_deja_restos(self):
+        self.buena()
+        real, escribir = tempfile.mkdtemp, self.img.escribir_nuevo
+        ajena = self.evidencia / "canario_estres_salida_repetida"
+        ajena.mkdir()
+        (ajena / "log_api.txt").write_bytes(b"de otra prueba\n")
+
+        def mkdtemp(*args, **kwargs):
+            if kwargs.get("prefix") != "canario_estres_salida_":
+                return real(*args, **kwargs)
+            carpeta = self.dir / "tmp" / "canario_estres_salida_repetida"
+            carpeta.mkdir()
+            return str(carpeta)
+        antes = set(self.evidencia.iterdir())
+        with mock.patch.object(tempfile, "mkdtemp", mkdtemp):
+            codigo, lineas = self.correr(*self.args(self.candidato))
+        self.assertEqual(codigo, 1)
+        self.assertEqual([x.split(": [")[0] for x in self.fallos(lineas)],
+                         ["PARADA: crear la carpeta de evidencia: FileExistsError"])
+        self.assertEqual([o for o in self.ordenes() if " up " in o], [])
+        self.assertEqual(self.contenido(ajena), {"log_api.txt": b"de otra prueba\n"})
+
+        for error, linea in (
+                (L.Parada("escribir INCOMPLETA.txt: disco lleno"), "PARADA: escribir INCOMPLETA.txt: disco lleno"),
+                (KeyboardInterrupt(),
+                 "PARADA: interrumpido con Ctrl+C (se limpia y se escribe lo medido hasta ahora)")):
+            def a_medias(ruta, texto, error=error):
+                if ruta.name == "INCOMPLETA.txt":
+                    ruta.write_bytes(b"")
+                    raise error
+                escribir(ruta, texto)
+            with self.subTest(linea=linea):
+                with mock.patch.object(self.img, "escribir_nuevo", a_medias):
+                    codigo, lineas, carpeta, _ = self.probar()
+                self.assertEqual((codigo, carpeta), (1, None))
+                self.assertEqual(self.fallos(lineas), [linea])
+                self.assertIn("   evidencia: la pila no llego a arrancar, no hay nada que guardar", lineas)
+                self.assertEqual([x for x in lineas if "INCOMPLETA.txt se queda" in x], [])
+                self.assertEqual([o for o in self.ordenes() if " up " in o], [])
+                self.assertEqual(set(self.evidencia.iterdir()), antes)
+        self.buena()
+
+    # --- la copia falla: antes del resultado, cuenta, y deja INCOMPLETA.txt ---
+    def comprobar_fallo_de_copia(self, parche, motivo, nombres):
+        with parche:
+            codigo, lineas, carpeta, origen = self.probar()
+        motivo = motivo.replace("CARPETA", str(carpeta)).replace("ORIGEN", str(origen))
+        self.assertEqual(codigo, 1)
+        self.assertEqual(self.fallos(lineas), ["FALLA evidencia: " + motivo])
+        self.assertEqual(lineas[-3:], ["FALLA evidencia: " + motivo,
+                                       f"   INCOMPLETA.txt se queda en {carpeta}; el origen sigue en {origen}", self.NO_OK])
+        # Lo demás del finally ha corrido entero.
+        self.assertIn("PASA  tras la limpieza, los seis nombres de imagen siguen con su .Id", lineas)
+        self.assertIn("PASA  la prueba no ha modificado el repo (git status igual al del arranque)", lineas)
+        self.assertIn(f"PASA  el commit no cambia durante la prueba ({self.C})", lineas)
+        self.assertEqual(self.nombres(carpeta), nombres)
+        if "verificacion_estres.txt" in nombres:
+            self.assertEqual((carpeta / "verificacion_estres.txt").read_text(encoding="utf-8").splitlines(), lineas)
+        if "INCOMPLETA.txt" in nombres:
+            self.assertEqual((carpeta / "INCOMPLETA.txt").read_text(encoding="utf-8"),
+                             f"Evidencia sin completar. El origen es {origen}\n"
+                             "La prueba siguiente da PARADA mientras exista este fichero. Se copia a mano lo que falte y "
+                             "se comprueba con los SHA-256 de la consola. Si la consola no los tiene, se comparan origen "
+                             "y copia, y se anota que no hay SHA-256 publicado. Si la consola no llega a RESULTADO "
+                             "GLOBAL, ni esta carpeta ni la consola se publican hasta revisarlas.\n")
+            self.bloqueada_por(carpeta)
+            (carpeta / "INCOMPLETA.txt").unlink()
+        self.al_medir = lambda ej, rep: None
+        self.buena()
+        return origen
+
+    def test_u10_una_copia_mala(self):
+        self.buena()
+        copiar, escribir, resumir = shutil.copytree, self.img.escribir_nuevo, self.img.sha256_fichero
+        a_medias = ["INCOMPLETA.txt", "salida", "verificacion_estres.txt"]
+
+        def con(cambio):
+            def copytree(origen, destino, *resto):
+                # copytree se llama a sí misma para las subcarpetas, con más argumentos.
+                copiar(origen, destino, *resto)
+                if not resto:
+                    cambio(pathlib.Path(destino) / "rep1")
+            return mock.patch.object(shutil, "copytree", copytree)
+
+        def lanza(error):
+            def copytree(origen, destino):
+                # Un trozo copiado y el corte.
+                pathlib.Path(destino).mkdir()
+                raise error
+            return mock.patch.object(shutil, "copytree", copytree)
+
+        def sin_espacio(carpeta):
+            (carpeta / "log_redis.txt").write_bytes(b"")
+            raise shutil.Error([("origen", "destino", "[Errno 28] No space left on device")])
+        disco_lleno = con(sin_espacio)
+
+        def sin_sumas(ruta, texto):
+            if ruta.name == "SHA256SUMS.txt":
+                raise L.Parada("escribir SHA256SUMS.txt: disco lleno")
+            escribir(ruta, texto)
+
+        def ilegible(ruta):
+            if ruta.name == "k6.csv":
+                raise L.Parada("leer k6.csv: PermissionError: x")
+            return resumir(ruta)
+        for parche, motivo, nombres in (
+                (con(lambda d: (d / "log_api.txt").write_bytes(b"api 2\n")),
+                 "la copia no es igual que el origen en ['rep1/log_api.txt']", a_medias),
+                (con(lambda d: (d / "log_redis.txt").unlink()),
+                 "la copia no es igual que el origen en ['rep1/log_redis.txt']", a_medias),
+                (con(lambda d: (d / "de_mas.txt").write_bytes(b"")),
+                 "la copia no es igual que el origen en ['rep1/de_mas.txt']", a_medias),
+                (lanza(OSError("sin permiso")), "copiar la carpeta de salida: OSError: sin permiso", a_medias),
+                # Con el disco lleno, copytree sigue con los demás y lanza al final.
+                (disco_lleno, ("copiar la carpeta de salida: Error: [('origen', 'destino', "
+                               "'[Errno 28] No space left on device')]"), a_medias),
+                (lanza(KeyboardInterrupt()), "interrumpido con Ctrl+C", a_medias),
+                (lanza(RuntimeError("raro")), "error inesperado: RuntimeError: raro", a_medias),
+                (mock.patch.object(self.img, "escribir_nuevo", sin_sumas), "escribir SHA256SUMS.txt: disco lleno",
+                 a_medias),
+                (mock.patch.object(self.img, "sha256_fichero", ilegible), "leer k6.csv: PermissionError: x",
+                 ["INCOMPLETA.txt", "verificacion_estres.txt"])):
+            with self.subTest(motivo=motivo):
+                origen = self.comprobar_fallo_de_copia(parche, motivo, nombres)
+                for nombre, (contenido, _) in self.FICHEROS.items():
+                    self.assertEqual((origen / "rep1" / nombre).read_bytes(), contenido)
+
+    def test_u10_un_origen_que_no_se_puede_copiar(self):
+        self.buena()
+        lstat, recorrer = os.lstat, os.walk
+
+        def con_enlace(ruta, **kwargs):
+            # Crear un enlace en Windows pide permisos: se simula su lstat.
+            real = lstat(ruta, **kwargs)
+            if pathlib.Path(ruta).name == "log_redis.txt":
+                return os.stat_result((0o120777, *real[1:]))
+            return real
+
+        def sin_permiso(raiz, onerror=None):
+            # Lo que hace os.walk con una carpeta que no puede listar.
+            for paso in recorrer(raiz):
+                if pathlib.Path(paso[0]).name == "l2_rep1":
+                    if onerror is not None:
+                        onerror(PermissionError("sin permiso"))
+                    continue
+                yield paso
+        solo_texto = ["INCOMPLETA.txt", "verificacion_estres.txt"]
+        for parche, motivo in (
+                (mock.patch.object(os, "lstat", con_enlace),
+                 f"{pathlib.Path('ORIGEN', 'rep1', 'log_redis.txt')} no es un fichero normal ni una carpeta"),
+                (mock.patch.object(os, "walk", sin_permiso),
+                 "leer la carpeta ORIGEN: PermissionError: sin permiso"),
+                (mock.patch.object(os, "walk", lambda raiz, onerror=None: iter(())),
+                 "la carpeta de salida ORIGEN esta vacia")):
+            with self.subTest(motivo=motivo):
+                self.comprobar_fallo_de_copia(parche, motivo, solo_texto)
+
+    def test_u10_una_junction_en_la_salida(self):
+        """Con una de verdad: para lstat es una carpeta, y copytree copiaría lo
+        que hay al otro lado."""
+        self.buena()
+        ajena, creadas = self.dir / "ajena", []
+        ajena.mkdir()
+        (ajena / "ajeno.txt").write_bytes(b"de otro sitio\n")
+
+        def enlazar(ej, rep):
+            if rep == 1:
+                junction = ej.salida / "rep1" / "junction"
+                r = subprocess.run(["cmd", "/c", "mklink", "/J", str(junction), str(ajena)], capture_output=True,
+                                   timeout=60, check=False)
+                if r.returncode == 0 and os.path.isjunction(junction):
+                    creadas.append(junction)
+                    self.addCleanup(lambda: os.path.isjunction(junction) and os.rmdir(junction))
+        self.al_medir = enlazar
+        try:
+            codigo, lineas, carpeta, origen = self.probar()
+        except FileNotFoundError as e:
+            self.fail(f"SIN CONCLUSION: no hay cmd para crear la junction: {e}")
+        if len(creadas) != 1:
+            self.fail("SIN CONCLUSION: el sistema no crea la junction")
+        self.assertEqual((codigo, lineas[-1]), (1, self.NO_OK))
+        self.assertEqual(self.fallos(lineas), [("FALLA evidencia: "
+                                                f"{origen / 'rep1' / 'junction'} no es un fichero normal ni una carpeta")])
+        self.assertEqual(self.nombres(carpeta), ["INCOMPLETA.txt", "verificacion_estres.txt"])
+        self.assertEqual(self.contenido(ajena), {"ajeno.txt": b"de otro sitio\n"})
+
+    @staticmethod
+    def sin_marca(carpeta, origen):
+        return (f"   INCOMPLETA.txt no esta en {carpeta}: la prueba siguiente no quedara bloqueada por ella; el origen "
+                f"sigue en {origen}")
+
+    def aviso_de_texto(self):
+        return (f"   copie {self.dir / 'verificacion_estres.txt'} antes de lanzar otra orden: la siguiente lo "
+                "sobrescribe, aunque de PARADA")
+
+    def test_u10_la_carpeta_tocada_a_mitad_de_prueba(self):
+        self.buena()
+
+        def quitar(ej, rep):
+            if rep == 2:
+                (self.evidencia / ej.salida.name / "INCOMPLETA.txt").unlink()
+        self.al_medir = quitar
+        codigo, lineas, carpeta, origen = self.probar()
+        motivo = f"falta INCOMPLETA.txt en {carpeta}: alguien ha tocado la carpeta durante la prueba"
+        self.assertEqual(codigo, 1)
+        self.assertEqual(self.fallos(lineas), ["FALLA evidencia: " + motivo] * 2)
+        self.assertEqual(lineas[-5:], ["FALLA evidencia: " + motivo, self.sin_marca(carpeta, origen), self.NO_OK,
+                                       "FALLA evidencia: " + motivo, self.aviso_de_texto()])
+        self.assertEqual([x for x in lineas if "se queda en" in x], [])
+        # Es verdad que no bloquea.
+        self.al_medir = lambda ej, rep: None
+        self.buena()
+        # No se rehace: una copia sin INCOMPLETA.txt parecería buena si se corta.
+        self.assertEqual(self.nombres(carpeta), [])
+
+    # --- después del resultado ---
+    def test_u10_un_fallo_despues_del_resultado(self):
+        self.buena()
+        resumir, borrar = self.img.sha256_fichero, pathlib.Path.unlink
+        texto = "verificacion_estres.txt"
+
+        def al_leer(accion):
+            def sha256_fichero(ruta):
+                if ruta.name == texto and ruta.parent != self.dir:
+                    accion(ruta)
+                return resumir(ruta)
+            return mock.patch.object(self.img, "sha256_fichero", sha256_fichero)
+
+        def lanza(error):
+            def accion(ruta):
+                raise error
+            return accion
+
+        def unlink(error):
+            def unlink_falso(ruta, *args, **kwargs):
+                if ruta.name == "INCOMPLETA.txt":
+                    raise error
+                return borrar(ruta, *args, **kwargs)
+            return mock.patch.object(pathlib.Path, "unlink", unlink_falso)
+
+        def sin_disco(ruta, *args, **kwargs):
+            if pathlib.Path(ruta).name == texto and "xb" in args:
+                raise OSError("disco lleno")
+            return open(ruta, *args, **kwargs)
+        for parche, motivo in (
+                (al_leer(lambda ruta: ruta.write_bytes(b"otra cosa")),
+                 "la copia de verificacion_estres.txt no es igual que el origen"),
+                (mock.patch.object(L, "open", sin_disco, create=True),
+                 "copiar verificacion_estres.txt: OSError: disco lleno"),
+                (al_leer(lanza(KeyboardInterrupt())), "interrumpido con Ctrl+C"),
+                (unlink(PermissionError("en uso")), "borrar INCOMPLETA.txt: PermissionError: en uso"),
+                (unlink(KeyboardInterrupt()), "interrumpido con Ctrl+C")):
+            with self.subTest(motivo=motivo):
+                with parche:
+                    codigo, lineas, carpeta, _ = self.probar()
+                # El resultado ya estaba dicho: se ve detrás y el código es 1.
+                self.assertEqual(lineas[-3:], [self.OK, "FALLA evidencia: " + motivo, self.aviso_de_texto()])
+                self.assertEqual(self.fallos(lineas), ["FALLA evidencia: " + motivo])
+                self.assertEqual(codigo, 1)
+                self.assertIn("INCOMPLETA.txt", self.nombres(carpeta))
+                self.assertEqual((self.dir / texto).read_text(encoding="utf-8").splitlines(), lineas[:-2])
+                self.bloqueada_por(carpeta)
+                (carpeta / "INCOMPLETA.txt").unlink()
+                self.buena()
+
+    # --- una prueba cortada también guarda lo suyo ---
+    def test_u10_una_prueba_cortada_se_guarda_entera(self):
+        self.buena()
+        for error, linea in (
+                (L.Parada("a mitad"), "PARADA: a mitad"),
+                (KeyboardInterrupt(), "PARADA: interrumpido con Ctrl+C (se limpia y se escribe lo medido hasta ahora)"),
+                (RuntimeError("raro"), "ERROR INESPERADO:")):
+            def cortar(ej, rep, error=error):
+                if rep == 2:
+                    raise error
+            self.al_medir = cortar
+            with self.subTest(linea=linea):
+                codigo, lineas, carpeta, origen = self.probar()
+                self.assertEqual((codigo, lineas[-1]), (1, self.NO_OK))
+                self.assertEqual([x.split("\n")[0] for x in self.fallos(lineas)], [linea])
+                self.assertEqual(self.nombres(carpeta), self.CERRADA)
+                self.assertEqual(self.contenido(carpeta / "salida"), self.contenido(origen))
+                self.assertIn("rep1/log_api.txt", self.contenido(origen))
+        self.al_medir = lambda ej, rep: None
+        self.buena()
+
+    def test_u10_un_segundo_ctrl_c_en_la_limpieza_la_deja_puesta(self):
+        """Ahí el Ctrl+C sale de main, como siempre: no se llega a copiar."""
+        self.buena()
+        antes = set(self.evidencia.iterdir())
+        self.docker.al_bajar = mock.Mock(side_effect=KeyboardInterrupt)
+        with self.assertRaises(KeyboardInterrupt):
+            self.correr(*self.args(self.candidato))
+        self.docker.al_bajar = lambda: None
+        carpeta, = set(self.evidencia.iterdir()) - antes
+        self.assertEqual(self.nombres(carpeta), ["INCOMPLETA.txt"])
+        self.bloqueada_por(carpeta)
+
+    # --- anti-fuga ---
+    def test_u10_sin_pasa_del_antifuga_no_se_publica(self):
+        lineas, carpeta, _ = self.buena()
+        aviso = ("   evidencia: NO_PUBLICAR.txt: el anti-fuga no da PASA; la consola tampoco se publica hasta "
+                 "revisarla")
+        self.assertNotIn(aviso, lineas)
+
+        def en_la_carpeta(ej, rep):
+            if rep == 1:
+                (ej.salida / "rep1" / "log_api.txt").write_text(ej.contrasena, encoding="utf-8")
+
+        def en_el_texto(ej, rep):
+            if rep == 1:
+                L.p("se escapa " + ej.contrasena)
+
+        def en_la_carpeta_y_corte(ej, rep):
+            en_la_carpeta(ej, rep)
+            raise L.Parada("a mitad")
+
+        def nada(ej, rep):
+            pass
+
+        def roto(ej):
+            raise OSError("roto")
+        marcada = ["NO_PUBLICAR.txt", *self.CERRADA]
+        for caso, al_medir, escaner in (
+                ("carpeta", en_la_carpeta, None), ("texto", en_el_texto, None),
+                ("carpeta con PARADA", en_la_carpeta_y_corte, None),
+                ("carpeta sin completar", nada, "escanear_salida"),
+                ("texto sin completar", nada, "escanear_texto_final"),
+                ("centinela del texto", nada, "buscar_en_bytes")):
+            self.al_medir = al_medir
+            parche = contextlib.nullcontext()
+            if escaner == "buscar_en_bytes":
+                real = L.buscar_en_bytes
+
+                def ciego(contenido, literales, patrones=(), real=real):
+                    # Solo el del texto lleva las líneas de la consola.
+                    return [] if b"=== commit" in contenido else real(contenido, literales, patrones)
+                parche = mock.patch.object(L, escaner, ciego)
+            elif escaner is not None:
+                parche = mock.patch.object(L, escaner, roto)
+            with self.subTest(caso=caso):
+                with parche:
+                    codigo, lineas, carpeta, _ = self.probar()
+                self.assertEqual(codigo, 1)
+                self.assertEqual(self.nombres(carpeta), marcada)
+                self.assertEqual((carpeta / "NO_PUBLICAR.txt").read_text(encoding="utf-8"),
+                                 "El anti-fuga de la carpeta o el del texto no dio PASA. Ni esta carpeta ni la consola "
+                                 "se publican hasta revisarlas.\n")
+                self.assertEqual(lineas[-2:], [aviso, self.NO_OK])
+                self.assertEqual([x for x in lineas if x.startswith("FALLA evidencia")], [])
+        self.al_medir = nada
+        self.buena()
+
+    def test_u10_no_publicar_aunque_falte_la_marca(self):
+        self.assertEqual([x for x in self.buena()[0] if "NO_PUBLICAR" in x], [])
+        for caso, nombres in (("marca", ["NO_PUBLICAR.txt"]), ("carpeta", None)):
+            def tocar(ej, rep, caso=caso):
+                if rep == 1:
+                    L.p("se escapa " + ej.contrasena)
+                    carpeta = self.evidencia / ej.salida.name
+                    (carpeta / "INCOMPLETA.txt").unlink()
+                    if caso == "carpeta":
+                        carpeta.rmdir()
+            self.al_medir = tocar
+            with self.subTest(caso=caso):
+                codigo, lineas, carpeta, origen = self.probar()
+                self.assertEqual(codigo, 1)
+                self.assertIn("   evidencia: NO_PUBLICAR.txt: el anti-fuga no da PASA; la consola tampoco se publica "
+                              "hasta revisarla", lineas)
+                self.assertEqual(None if carpeta is None else self.nombres(carpeta), nombres)
+                # La FALLA por la marca, una antes del resultado y otra después.
+                motivo = (f"FALLA evidencia: falta INCOMPLETA.txt en {self.evidencia / origen.name}: alguien ha tocado la "
+                          "carpeta durante la prueba")
+                self.assertEqual([x for x in lineas if x.startswith("FALLA")], [motivo] * 2)
+                self.assertEqual([x for x in lineas if x.startswith("   INCOMPLETA.txt")],
+                                 [self.sin_marca(self.evidencia / origen.name, origen)])
+
+    def test_u10_no_publicar_con_la_copia_rota_y_sin_poder_escribirlo(self):
+        self.buena()
+        escribir = self.img.escribir_nuevo
+
+        def en_el_texto(ej, rep):
+            if rep == 1:
+                L.p("se escapa " + ej.contrasena)
+
+        def sin_marca(ruta, texto):
+            if ruta.name == "NO_PUBLICAR.txt":
+                raise L.Parada("escribir NO_PUBLICAR.txt: disco lleno")
+            escribir(ruta, texto)
+        for parche, motivo, nombres in (
+                (mock.patch.object(shutil, "copytree", side_effect=KeyboardInterrupt), "interrumpido con Ctrl+C",
+                 ["INCOMPLETA.txt", "NO_PUBLICAR.txt", "verificacion_estres.txt"]),
+                (mock.patch.object(self.img, "escribir_nuevo", sin_marca), "escribir NO_PUBLICAR.txt: disco lleno",
+                 ["INCOMPLETA.txt", *self.CERRADA])):
+            with self.subTest(motivo=motivo):
+                self.al_medir = en_el_texto
+                with parche:
+                    codigo, lineas, carpeta, _ = self.probar()
+                self.assertEqual((codigo, lineas[-1]), (1, self.NO_OK))
+                self.assertEqual([x for x in lineas if x.startswith("FALLA")], ["FALLA evidencia: " + motivo])
+                self.assertEqual(self.nombres(carpeta), nombres)
+                self.bloqueada_por(carpeta)
+                (carpeta / "INCOMPLETA.txt").unlink()
+
+
 class MuerteDeLaApiEnL2(GuardaSinProcesos, unittest.TestCase):
     """U13, el tramo entre el evento y el veredicto: del die de la API en el
     stream de docker events a la FALLA de la repetición, sin sustituir
@@ -8926,7 +9695,7 @@ class CargaDeImagenes(MainConDocker):
         self.assertEqual(TI.IMG.Parada.__module__, "canario_estres_lanzar")
 
     def test_f7_un_imagenes_que_no_se_puede_cargar(self):
-        argv = ["--l2", "--t", "0.0196", "--imagenes", str(self.dir / "no_existe.json")]
+        argv = ["--l2", "--t", "0.0196", "--imagenes", str(self.dir / "no_existe.json"), "--evidencia", str(self.dir)]
         codigo, lineas = self.correr(*argv)
         if codigo != 1 or not any(x.startswith("PARADA: leer el JSON de imagenes: FileNotFoundError") for x in lineas):
             self.fail(f"SIN CONCLUSION: imagenes.py de verdad no llega a leer el JSON: {lineas}")
@@ -8960,8 +9729,8 @@ class CargaDeImagenes(MainConDocker):
         for nombre, impreso in (("no_existe.json", "no_existe.json"), ("no_existe_\u0142.json", "no_existe_\\u0142.json")):
             with self.subTest(nombre=nombre):
                 r = subprocess.run([sys.executable, "-B", str(self.repo / "tests" / "estres" / "lanzar.py"), "--l2", "--t",
-                                    "0.0196", "--imagenes", str(self.dir / nombre)], capture_output=True, timeout=120,
-                                   check=False, env=entorno)
+                                    "0.0196", "--imagenes", str(self.dir / nombre), "--evidencia", str(self.dir)],
+                                   capture_output=True, timeout=120, check=False, env=entorno)
                 lineas = r.stdout.decode("cp1252").splitlines()
                 self.assertEqual((r.returncode, r.stderr), (1, b""))
                 self.assertEqual(lineas[-1], "RESULTADO GLOBAL: NO OK (PARADA)")

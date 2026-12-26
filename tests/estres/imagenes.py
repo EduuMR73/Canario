@@ -192,9 +192,16 @@ def zonas_prohibidas():
 
 def motivo_destino(destino, zonas):
     """Motivo de PARADA del destino, o None. Las rutas se resuelven antes de
-    comparar: un enlace o un nombre corto de Windows no esconde la zona."""
+    comparar (motivo_zona): un enlace o un nombre corto de Windows no esconde la
+    zona."""
     if os.path.lexists(destino):
         return f"el destino {destino} ya existe: nunca se sobrescribe"
+    return motivo_zona(destino, zonas)
+
+
+def motivo_zona(destino, zonas):
+    """La parte de motivo_destino que no depende de si ya existe: la usa también
+    --evidencia de lanzar.py, cuya carpeta sirve para varias pruebas."""
     real = destino.resolve()
     for nombre, zona in zonas:
         if real.is_relative_to(zona.resolve()):
