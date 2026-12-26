@@ -6801,6 +6801,78 @@ def lineas_sonda_login_b(res, filas):
     return salida
 
 
+# Goodput de la sonda del login de B: un 401 cuenta si tardó 1500 ms o menos, el
+# SLO del login (SLO_RUTAS_MS). Es un literal propio, en segundos como el inicio y
+# el fin de la sonda. Es la misma cifra, pero no la misma medida: la sonda abre
+# una conexión por petición y toma el inicio antes de abrirla, así que su tiempo
+# incluye la conexión y el TLS; el SLO se compara con http_req_duration de k6
+# (leer_csv_fases), que no incluye el tiempo de conexión (ventana_de_peticion).
+GOODPUT_SONDA_B_S = 1.5
+
+
+def goodput_sonda_b(salida_rep, t0, fases, fin_vm_k6):
+    """Goodput de la sonda del login de B en la INUNDACION: cuántas respuestas
+    son un 401 con fin menos inicio de 1500 ms o menos. Información: no entra en
+    ningún veredicto ni en la validez.
+
+    Lee los mismos ficheros y aplica la misma regla que la fracción admitida
+    (resumir_sonda_login_b): si la sonda no concluye, None, nunca un 0. Una
+    omitida y una abandonada no tienen respuesta y no cuentan; se devuelven
+    aparte: las omitidas son de la INUNDACION (cada una lleva su hora) y las
+    abandonadas, de toda la repetición (el cierre solo trae el total). Un fin
+    anterior al inicio (un salto del reloj de la VM) no es una duración: ese 401
+    no cuenta y se dice en fin_antes. n incluye las de estado 0, que no
+    tuvieron respuesta HTTP (n0)."""
+    lineas, estado_sonda, motivo = leer_sonda_login_b(salida_rep)
+    if motivo is not None:
+        return None
+    res = resumir_sonda_login_b(lineas, estado_sonda, t0, fases, fin_vm_k6)
+    if res["motivo"] is not None:
+        return None
+    duraciones = [r["fin"] - r["inicio"] for r in res["respuestas"]
+                  if r["estado"] == 401 and fase_de_instante(r["inicio"], t0, fases) == "carga"]
+    return {"n": res["inundacion"]["n"], "n0": res["inundacion"]["n0"], "n401": res["inundacion"]["n401"],
+            "a_tiempo": sum(1 for d in duraciones if 0 <= d <= GOODPUT_SONDA_B_S),
+            "fin_antes": sum(1 for d in duraciones if d < 0),
+            "omitidas": res["omitidas_por_fase"]["carga"], "abandonadas": res["abandonadas"]}
+
+
+def publicar_goodput_sonda_b(titulo, goodput):
+    """La línea del goodput de una repetición o de la suma (información: solo
+    imprime). No repite el motivo de la sonda: puede llevar texto de su
+    registro y ya sale en su propia línea."""
+    cabecera = f"   {titulo}, goodput de la sonda del login de B en la INUNDACION (informacion)"
+    if goodput is None:
+        p(f"{cabecera}: sin dato (la sonda no concluye o no hay medida)")
+        return
+    p(f"{cabecera}: {goodput['a_tiempo']} de {goodput['n']} respuestas son 401 en 1500 ms o menos (401 en total "
+      f"{goodput['n401']}, {goodput['fin_antes']} de ellos sin contar por tener el fin anterior al inicio; con estado 0, "
+      f"sin respuesta HTTP, {goodput['n0']}); aparte: omitidas en la INUNDACION {goodput['omitidas']}, abandonadas al "
+      f"cerrar la sonda (toda la repeticion) {goodput['abandonadas']}")
+
+
+def sumar_goodput_sonda_b(repeticiones):
+    """La suma de las repeticiones con dato, o None si no lo tiene ninguna."""
+    con_dato = [g for g in repeticiones if g is not None]
+    return {c: sum(g[c] for g in con_dato) for c in con_dato[0]} if con_dato else None
+
+
+def informar_goodput_repeticion(rep, salida_rep, filas, t0, fases, fin_vm_k6):
+    """Calcula y publica el goodput de una repetición, y lo devuelve para la
+    suma. En una sola función para que aislar_informacion cubra las dos cosas:
+    si falla cualquiera, None, y la suma no cuenta un dato que no se publicó."""
+    # Sin peticiones de k6 no hubo inundación: un goodput alto no diría nada.
+    goodput = goodput_sonda_b(salida_rep, t0, fases, fin_vm_k6) if t0 is not None and filas else None
+    publicar_goodput_sonda_b(f"repeticion {rep}", goodput)
+    return goodput
+
+
+def informar_goodput_suma(goodputs, total):
+    """La suma de las repeticiones y cuántas la dan, de `total`."""
+    publicar_goodput_sonda_b(f"suma de {sum(1 for g in goodputs if g is not None)} de {total} repeticiones",
+                             sumar_goodput_sonda_b(goodputs))
+
+
 def esperar_ventana(periodo_s, minimo_s):
     """Si quedan menos de minimo_s segundos para que acabe la ventana actual
     (de periodo_s, alineada con el reloj UTC), espera a la siguiente. Reloj de
@@ -7346,6 +7418,11 @@ def analizar_repeticion_fases(ej, modo, rep, salida_rep, salida_k6, k6, fases, f
     if modo == "pico":
         aislar_informacion(f"repeticion {rep}, tasa de errores en el PICO", publicar_tasas_pico, rep, filas, datos, t0,
                            fases)
+    # En D2 la sonda del login de B no se lanza: ahí no hay goodput que publicar.
+    if usa_sonda_login_b(modo, ej.d2):
+        partes["l2"]["detalle"]["goodput_sonda_b"] = aislar_informacion(
+            f"repeticion {rep}, goodput de la sonda del login de B", informar_goodput_repeticion, rep, salida_rep, filas,
+            t0, fases, k6["fin_vm"])
     # t_ini (el valor final, tras la espera de medianoche) y fin_reposo_vm: el
     # tramo en que el lanzador toca la pila, para la franja de L7 (P-L7).
     return {"modo": modo, "repeticion": rep, "muertes": vig["muertes"], "reinicios": vig["reinicios"], "comun": comun,
@@ -7825,6 +7902,11 @@ def agregar_fases(modo, repeticiones, tamano_pedido, fallos_globales=(), control
                   + (f" = {texto_coma(n401 / n, 2)}" if n else "")
                   + f" frente a c/lambda = {texto_coma(C_LOGIN_HASH / TASA_INUNDACION_CONGELADA, 2)}; con 24 "
                   "respuestas por repeticion el error binomial es de unos 10 puntos y con 72, de unos 6")
+            goodputs = [d["goodput_sonda_b"] for d in detalles if "goodput_sonda_b" in d]
+            if goodputs:
+                # Información (I13): el goodput sumado, con cuántas repeticiones lo dan.
+                aislar_informacion("suma de las repeticiones, goodput de la sonda del login de B", informar_goodput_suma,
+                                   goodputs, len(repeticiones))
         if nombre in ("l2", "l3b-b", "l7"):
             if detalles and all("victimas" in d for d in detalles):
                 medianas = victimas_medianas([d["victimas"] for d in detalles])

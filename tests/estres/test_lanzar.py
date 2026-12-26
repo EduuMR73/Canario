@@ -7732,6 +7732,203 @@ class SondaDelLoginDeB(GuardaSinProcesos, unittest.TestCase):
         self.assertEqual(vistos(None), [{ID_K6}])
 
 
+class GoodputDeLaSondaDeB(GuardaSinProcesos, unittest.TestCase):
+    """Goodput de la sonda del login de B (I13, U12), a través de
+    analizar_repeticion_fases y con la sonda leída de sus ficheros. La BASE es
+    [T0 + 30, T0 + 150) y la INUNDACION, [T0 + 150, T0 + 270)."""
+
+    T0 = AnalisisSintetico.T0
+
+    def respuesta(self, segundo, estado, duracion_s, **cambios):
+        inicio = self.T0 + segundo
+        return json.dumps({"estado": estado, "inicio": inicio, "fin": inicio + duracion_s,
+                           "retry_after": "5" if estado == 503 else None, **cambios})
+
+    def sonda(self, carga, extra=(), omitidas=0, abandonadas=0):
+        """{fichero: texto}: 24 x 401 de 100 ms en la BASE y las de `carga`
+        [(estado, duracion en s)] cada 5 s desde el principio de la INUNDACION."""
+        lineas = [self.respuesta(30 + 5 * i, 401, 0.1) for i in range(24)]
+        lineas += [self.respuesta(150 + 5 * i, estado, dur) for i, (estado, dur) in enumerate(carga)]
+        n = len(lineas) + omitidas + abandonadas
+        lineas += [*extra, json.dumps({"cierre": "senal", "llegadas": n, "omitidas": omitidas,
+                                       "abandonadas": abandonadas})]
+        estado = {"lanzada": True, "id": "e" * 64, "codigo": 0, "oom": False, "fin": self.T0 + 400.0,
+                  "pasos": dict.fromkeys(("run", "stop", "wait", "logs", "inspect", "rm"), "ok"), "rm_confirmado": True}
+        return {"sonda_login_b.jsonl": "\n".join(lineas) + "\n", "sonda_login_b_estado.json": json.dumps(estado)}
+
+    @staticmethod
+    def goodputs(lineas):
+        return [x for x in lineas if "goodput" in x]
+
+    def repeticion(self, carga, rep=2, **opciones):
+        res, lineas = analizar_completa("l2", sonda=self.sonda(carga, **opciones), rep=rep)
+        return res, self.goodputs(lineas)
+
+    # 3 x 401 rápidos, 1 de 1500 ms justos, 1 de 1501 ms, 1 de 9 s y 18 x 503 rápidos: 24 respuestas,
+    # 6 x 401 y 4 a tiempo.
+    CARGA = ((401, 0.2),) * 3 + ((401, 1.5), (401, 1.501), (401, 9.0)) + ((503, 0.01),) * 18
+    SIN_DATO = ("   repeticion 2, goodput de la sonda del login de B en la INUNDACION (informacion): sin dato (la sonda "
+                "no concluye o no hay medida)")
+
+    def test_1500_cuenta_y_1501_no(self):
+        res, lineas = self.repeticion(self.CARGA)
+        self.assertEqual(lineas, [
+            ("   repeticion 2, goodput de la sonda del login de B en la INUNDACION (informacion): 4 de 24 respuestas son "
+             "401 en 1500 ms o menos (401 en total 6, 0 de ellos sin contar por tener el fin anterior al inicio; con "
+             "estado 0, sin respuesta HTTP, 0); aparte: omitidas en la INUNDACION 0, abandonadas al cerrar la sonda "
+             "(toda la repeticion) 0")])
+        self.assertEqual(res["veredictos"], {"l2": ("PASA", [])})
+        # Cada duración por separado: las otras 23 son 503.
+        for duracion, a_tiempo in ((1.499, 1), (1.5, 1), (1.50001, 0), (1.501, 0)):
+            with self.subTest(duracion):
+                _, lineas = self.repeticion(((401, duracion),) + ((503, 0.01),) * 23)
+                self.assertIn(f": {a_tiempo} de 24 respuestas son 401 en 1500 ms o menos (401 en total 1, 0 de ellos ", lineas[0])
+
+    def test_estado_0_y_fin_anterior_al_inicio_se_dicen(self):
+        # 2 x 401 a tiempo, 1 x 401 de 2 s, 3 x 401 con el fin medio segundo antes del inicio, 4 sin respuesta y 14 x 503.
+        carga = ((401, 0.2),) * 2 + ((401, 2.0),) + ((401, -0.5),) * 3 + ((0, 0.1),) * 4 + ((503, 0.01),) * 14
+        self.assertEqual(self.repeticion(carga)[1], [
+            ("   repeticion 2, goodput de la sonda del login de B en la INUNDACION (informacion): 2 de 24 respuestas son "
+             "401 en 1500 ms o menos (401 en total 6, 3 de ellos sin contar por tener el fin anterior al inicio; con "
+             "estado 0, sin respuesta HTTP, 4); aparte: omitidas en la INUNDACION 0, abandonadas al cerrar la sonda "
+             "(toda la repeticion) 0")])
+
+    def test_un_503_rapido_y_la_base_no_cuentan(self):
+        # Las 24 respuestas de la BASE son 401 de 100 ms: ninguna entra.
+        _, lineas = self.repeticion(((503, 0.01),) * 24)
+        self.assertIn(": 0 de 24 respuestas son 401 en 1500 ms o menos (401 en total 0, ", lineas[0])
+        # Control: los mismos 24 como 401 rápidos sí.
+        _, lineas = self.repeticion(((401, 0.01),) * 24)
+        self.assertIn(": 24 de 24 respuestas son 401 en 1500 ms o menos (401 en total 24, ", lineas[0])
+
+    def test_omitida_y_abandonada_no_cuentan(self):
+        # Una omitida en la INUNDACION, otra en la BASE y dos abandonadas: ni en el goodput ni en las respuestas.
+        extra = [json.dumps({"omitida": self.T0 + 200}), json.dumps({"omitida": self.T0 + 60})]
+        _, lineas = self.repeticion(self.CARGA, extra=extra, omitidas=2, abandonadas=2)
+        self.assertEqual(lineas, [
+            ("   repeticion 2, goodput de la sonda del login de B en la INUNDACION (informacion): 4 de 24 respuestas son "
+             "401 en 1500 ms o menos (401 en total 6, 0 de ellos sin contar por tener el fin anterior al inicio; con "
+             "estado 0, sin respuesta HTTP, 0); aparte: omitidas en la INUNDACION 1, abandonadas al cerrar la sonda "
+             "(toda la repeticion) 2")])
+
+    def test_sin_una_sonda_completa_es_sin_dato(self):
+        sin_fin = json.dumps({"estado": 401, "inicio": self.T0 + 200.5, "retry_after": None})
+        self.assertEqual(self.repeticion(self.CARGA, extra=[sin_fin])[1], [self.SIN_DATO])
+        # INUNDACION con 22 respuestas: el control de recuento tampoco deja publicar.
+        self.assertEqual(self.repeticion(((401, 0.2),) * 22)[1], [self.SIN_DATO])
+        casos = {"sin ficheros": {"sonda": None}, "sin reloj de fases": {"sonda": self.sonda(self.CARGA), "con_t0": False},
+                 "sin peticiones de k6": {"sonda": self.sonda(self.CARGA), "filas": []}}
+        for nombre, opciones in casos.items():
+            with self.subTest(nombre):
+                res, lineas = analizar_completa("l2", **opciones)
+                self.assertEqual(self.goodputs(lineas), [self.SIN_DATO])
+                self.assertIsNone(res["partes"]["l2"]["detalle"]["goodput_sonda_b"])
+        # Control: la misma sonda, entera, se publica.
+        self.assertIn(": 4 de 24 ", self.repeticion(self.CARGA)[1][0])
+
+    def test_el_motivo_de_la_sonda_no_se_repite(self):
+        # El nombre de un error no previsto viene del registro de la sonda: no sale en la línea del goodput.
+        _, lineas = self.repeticion(((401, 0.2),) * 23 + ((0, 0.2),))
+        self.assertIn(": 23 de 24 ", lineas[0])
+        raro = self.respuesta(265, 0, 0.2, error="TextoCrudo")
+        sonda = self.sonda(((401, 0.2),) * 23, extra=[raro])
+        sonda["sonda_login_b.jsonl"] = sonda["sonda_login_b.jsonl"].replace('"llegadas": 47', '"llegadas": 48')
+        _, todas = analizar_completa("l2", sonda=sonda)
+        self.assertEqual(self.goodputs(todas), [self.SIN_DATO])
+        # Control: la línea de siempre de la sonda sí lo dice, así que el error se leyó.
+        self.assertTrue(any("error no previsto: TextoCrudo" in x for x in todas), todas)
+        self.assertEqual(con_palabra_de_clave([*lineas, self.SIN_DATO]), [])
+        self.assertEqual(con_palabra_de_clave(["api sha256:0000"]), ["api sha256:0000"])
+
+    def test_solo_en_l2_y_nunca_en_d2(self):
+        sonda = self.sonda(self.CARGA)
+        for modo, d2 in (("l2", True), ("l3b", False), ("pico", False)):
+            with self.subTest(modo, d2=d2):
+                self.assertEqual(self.goodputs(analizar_completa(modo, sonda=sonda, d2=d2)[1]), [])
+        # Control: en L2 sin D2, una línea.
+        self.assertEqual(len(self.goodputs(analizar_completa("l2", sonda=sonda)[1])), 1)
+
+    def agregar(self, repeticiones):
+        lineas = []
+        with mock.patch.object(L, "p", lineas.append):
+            finales = L.agregar_fases("l2", repeticiones, 3)
+        return finales, self.goodputs(lineas)
+
+    def test_suma_de_las_repeticiones(self):
+        # A tiempo 4 + 23 + 1 = 28; respuestas 24 + 23 + 24 = 71; 401: 6 + 23 + 3 = 32; con el fin antes, 1; estado 0, 2.
+        reps = [self.repeticion(self.CARGA, rep=1)[0], self.repeticion(((401, 0.2),) * 23, rep=2, abandonadas=1)[0],
+                self.repeticion(((401, 1.5), (401, 1.501), (401, -0.5), (0, 0.1), (0, 0.1)) + ((503, 0.01),) * 19, rep=3)[0]]
+        finales, lineas = self.agregar(reps)
+        self.assertEqual(lineas, [
+            ("   suma de 3 de 3 repeticiones, goodput de la sonda del login de B en la INUNDACION (informacion): 28 de 71 "
+             "respuestas son 401 en 1500 ms o menos (401 en total 32, 1 de ellos sin contar por tener el fin anterior al "
+             "inicio; con estado 0, sin respuesta HTTP, 2); aparte: omitidas en la INUNDACION 0, abandonadas al cerrar la "
+             "sonda (toda la repeticion) 1")])
+        # Es información: el mismo veredicto final con la clave que sin ella.
+        self.assertEqual(finales, {"l2": ("PASA", [])})
+        for r in reps:
+            del r["partes"]["l2"]["detalle"]["goodput_sonda_b"]
+        self.assertEqual(self.agregar(reps), (finales, []))
+
+    def test_suma_con_repeticiones_sin_dato(self):
+        sin_dato = analizar_completa("l2", rep=2)[0]
+        buena = self.repeticion(self.CARGA, rep=1)[0]
+        _, lineas = self.agregar([buena, sin_dato, sin_dato])
+        self.assertEqual(lineas, [
+            ("   suma de 1 de 3 repeticiones, goodput de la sonda del login de B en la INUNDACION (informacion): 4 de 24 "
+             "respuestas son 401 en 1500 ms o menos (401 en total 6, 0 de ellos sin contar por tener el fin anterior al "
+             "inicio; con estado 0, sin respuesta HTTP, 0); aparte: omitidas en la INUNDACION 0, abandonadas al cerrar la "
+             "sonda (toda la repeticion) 0")])
+        # Con las tres sin dato, "sin dato" y no un 0.
+        _, lineas = self.agregar([sin_dato] * 3)
+        self.assertEqual(lineas, [
+            ("   suma de 0 de 3 repeticiones, goodput de la sonda del login de B en la INUNDACION (informacion): sin dato "
+             "(la sonda no concluye o no hay medida)")])
+
+    # --- un fallo del goodput no se lleva la repetición -----------------------------
+    LINEA_ERROR = "   repeticion {}, goodput de la sonda del login de B (informacion): sin dato (error: ValueError)"
+    LINEA_ERROR_SUMA = ("   suma de las repeticiones, goodput de la sonda del login de B (informacion): sin dato (error: "
+                        "ValueError)")
+
+    def test_un_fallo_deja_su_linea_y_las_tres_repeticiones(self):
+        sonda = self.sonda(self.CARGA)
+        sanos, lineas = tres_repeticiones("l2", sonda=sonda)
+        # Control: sin inyección, una línea normal por repetición y la suma.
+        self.assertEqual((sanos, len(self.goodputs(lineas))), ({"l2": ("PASA", [])}, 4))
+        self.assertEqual([x for x in lineas if "error:" in x], [])
+        por_repeticion = [self.LINEA_ERROR.format(n) for n in (1, 2, 3)]
+        suma_sin_dato = ("   suma de 0 de 3 repeticiones, goodput de la sonda del login de B en la INUNDACION "
+                         "(informacion): sin dato (la sonda no concluye o no hay medida)")
+        casos = {"goodput_sonda_b": [*por_repeticion, suma_sin_dato],
+                 "publicar_goodput_sonda_b": [*por_repeticion, self.LINEA_ERROR_SUMA],
+                 "sumar_goodput_sonda_b": [*self.goodputs(lineas)[:3], self.LINEA_ERROR_SUMA]}
+        for funcion, esperadas in casos.items():
+            with self.subTest(funcion), con_fallo(funcion, ValueError("TextoCrudo de la sonda")):
+                finales, con = tres_repeticiones("l2", sonda=sonda)
+                self.assertEqual(finales, sanos)
+                self.assertEqual(self.goodputs(con), esperadas)
+                self.assertEqual([x for x in con if "TextoCrudo" in x], [])
+
+    def test_un_fallo_deja_none_en_el_detalle(self):
+        for funcion in ("goodput_sonda_b", "publicar_goodput_sonda_b"):
+            with self.subTest(funcion), con_fallo(funcion, ValueError("x")):
+                res, _ = self.repeticion(self.CARGA)
+                self.assertIsNone(res["partes"]["l2"]["detalle"]["goodput_sonda_b"])
+        # Control: sin inyección hay dato.
+        self.assertEqual(self.repeticion(self.CARGA)[0]["partes"]["l2"]["detalle"]["goodput_sonda_b"]["a_tiempo"], 4)
+
+    def test_parada_y_ctrl_c_se_propagan(self):
+        buena = self.repeticion(self.CARGA)[0]
+        for excepcion in (L.Parada("orden de parar"), KeyboardInterrupt()):
+            for funcion in ("goodput_sonda_b", "publicar_goodput_sonda_b"):
+                with self.subTest(funcion, excepcion=type(excepcion).__name__), con_fallo(funcion, excepcion), \
+                        self.assertRaises(type(excepcion)):
+                    self.repeticion(self.CARGA)
+            with self.subTest("suma", excepcion=type(excepcion).__name__), \
+                    con_fallo("sumar_goodput_sonda_b", excepcion), self.assertRaises(type(excepcion)):
+                self.agregar([buena] * 3)
+
+
 class FranjaDeL7(GuardaSinProcesos, unittest.TestCase):
     """Franja de L7 (P-L7; apartado 5 del brief de la tanda 3). D = 2026-11-30 00:00 UTC."""
 
