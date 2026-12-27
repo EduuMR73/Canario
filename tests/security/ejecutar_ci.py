@@ -8,8 +8,8 @@ del runner, y al log solo pasa lo que supera el filtro.
 
 Artefactos (plan C7 + SBOM v2.2, §1.2), lista cerrada que vigila
 verificar_ci.py: junit-<job> en los 19 jobs que publican con
-publicar_y_comprobar (las 16 baterías, funcionales, pip_audit y npm_audit) y
-sbom en escaneos. Invariante: el artefacto lleva exactamente lo que publicó
+publicar_y_comprobar (las 16 baterías, funcionales, pip_audit y npm_audit),
+sbom en escaneos y cobertura en unitarios. Invariante: el artefacto lleva exactamente lo que publicó
 este script, filtrado por sus detectores, sin el enmascarado del runner de
 GitHub, que no se aplica a los artefactos. El junit y el resumen del paso
 llevan las líneas que este script imprimió en el log; el runner enmascara
@@ -22,7 +22,10 @@ es un literal público del repositorio, sin fuga. Causa (las MaskHints del
 runner) no confirmada. EXCEPCIÓN ESCRITA a "solo sale lo que ya estaba en el
 log público" (plan C7 v2, §5): el SBOM no es un log y sale entero, pero solo
 los seis ficheros de SBOM_PUBLICABLES, saneados por listas cerradas
-(sbom_publicable) y todo o nada. Ningún workflow descarga artefactos.
+(sbom_publicable) y todo o nada. SEGUNDA EXCEPCIÓN, por lo mismo: el XML de
+cobertura de unitarios (publicar_cobertura) sale entero, con sus líneas
+pasadas por los dos detectores; solo lleva rutas de app/, números de línea y si
+se ejecutaron, y el código ya es público. Ningún workflow descarga artefactos.
 
 Subórdenes:
     bateria <nombre>    una de las 16 baterías de tests/security
@@ -414,6 +417,16 @@ MOTIVOS_SBOM = ("no existe", "BOM delante", "UTF-8 invalido", "JSON invalido", "
                 "estructura fuera de las listas cerradas", "propiedad fuera de la lista",
                 "ImageID ausente, repetido o con otra forma", "metadata.component.name distinto del literal",
                 "subcadena de secreto", "secreto exacto")
+
+# Cobertura de las pruebas unitarias: el informe que deja
+# verificar_unitarios.py b2), que se publica como el artefacto cobertura.
+# Copia literal de COBERTURA_XML de esa batería; verificar_ci.py compara las
+# dos por AST.
+ORIGEN_COBERTURA = pathlib.Path(tempfile.gettempdir()) / "canario_cobertura.xml"
+# El comienzo del XML: el prólogo (XML 1.0 y, si declara codificación, UTF-8,
+# porque con otra un lector vería un texto distinto del que miran los
+# detectores) y, justo detrás, la raíz <coverage.
+PATRON_COBERTURA = re.compile(r'<\?xml version="1\.0"(?: encoding="(?:UTF|utf)-8")? ?\?>\s*<coverage[\s>]')
 
 
 class Parada(Exception):
@@ -1024,7 +1037,8 @@ def destinos_del_runner():
     sube ci.yml (verificar_ci.py exige sus rutas literales)."""
     base = pathlib.Path(os.environ["RUNNER_TEMP"])
     return {"informes": base / "informes", "resumen": pathlib.Path(os.environ["GITHUB_STEP_SUMMARY"]),
-            "origen_sbom": DIR_SBOM_ESCANEOS, "sbom": base / "sbom", "nombres_sbom": SBOM_PUBLICABLES}
+            "origen_sbom": DIR_SBOM_ESCANEOS, "sbom": base / "sbom", "nombres_sbom": SBOM_PUBLICABLES,
+            "origen_cobertura": ORIGEN_COBERTURA, "cobertura": base / "cobertura"}
 
 
 # ---------------------------------------------------------------------------
@@ -1221,6 +1235,55 @@ def publicar_sbom(origen, destino, formas, nombres, lector=leer_sbom):
     destino.mkdir(mode=0o700, parents=True, exist_ok=True)
     for nombre, datos, _ in validos:
         (destino / f"{nombre}.cdx.json").write_bytes(datos)
+    return lineas
+
+
+# ---------------------------------------------------------------------------
+# Cobertura publicada: el XML de unitarios, con las mismas garantías que el
+# SBOM (los mismos bytes que se validan, sin enlaces y nada si algo falla).
+# ---------------------------------------------------------------------------
+
+def motivo_cobertura(datos, formas):
+    """Por qué no se puede publicar el XML de cobertura, o None si se puede.
+    El motivo sale de textos fijos y números, nunca del contenido. Tampoco
+    nombra la subcadena que hizo saltar el detector de forma: esta línea va
+    también al junit, que pasa por el mismo detector, y con "secret=" en ella
+    el junit entero no se escribiría."""
+    if datos is None:
+        return "no existe"
+    try:
+        informe = datos.decode("utf-8")
+    except UnicodeDecodeError:
+        return "UTF-8 invalido"
+    # coverage no escribe ninguno de los dos: un DOCTYPE o una entidad harían
+    # que quien abra el informe leyera algo que aquí no se ve.
+    if "<!DOCTYPE" in informe or "<!ENTITY" in informe:
+        return "DOCTYPE o ENTITY"
+    if PATRON_COBERTURA.match(informe) is None:
+        return "la raiz no es coverage"
+    for indice, renglon in enumerate(informe.split("\n")):
+        if detector_exacto(renglon, formas):
+            return f"posible secreto, detector exacto, linea {indice}"
+        if detector_forma(renglon) is not None:
+            return f"posible secreto, detector de forma, linea {indice}"
+    return None
+
+
+def publicar_cobertura(origen, destino, formas, lector=leer_sbom):
+    """Valida el XML de cobertura y escribe esos mismos bytes, leídos una vez,
+    en destino/cobertura.xml (de ahí lo sube ci.yml). leer_sbom rechaza un
+    enlace simbólico y lo que no es un fichero normal. Si algo no pasa, una
+    línea SIN CONCLUSION y ningún fichero: la subida falla y el job queda en
+    rojo. Devuelve las líneas para el log y el resumen."""
+    datos = lector(origen)
+    motivo = motivo_cobertura(datos, formas)
+    if motivo is not None:
+        return [f"SIN CONCLUSION cobertura: {motivo}"]
+    huella = hashlib.sha256(datos).hexdigest()
+    lineas, filtrado = publicar_bateria("cobertura", [f"PASA  cobertura: fichero sha256:{huella}"], formas)
+    if not filtrado:
+        destino.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (destino / "cobertura.xml").write_bytes(datos)
     return lineas
 
 
@@ -1502,9 +1565,10 @@ def temporal_del_runner(nombre):
 def publicar_y_comprobar(nombre, job, codigo, datos, marcas, formas, destinos):
     """Publica lo filtrado y las comprobaciones propias, y deja los informes
     del job (C7): el junit y el resumen del paso con esas mismas líneas y, en
-    escaneos, el SBOM saneado. Con el filtro saltado no se publica nada del
-    SBOM (su directorio queda vacío y la subida falla) y los informes solo
-    llevan la línea del filtro. Devuelve True si OK."""
+    escaneos, el SBOM saneado y, en unitarios, el XML de cobertura. Con el
+    filtro saltado no se publica nada del SBOM ni de la cobertura (su
+    directorio queda vacío y la subida falla) y los informes solo llevan la
+    línea del filtro. Devuelve True si OK."""
     lineas, filtrado = publicar_bateria(nombre, filtrar(datos, marcas), formas)
     for linea in lineas:
         p(linea)
@@ -1520,6 +1584,11 @@ def publicar_y_comprobar(nombre, job, codigo, datos, marcas, formas, destinos):
         # vulnerabilidades. Con el filtro saltado, nunca.
         if nombre == "escaneos":
             propias += publicar_sbom(destinos["origen_sbom"], destinos["sbom"], formas, destinos["nombres_sbom"])
+        # Igual que el SBOM: con la batería en rojo se publica (un suelo que
+        # no se cumple se estudia con el informe delante), con el filtro
+        # saltado nunca.
+        if nombre == "unitarios":
+            propias += publicar_cobertura(destinos["origen_cobertura"], destinos["cobertura"], formas)
         for linea in propias:
             p(linea)
     # Los informes llevan exactamente lo publicado: lineas (con el filtro
@@ -2576,7 +2645,8 @@ def autoprueba():
     def destinos_prueba(base, nombres=("api",)):
         (base / "origen").mkdir(exist_ok=True)
         return {"informes": base / "informes", "resumen": base / "resumen.md", "origen_sbom": base / "origen",
-                "sbom": base / "sbom", "nombres_sbom": nombres}
+                "sbom": base / "sbom", "nombres_sbom": nombres,
+                "origen_cobertura": base / "origen" / "canario_cobertura.xml", "cobertura": base / "cobertura"}
 
     def tubo(nombre, codigo, datos, base, nombres=("api",)):
         capturada = io.StringIO()
@@ -2776,6 +2846,107 @@ def autoprueba():
         b'{"name": "aquasecurity:trivy:FilePath", "value": "/lock/package-lock.json"}]}], ')})
              == (["SIN CONCLUSION sbom: spa (propiedad fuera de la lista)"], {}), control_spa,
              "sbom: un FilePath en un componente de la SPA da SIN CONCLUSION (propiedad fuera de la lista) y ningun fichero")
+
+    # -- Cobertura publicada (unitarios, b2) ----------------------------------
+    # Control: un XML literal con la forma del de coverage 7.18.0 (prólogo,
+    # raíz, un paquete y un fichero). Su sha256 se calculó fuera (sha256sum) y
+    # se pegó a mano. Cada negativo cambia una sola cosa del control.
+    xml_cobertura = (
+        b'<?xml version="1.0" ?>\n'
+        b'<coverage version="7.18.0" timestamp="1798387200000" lines-valid="2" lines-covered="1" line-rate="0.5" '
+        b'branches-covered="0" branches-valid="0" branch-rate="0" complexity="0">\n'
+        b'\t<packages>\n\t\t<package name="." line-rate="0.5" branch-rate="0" complexity="0">\n\t\t\t<classes>\n'
+        b'\t\t\t\t<class name="tokens.py" filename="tokens.py" complexity="0" line-rate="0.5" branch-rate="0">\n'
+        b'\t\t\t\t\t<methods/>\n\t\t\t\t\t<lines>\n\t\t\t\t\t\t<line number="1" hits="1"/>\n'
+        b'\t\t\t\t\t\t<line number="2" hits="0"/>\n\t\t\t\t\t</lines>\n\t\t\t\t</class>\n\t\t\t</classes>\n'
+        b'\t\t</package>\n\t</packages>\n</coverage>\n'
+    )
+    sha_cobertura = "8cf338a7156db87e145b935fc906283333f9bc573a0b728e3d9056bbdf0754ec"
+    linea_cobertura = "PASA  cobertura: fichero sha256:" + sha_cobertura
+    cobertura_secret = xml_cobertura.replace(b'name="tokens.py"', b'name="tokens.py secret=x"')
+
+    def publicado_en(base):
+        """El sha256 de lo publicado en base/cobertura, o None si no hay nada."""
+        destino = base / "cobertura" / "cobertura.xml"
+        return hashlib.sha256(destino.read_bytes()).hexdigest() if destino.exists() else None
+
+    def cobertura_prueba(contenido, formas_prueba=frozenset(), lector=leer_sbom):
+        """publicar_cobertura sobre un origen con contenido (None: sin
+        fichero). Devuelve las líneas y el sha256 de lo publicado."""
+        with tempfile.TemporaryDirectory() as temporal:
+            base = pathlib.Path(temporal)
+            if contenido is not None:
+                (base / "origen.xml").write_bytes(contenido)
+            return (publicar_cobertura(base / "origen.xml", base / "cobertura", formas_prueba, lector),
+                    publicado_en(base))
+
+    control_cobertura = cobertura_prueba(xml_cobertura) == ([linea_cobertura], sha_cobertura)
+    caso(control_cobertura, "cobertura: el XML de control se publica con su linea literal y su sha256")
+    for variante, motivo_literal, texto in (
+            (cobertura_secret, "posible secreto, detector de forma, linea 5", "una linea secret="),
+            (None, "no existe", "un informe que no existe"),
+            (xml_cobertura.replace(b"<coverage version", b'<!DOCTYPE coverage SYSTEM "x">\n<coverage version'),
+             "DOCTYPE o ENTITY", "un DOCTYPE"),
+            (xml_cobertura.replace(b"\t<packages>", b'<!ENTITY a "b">\t<packages>'), "DOCTYPE o ENTITY", "un ENTITY"),
+            (xml_cobertura.replace(b"<coverage version", b"<otra version"), "la raiz no es coverage", "otra raiz"),
+            (xml_cobertura.replace(b'"1.0" ?>', b'"1.0" encoding="UTF-7"?>'), "la raiz no es coverage",
+             "un prologo con otra codificacion"),
+            (xml_cobertura.replace(b'name="tokens.py"', b'name="tokens\xff.py"'), "UTF-8 invalido",
+             "un byte UTF-8 invalido")):
+        negativo(cobertura_prueba(variante) == ([f"SIN CONCLUSION cobertura: {motivo_literal}"], None),
+                 control_cobertura, f"cobertura: {texto} da SIN CONCLUSION y ningun fichero")
+    negativo(cobertura_prueba(xml_cobertura, frozenset({"tokens.py"}))
+             == (["SIN CONCLUSION cobertura: posible secreto, detector exacto, linea 5"], None), control_cobertura,
+             "cobertura: un secreto exacto en el XML da SIN CONCLUSION y ningun fichero")
+
+    def cobertura_que_cambia(ruta):
+        leidos = ruta.read_bytes()
+        ruta.write_bytes(cobertura_secret)
+        return leidos
+
+    negativo(cobertura_prueba(xml_cobertura, lector=cobertura_que_cambia) == ([linea_cobertura], sha_cobertura),
+             control_cobertura, "cobertura: se publican los bytes leidos una vez aunque el origen cambie despues")
+    # Un enlace simbólico a un XML bueno: publicaría un fichero de otro sitio.
+    with tempfile.TemporaryDirectory() as temporal:
+        base = pathlib.Path(temporal)
+        (base / "bueno.xml").write_bytes(xml_cobertura)
+        try:
+            (base / "origen.xml").symlink_to(base / "bueno.xml")
+        except OSError:
+            # Windows sin el modo de desarrollador no deja crear enlaces.
+            no_ejecutado("cobertura: un enlace simbolico no se publica (no se pudo crear el enlace)")
+        else:
+            negativo(publicar_cobertura(base / "origen.xml", base / "cobertura", frozenset())
+                     == ["SIN CONCLUSION cobertura: no existe"] and publicado_en(base) is None, control_cobertura,
+                     "cobertura: un enlace simbolico no se publica")
+
+    # El camino real, por publicar_y_comprobar.
+    def tubo_unitarios(contenido, codigo, datos):
+        """tubo() con el informe de cobertura en su origen. Devuelve lo de
+        tubo y el sha256 de lo publicado."""
+        with tempfile.TemporaryDirectory() as temporal:
+            base = pathlib.Path(temporal)
+            (base / "origen").mkdir()
+            (base / "origen" / "canario_cobertura.xml").write_bytes(contenido)
+            return tubo("unitarios", codigo, datos, base), publicado_en(base)
+
+    salida_roja = b"   C1: 3 entradas comprobadas\nFALLA b2) x\nRESULTADO GLOBAL: NO OK\n"
+    rojo, publicado_rojo = tubo_unitarios(xml_cobertura, 1, salida_roja)
+    control_rojo = rojo[0] is False and rojo[1][-1:] == [linea_cobertura] and publicado_rojo == sha_cobertura
+    negativo(control_rojo, control_cobertura, "cobertura: con la bateria unitarios NO OK el informe se publica")
+    # Sin nombrar la subcadena, el junit del job se escribe igual y dice que
+    # la cobertura no se publicó (motivo_cobertura).
+    con_secreto, publicado_secreto = tubo_unitarios(cobertura_secret, 0, b"   C1: 3 entradas comprobadas\n"
+                                                                         b"RESULTADO GLOBAL: OK\n")
+    negativo(con_secreto[0] is False and publicado_secreto is None
+             and 'name="SIN CONCLUSION cobertura: posible secreto, detector de forma, linea 5"><error '
+             in (con_secreto[2] or ""), control_rojo,
+             "cobertura: con el informe rechazado el job sale en rojo y su junit lo dice")
+    filtrada_cob, publicado_filtrada = tubo_unitarios(xml_cobertura, 0, b"PASA  b) uno secret=x\n"
+                                                                        b"RESULTADO GLOBAL: OK\n")
+    negativo(filtrada_cob[1] == [("SIN CONCLUSION filtro: posible secreto en la salida de unitarios "
+                                  "(forma: secret=, linea 0)")] and publicado_filtrada is None, control_rojo,
+             "cobertura: con el filtro de la bateria saltado no se publica")
 
     # -- C1: modos_montaje (W2, W3, S2, S4, .git, enlace duro, D14 y el
     # escritor de datos.json del plan v8) --------------------------------------

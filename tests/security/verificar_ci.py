@@ -21,13 +21,15 @@ orden de apt como doble literal, redis en producción, las formas cerradas de e)
 y los pares de su comparador), y B: los overrides de spa/package.json con la
 copia literal de su criterio en verificar_escaneos.py, comparada por AST, y
 C7 + SBOM: las subidas de artefactos (upload-artifact por SHA, un junit por
-job en los 19 jobs de JOBS_JUNIT y el SBOM en escaneos, cada campo literal,
-ninguna en vigilancia.yml ni en control-token.yml y ninguna descarga) y las
-copias de DIR_SBOM y de IMAGENES más spa en ejecutar_ci.py, y el Caddy propio:
-los tres ficheros de proxy/caddy sellados por sha256, la etapa que lo compila
-como literal, que la imagen lleva ese binario y que e) y h) de
-verificar_escaneos.py lo comprueban.
-Después aplica 499 mutantes, cada
+job en los 19 jobs de JOBS_JUNIT, el SBOM en escaneos y la cobertura en
+unitarios, cada campo literal, ninguna en vigilancia.yml ni en
+control-token.yml y ninguna descarga) y las copias de DIR_SBOM y de IMAGENES
+más spa en ejecutar_ci.py; el Caddy propio: los tres ficheros de proxy/caddy
+sellados por sha256, la etapa que lo compila como literal, que la imagen lleva
+ese binario y que e) y h) de verificar_escaneos.py lo comprueban; y la
+cobertura de verificar_unitarios.py b2): el suelo, el Dockerfile, el guion y
+cómo se compara la medida, y ningún .py de app con una exclusión de coverage.
+Después aplica 510 mutantes, cada
 uno sobre una copia en memoria, y exige que salga
 su motivo literal entre los motivos (o entre los SIN CONCLUSION, en los
 mutantes de la firma y de los prefijos) (plan del CI, v3 §5.1 a v9, y oleada 1). Los de ejecución (MUTANTES_EJECUCION) se miden con
@@ -160,6 +162,15 @@ FORMAS_CADDY (492 y 493), una constante asignada dos veces (494), un return
 antes de comprobar el binario (495), esa llamada dentro de una rama (496) y un
 CMD en la etapa final de proxy/Dockerfile (497). 498 y 499, de la misma regla:
 con_arreglo vaciada antes de su negativo y suprimidas_total con &= en vez de |=.
+500 a 510, los de la cobertura de las pruebas
+unitarias (plan de cobertura v1, §1, con sus correcciones): 500 a 508,
+estáticos (el suelo rebajado, el Dockerfile sin --require-hashes, el guion con
+--omit, la medida comparada con 0, una exclusión en app, la subida que falta u
+otra ruta, ORIGEN_COBERTURA distinta y FICHEROS_PIP sin coverage); 509 y 510,
+de ejecución, con la autoprueba de la copia mutada de ejecutar_ci.py (publicar
+sin detectores y con el filtro saltado). Con el segundo artefacto de unitarios,
+420, 423, 425, 466 y 467 pasan al job web: su texto original dejó de salir una
+sola vez en unitarios.
 Además, 6 casos de YAML fuera del subconjunto que se admite tienen que dar SIN
 CONCLUSION.
 
@@ -235,8 +246,9 @@ ORDEN_R = ("workflows", "ruff", "vitest", "c5", "pip_audit", "npm_audit", "arran
 JOBS_CI = (*ORDEN_R, "veredicto")
 # C7 (plan C7 + SBOM v2.2, §1.5): los 19 jobs que publican con
 # publicar_y_comprobar de ejecutar_ci.py, y solo ellos, suben su junit como
-# último paso; escaneos sube además el SBOM, como último paso (el junit,
-# penúltimo). Los literales de cada subida, escritos a mano: el path del
+# último paso; escaneos sube además el SBOM y unitarios, la cobertura, como
+# último paso (el junit, penúltimo). Los literales de cada subida, escritos a
+# mano: el path del
 # junit lleva el nombre del job (el de la auditoría en ejecutar_ci.py lleva un
 # espacio y no vale), y el del SBOM, las seis rutas exactas, nunca un
 # directorio, un comodín ni el temporal del sistema.
@@ -246,6 +258,10 @@ RUTA_SBOM_LITERAL = ("${{ runner.temp }}/sbom/api.cdx.json\n${{ runner.temp }}/s
                      "${{ runner.temp }}/sbom/postgres.cdx.json\n${{ runner.temp }}/sbom/redis.cdx.json\n"
                      "${{ runner.temp }}/sbom/mailpit.cdx.json\n${{ runner.temp }}/sbom/spa.cdx.json\n")
 SUBIDA_SBOM = {"name": "sbom", "path": RUTA_SBOM_LITERAL, "retention-days": 14, "if-no-files-found": "error"}
+SUBIDA_COBERTURA = {"name": "cobertura", "path": "${{ runner.temp }}/cobertura/cobertura.xml", "retention-days": 14,
+                    "if-no-files-found": "error"}
+# La segunda subida, por job. En cualquier otro, su clase está fuera de sitio.
+SUBIDAS_EXTRA = {"escaneos": ("sbom", SUBIDA_SBOM), "unitarios": ("cobertura", SUBIDA_COBERTURA)}
 
 
 def subida_junit(job):
@@ -255,9 +271,10 @@ def subida_junit(job):
 
 
 # Las únicas líneas de ci.yml con una expresión, además del grupo y de R: el
-# path del junit de cada job y las seis rutas del SBOM (plan v2.2, §1.6).
+# path del junit de cada job, las seis rutas del SBOM (plan v2.2, §1.6) y el
+# path de la cobertura.
 EXPRESIONES_SUBIDA = (*(f"path: {subida_junit(job)['path']}" for job in JOBS_JUNIT),
-                      *RUTA_SBOM_LITERAL.splitlines())
+                      *RUTA_SBOM_LITERAL.splitlines(), "path: ${{ runner.temp }}/cobertura/cobertura.xml")
 # K3: literal entero, escrito a mano y no construido con join: así no se
 # deriva de ORDEN_R, que es lo que se compara.
 R_LITERAL = (
@@ -447,7 +464,8 @@ TABLA_C1 = {
     ],
     "tests/security/auditar_dependencias.py": [
         ("[guion.parent, control, RAIZ / 'requirements.txt', RAIZ / 'tests' / 'security' / 'requisitos_escaneos.txt', "
-         "RAIZ / 'tests' / 'funcionales' / 'requisitos.txt']"),
+         "RAIZ / 'tests' / 'funcionales' / 'requisitos.txt', "
+         "RAIZ / 'tests' / 'security' / 'requisitos_cobertura.txt']"),
         "[directorio]",
     ],
 }
@@ -1058,8 +1076,9 @@ def _con_de(paso):
 
 def _reglas_subida(ruta, doc, motivos):
     """C7 + SBOM (plan v2.2, §1.5 y §1.6), una regla por campo: en ci.yml, los
-    19 jobs de JOBS_JUNIT suben su junit como último paso (escaneos, como
-    penúltimo, y el SBOM como último) y ningún otro job sube nada; cada
+    19 jobs de JOBS_JUNIT suben su junit como último paso (escaneos y
+    unitarios, como penúltimo, y el SBOM o la cobertura como último:
+    SUBIDAS_EXTRA) y ningún otro job sube nada; cada
     subida, con su if, su name, su path, su retention-days y su
     if-no-files-found literales y sin otras claves (el SHA lo mira
     _reglas_uses). En vigilancia.yml y control-token.yml, ninguna subida:
@@ -1075,8 +1094,12 @@ def _reglas_subida(ruta, doc, motivos):
             if subidas:
                 motivos.append(f"subida en {ruta.rsplit('/', 1)[1]}: {nombre}")
             continue
-        esperadas = (["junit", "sbom"] if nombre == "escaneos" else ["junit"]) if nombre in JOBS_JUNIT else []
-        clases = ["sbom" if _con_de(pasos[i]).get("name") == "sbom" else "junit" for i in subidas]
+        extra = [SUBIDAS_EXTRA[nombre][0]] if nombre in SUBIDAS_EXTRA else []
+        esperadas = ["junit", *extra] if nombre in JOBS_JUNIT else []
+        # La clase la da el name del artefacto; cualquier otro name cuenta como
+        # junit y falla en su literal.
+        nombres = [_con_de(pasos[i]).get("name") for i in subidas]
+        clases = [n if n in ("sbom", "cobertura") else "junit" for n in nombres]
         for clase in esperadas:
             if clase not in clases:
                 motivos.append(f"subida ausente: {nombre}")
@@ -1088,7 +1111,7 @@ def _reglas_subida(ruta, doc, motivos):
             if clase not in esperadas:
                 continue
             paso, con = pasos[i], _con_de(pasos[i])
-            literal = SUBIDA_SBOM if clase == "sbom" else subida_junit(nombre)
+            literal = subida_junit(nombre) if clase == "junit" else SUBIDAS_EXTRA[nombre][1]
             if paso.get("if") != "always()":
                 motivos.append(f"subida: if distinto de always(): {nombre}")
             for campo in ("name", "path", "retention-days", "if-no-files-found"):
@@ -1281,7 +1304,7 @@ _CACHE_MEDIDA = {}
 # Paso 3 del plan verificar-ci-rapido v3.1: _reglas_spa_marcas hacía cuatro
 # ast.walk del módulo entero de verificar_spa.py y, en cada navegación, cuatro
 # recorridos de su función con ast.unparse de cada llamada, en cada revisar()
-# y en cada mutante, aunque solo 11 de los 499 tocan ese fichero. El índice de
+# y en cada mutante, aunque solo 11 de los 510 tocan ese fichero. El índice de
 # _indice_spa (y la parte de las navegaciones, _navegaciones_spa, que solo se
 # calcula con el inventario bien formado) se calcula una vez por contenido.
 # Clave, el contenido en bytes, como _CACHE_AST: nunca la ruta (no cambia
@@ -1292,6 +1315,9 @@ _CACHE_MEDIDA = {}
 # hacen en cada revisar() (una constante cacheada no la vería el diferencial
 # contra la referencia; la ve control_indice_spa).
 _CACHE_SPA = {}
+# Cobertura: si un .py de app/ lleva una exclusión de coverage, por contenido,
+# como _CACHE_AST: cada mutante cambia como mucho un fichero.
+_CACHE_EXCLUSION = {}
 _CACHE_SPA_NAV = {}
 
 
@@ -4259,6 +4285,7 @@ def revisar(arbol):
     _reglas_ruff_anidado(arbol, motivos)
     _reglas_noqa_fichero(arbol, motivos)
     _reglas_sbom(arbol, motivos)
+    _reglas_cobertura(arbol, motivos)
     return motivos, sin_conclusion
 
 
@@ -4276,6 +4303,88 @@ def _reglas_sbom(arbol, motivos):
     publicables = _literal(_valor_unico(arbol, EJECUTAR_CI, "SBOM_PUBLICABLES"))
     if not isinstance(imagenes, tuple) or publicables != (*imagenes, "spa"):
         motivos.append("SBOM_PUBLICABLES distinta de IMAGENES mas spa")
+
+
+# Cobertura de las pruebas unitarias (plan de cobertura v1, §1, con sus
+# correcciones): lo que decide la medida de verificar_unitarios.py b2),
+# escrito a mano aquí y comparado con la batería. Rebajar el suelo, instalar
+# coverage sin hashes o dejar fuera un fichero con --omit exige cambiar los dos
+# sitios. SUELO_COBERTURA, en décimas de punto: se fija a mano con la medida.
+UNITARIOS = "tests/security/verificar_unitarios.py"
+COPIAS_COBERTURA = {
+    "FICHEROS_APP": 28,
+    # Medida del 27 de diciembre de 2026: 75,7 % (3208 de 4236).
+    "SUELO_COBERTURA": 747,
+    "DOCKERFILE_COBERTURA": (
+        "FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS cobertura\n"
+        "COPY requisitos_cobertura.txt /tmp/requisitos.txt\n"
+        "RUN python -m pip install --no-cache-dir --require-hashes --only-binary :all: --no-deps --target /cov "
+        "-r /tmp/requisitos.txt\n"
+        "FROM canario_unitarios-api:prueba\n"
+        "COPY --from=cobertura /cov /opt/cobertura\n"),
+    "GUION_COBERTURA": '''import subprocess
+import sys
+
+COBERTURA = [sys.executable, "-m", "coverage"]
+pruebas = subprocess.run([*COBERTURA, "run", "--rcfile=/dev/null", "--source", "/srv/app", "-m", "unittest", "discover",
+                          "-s", "/pruebas", "-t", "/pruebas", "-v"], stdout=sys.stderr, check=False)
+if pruebas.returncode != 0:
+    sys.exit(pruebas.returncode)
+sys.exit(subprocess.run([*COBERTURA, "xml", "--rcfile=/dev/null", "-o", "-"], check=False).returncode)
+''',
+}
+# El comparador y su única llamada con la medida real, tal como los da
+# ast.unparse. Las otras dos son las del control sintético.
+CUERPO_CUMPLE_SUELO = "return cubiertas * 1000 // validas >= suelo"
+LLAMADAS_CUMPLE_SUELO = ["cumple_suelo(*medida[:2], 500)", "cumple_suelo(*medida[:2], 501)",
+                         "cumple_suelo(cubiertas, validas, SUELO_COBERTURA)"]
+# Las exclusiones por defecto de coverage 7.18.0 (coverage/config.py,
+# DEFAULT_EXCLUDE, l.154-158), copiadas tal cual: quitan líneas de la cuenta sin
+# tocar la batería, y --rcfile=/dev/null no las desactiva. Se buscan como lo
+# hace coverage, en el texto entero y con MULTILINE (parser.py,
+# lines_matching). La primera admite la forma sin dos puntos.
+EXCLUSIONES_COVERAGE = re.compile(
+    r"(?:#\s*(pragma|PRAGMA)[:\s]?\s*(no|NO)\s*(cover|COVER))"
+    r"|(?:^\s*(((async )?def .*?)?[\])]+(\s*->.*?)?:\s*)?\.\.\.\s*(#|$))"
+    r"|(?:^\s*if (typing\.)?TYPE_CHECKING:)", re.MULTILINE)
+
+
+def _excluye_cobertura(contenido):
+    if contenido not in _CACHE_EXCLUSION:
+        texto = contenido.decode("utf-8", "replace")
+        _CACHE_EXCLUSION[contenido] = EXCLUSIONES_COVERAGE.search(texto) is not None
+    return _CACHE_EXCLUSION[contenido]
+
+
+def _reglas_cobertura(arbol, motivos):
+    """La cobertura de verificar_unitarios.py b2): cada valor de
+    COPIAS_COBERTURA igual (con su tipo) al de la batería; el primer FROM de
+    DOCKERFILE_COBERTURA, el mismo que el primero del Dockerfile de la API (si
+    la base cambia en uno solo, la rueda de coverage podría no ser la de ese
+    Python); la medida real comparada con SUELO_COBERTURA y con el comparador
+    literal; ninguna exclusión de coverage en app/; y ORIGEN_COBERTURA de
+    ejecutar_ci.py, la misma expresión que COBERTURA_XML (si se separan, el CI
+    publicaría otro fichero o ninguno)."""
+    for nombre, copia in COPIAS_COBERTURA.items():
+        valor = _literal(_valor_unico(arbol, UNITARIOS, nombre))
+        if type(valor) is not type(copia) or valor != copia:
+            motivos.append(f"cobertura: {nombre} distinta de la copia")
+    bases = [re.findall(r"^FROM (\S+)", texto, re.MULTILINE)[:1]
+             for texto in (COPIAS_COBERTURA["DOCKERFILE_COBERTURA"], _texto(arbol, DOCKERFILE))]
+    if not bases[0] or bases[0] != bases[1]:
+        motivos.append("cobertura: base distinta de la del Dockerfile de la API")
+    unitarios = _modulo(arbol, UNITARIOS)
+    comparador = _funcion_unica(unitarios, "cumple_suelo", motivos)
+    cuerpo = [ast.unparse(n) for n in comparador.body if not isinstance(n, ast.Expr)]
+    llamadas = sorted(ast.unparse(n) for n in _llamadas(unitarios, "cumple_suelo"))
+    if cuerpo != [CUERPO_CUMPLE_SUELO] or llamadas != LLAMADAS_CUMPLE_SUELO:
+        motivos.append("cobertura: comparacion del suelo distinta de la literal")
+    motivos.extend(f"cobertura: exclusion en app: {ruta}" for ruta in sorted(arbol)
+                   if ruta.startswith("app/") and ruta.endswith(".py") and _excluye_cobertura(arbol[ruta]))
+    xml_bateria = _valor_unico(arbol, UNITARIOS, "COBERTURA_XML")
+    xml_ejecutor = _valor_unico(arbol, EJECUTAR_CI, "ORIGEN_COBERTURA")
+    if xml_bateria is None or xml_ejecutor is None or ast.dump(xml_bateria) != ast.dump(xml_ejecutor):
+        motivos.append("copia distinta de verificar_unitarios.py: COBERTURA_XML")
 
 
 # C5 de dependencias, commit 1: literales_dependencias.py lo cargan por ruta,
@@ -4380,12 +4489,13 @@ CARGA_LITERALES = "_cargar_por_ruta('literales_dependencias.py')"
 # impide que pip-audit resuelva o instale lo que audita.
 OPCIONES_PIP_LITERAL = ("--require-hashes", "--disable-pip", "--vulnerability-service", "osv",
                         "--progress-spinner", "off", "--format", "json")
-# R4: los tres ficheros de requisitos de Python; uno que desaparece dejaría de
+# R4: los cuatro ficheros de requisitos de Python; uno que desaparece dejaría de
 # auditarse sin que nada fallara.
 FICHEROS_PIP_LITERAL = (
     ("requirements.txt", "/repo/requirements.txt", "fastapi"),
     ("tests/security/requisitos_escaneos.txt", "/repo/requisitos_escaneos.txt", "bandit"),
     ("tests/funcionales/requisitos.txt", "/repo/requisitos_funcionales.txt", "pytest"),
+    ("tests/security/requisitos_cobertura.txt", "/repo/requisitos_cobertura.txt", "coverage"),
 )
 # R5: GUION_PIP es código Python que corre dentro del contenedor. La
 # instalación de pip-audit con hashes y solo ruedas (sin código de
@@ -4476,7 +4586,7 @@ def _reglas_auditoria(arbol, motivos):
         motivos.append("ausente o duplicada: REGISTRO_NPM")
     elif ast.unparse(valor) != ORIGEN_REGISTRO or carga is None or ast.unparse(carga) != CARGA_LITERALES:
         motivos.append(f"REGISTRO_NPM no viene de literales_dependencias.py: {AUDITAR}")
-    # R3 y R4: las opciones de pip-audit y los tres ficheros, tuplas literales
+    # R3 y R4: las opciones de pip-audit y los cuatro ficheros, tuplas literales
     # enteras (type() y no ==: una lista con los mismos valores no es el
     # literal).
     for nombre, esperado in (("OPCIONES_PIP_AUDIT", OPCIONES_PIP_LITERAL), ("FICHEROS_PIP", FICHEROS_PIP_LITERAL)):
@@ -4723,6 +4833,9 @@ RUTAS_SBOM_YML = "".join("            ${{ runner.temp }}/sbom/" + n + ".cdx.json
 PASO_SBOM = ("      - name: sbom\n        if: always()\n" + USES_UPLOAD + "        with:\n"
              "          name: sbom\n          path: |\n" + RUTAS_SBOM_YML
              + "          retention-days: 14\n          if-no-files-found: error\n")
+PASO_COBERTURA = ("      - name: cobertura\n        if: always()\n" + USES_UPLOAD + "        with:\n"
+                  "          name: cobertura\n          path: ${{ runner.temp }}/cobertura/cobertura.xml\n"
+                  "          retention-days: 14\n          if-no-files-found: error\n")
 RUN_UNITARIOS = "        run: python3 tests/security/ejecutar_ci.py bateria unitarios\n"
 RUN_ESCANEOS = "        run: python3 tests/security/ejecutar_ci.py bateria escaneos\n"
 # Motivos literales de K5a y K5b.
@@ -5891,25 +6004,27 @@ MUTANTES = [
                      '      "version": "1.2.13",\n'),
      "j) @rolldown/binding-linux-x64-musl 1.2.13 no coincide con la rolldown que carga vite (1.2.19)"),
     # 420 a 465 (plan C7 + SBOM v2.2, §3), los de C7 y el SBOM. 420 a 433,
-    # estáticos de C7: el SHA, cada campo de la subida de unitarios, la
+    # estáticos de C7: el SHA, cada campo de la subida del junit de unitarios
+    # (o de web, en 420, 423 y 425: unitarios sube también la cobertura y ese
+    # texto sale dos veces en su bloque; en 466 y 467, por lo mismo), la
     # expresión en un run, una subida fuera de su sitio, la subida que falta,
     # download-artifact, una subida en vigilancia.yml, gh run download en un
     # run, un if: always() fuera de una subida y otro name. 421 da además
     # "expresion fuera de la lista blanca en ci.yml" y 426 "ordenes distintas
     # del literal"; se espera el de la regla de subida y el de la l.831, el más
     # específico.
-    (420, en_job("unitarios", USES_UPLOAD, USES_UPLOAD.replace(SHA_UPLOAD, OTRO_SHA)),
+    (420, en_job("web", USES_UPLOAD, USES_UPLOAD.replace(SHA_UPLOAD, OTRO_SHA)),
      "SHA de upload-artifact distinto del literal"),
     (421, en_job("unitarios", "          path: ${{ runner.temp }}/informes/unitarios.xml\n",
                  "          path: ${{ runner.temp }}\n"), "subida: path distinto del literal: unitarios"),
     (422, en_job("unitarios", "          retention-days: 7\n", "          retention-days: 90\n"),
      "subida: retention-days distinto del literal: unitarios"),
-    (423, en_job("unitarios", "          if-no-files-found: error\n", "          if-no-files-found: warn\n"),
-     "subida: if-no-files-found distinto del literal: unitarios"),
+    (423, en_job("web", "          if-no-files-found: error\n", "          if-no-files-found: warn\n"),
+     "subida: if-no-files-found distinto del literal: web"),
     (424, en_job("unitarios", "      - name: junit\n        if: always()\n", "      - name: junit\n"),
      "subida: if distinto de always(): unitarios"),
-    (425, en_job("unitarios", "        if: always()\n", "        if: success()\n"),
-     "subida: if distinto de always(): unitarios"),
+    (425, en_job("web", "        if: always()\n", "        if: success()\n"),
+     "subida: if distinto de always(): web"),
     (426, en_job("unitarios", RUN_UNITARIOS, RUN_UNITARIOS.replace("unitarios\n", "unitarios ${{ runner.temp }}\n")),
      "expresion prohibida en run: runner.temp"),
     (427, en_job("workflows", "        run: python3 tests/security/ejecutar_ci.py autoprueba\n",
@@ -6048,12 +6163,12 @@ MUTANTES = [
     # paso cambiado. 470 a 472, de ejecución, la exención de la línea del
     # filtro en el junit: por prefijo en vez de por igualdad, cualquier línea
     # SIN CONCLUSION y sin la condición del filtro saltado.
-    (466, en_job("unitarios", "          if-no-files-found: error\n",
+    (466, en_job("web", "          if-no-files-found: error\n",
                  "          if-no-files-found: error\n          overwrite: true\n"),
-     "subida: with con claves distintas de las literales: unitarios"),
-    (467, en_job("unitarios", "          if-no-files-found: error\n",
+     "subida: with con claves distintas de las literales: web"),
+    (467, en_job("web", "          if-no-files-found: error\n",
                  "          if-no-files-found: error\n          include-hidden-files: true\n"),
-     "subida: with con claves distintas de las literales: unitarios"),
+     "subida: with con claves distintas de las literales: web"),
     (468, en_job("unitarios", "      - name: junit\n        if: always()\n",
                  "      - name: junit\n        if: always()\n        env:\n          X: uno\n"),
      "subida: paso con claves o nombre distintos de los literales: unitarios"),
@@ -6162,6 +6277,49 @@ MUTANTES = [
     (499, en_fichero(ESCANEOS, "suprimidas_total |= {", "suprimidas_total &= {"),
      ("CADDY e) suprimidas_total no es solo la suma de lo suprimido en cada imagen: "
       "tests/security/verificar_escaneos.py")),
+    # 500 a 510 (plan de cobertura v1, §1, con sus correcciones), la cobertura
+    # de las pruebas unitarias. 500 a 508, estáticos.
+    # 500: el original sale de la copia de este fichero, para que al fijar el
+    # suelo solo haya que cambiarlo en los dos sitios.
+    (500, en_fichero(UNITARIOS, f"\nSUELO_COBERTURA = {COPIAS_COBERTURA['SUELO_COBERTURA']}\n",
+                     "\nSUELO_COBERTURA = 1\n"),
+     "cobertura: SUELO_COBERTURA distinta de la copia"),
+    (501, en_fichero(UNITARIOS, "--no-cache-dir --require-hashes --only-binary :all: --no-deps --target /cov ",
+                     "--no-cache-dir --only-binary :all: --no-deps --target /cov "),
+     "cobertura: DOCKERFILE_COBERTURA distinta de la copia"),
+    # 502: un fichero que baja la cifra, fuera de la cuenta.
+    (502, en_fichero(UNITARIOS, '"--source", "/srv/app", "-m", "unittest"',
+                     '"--source", "/srv/app", "--omit", "*/gestion.py", "-m", "unittest"'),
+     "cobertura: GUION_COBERTURA distinta de la copia"),
+    # 503: el suelo sigue escrito y nadie lo usa.
+    (503, en_fichero(UNITARIOS, "cumple_suelo(cubiertas, validas, SUELO_COBERTURA)",
+                     "cumple_suelo(cubiertas, validas, 0)"),
+     "cobertura: comparacion del suelo distinta de la literal"),
+    # 504: la forma sin dos puntos, que coverage 7.18.0 también admite.
+    (504, en_fichero("app/gestion.py", "\ndef main(argv=None):\n", "\ndef main(argv=None):  # pragma no cover\n"),
+     "cobertura: exclusion en app: app/gestion.py"),
+    (505, en_job("unitarios", PASO_COBERTURA, ""), "subida ausente: unitarios"),
+    (506, en_job("unitarios", "          path: ${{ runner.temp }}/cobertura/cobertura.xml\n",
+                 "          path: ${{ runner.temp }}/cobertura\n"), "subida: path distinto del literal: unitarios"),
+    (507, en_fichero(EJECUTAR_CI, 'ORIGEN_COBERTURA = pathlib.Path(tempfile.gettempdir()) / "canario_cobertura.xml"\n',
+                     'ORIGEN_COBERTURA = pathlib.Path(tempfile.gettempdir()) / "canario_cobertura2.xml"\n'),
+     "copia distinta de verificar_unitarios.py: COBERTURA_XML"),
+    (508, en_fichero(AUDITAR, '    ("tests/security/requisitos_cobertura.txt", "/repo/requisitos_cobertura.txt", '
+                              '"coverage"),\n', ""),
+     f"FICHEROS_PIP distinta del literal: {AUDITAR}"),
+    # 509 y 510, de ejecución: el XML publicado sin pasar por los detectores y
+    # publicado con el filtro de la batería saltado.
+    (509, en_fichero(EJECUTAR_CI, '    for indice, renglon in enumerate(informe.split("\\n")):\n'
+                                  "        if detector_exacto(renglon, formas):\n"
+                                  '            return f"posible secreto, detector exacto, linea {indice}"\n'
+                                  "        if detector_forma(renglon) is not None:\n"
+                                  '            return f"posible secreto, detector de forma, linea {indice}"\n', ""),
+     "FALLA cobertura: una linea secret= da SIN CONCLUSION y ningun fichero"),
+    (510, en_fichero(EJECUTAR_CI, "    propias = []\n    if not filtrado:\n",
+                     '    propias = []\n    if filtrado and nombre == "unitarios":\n'
+                     '        publicar_cobertura(destinos["origen_cobertura"], destinos["cobertura"], formas)\n'
+                     "    if not filtrado:\n"),
+     "FALLA cobertura: con el filtro de la bateria saltado no se publica"),
 ]
 # Los mutantes cuyo motivo esperado sale como SIN CONCLUSION, no como motivo.
 MUTANTES_SIN_CONCLUSION = {93, 264, 265}
@@ -6171,7 +6329,7 @@ MUTANTES_K5 = {*range(71, 76), *range(82, 238), *range(262, 266)}
 # ejecutar_ci.py; dependen del control de ejecución.
 MUTANTES_EJECUCION = {190, 191, 207, 208, 209, 214, 215, 216, 263, 281, 282, *range(290, 297), *range(320, 326),
                       329, 330, 332, 333, 341, 346, 348, 349, 356, *range(434, 440), *range(451, 466),
-                      *range(470, 474)}
+                      *range(470, 474), 509, 510}
 # Los que se miden con la autoprueba de la copia mutada de verificar_registro.py
 # (plan diez v3.6, §5); dependen del control del registro.
 MUTANTES_REGISTRO = {297, 298, 306}
@@ -6284,6 +6442,10 @@ LINEAS_CONTROL_EJECUCION = (
     "PASA  sbom: una ruta del anfitrion en metadata.component.name da SIN CONCLUSION y ningun fichero",
     ("PASA  sbom: un byte UTF-8 invalido dentro del nombre de un componente da SIN CONCLUSION (UTF-8 invalido) y "
      "ningun fichero"),
+    # Cobertura: el control de su bloque y los casos que rompen 509 y 510.
+    "PASA  cobertura: el XML de control se publica con su linea literal y su sha256",
+    "PASA  cobertura: una linea secret= da SIN CONCLUSION y ningun fichero",
+    "PASA  cobertura: con el filtro de la bateria saltado no se publica",
 )
 # S2: lo que publica el filtro con el token sintético, con el original (el
 # control) y con el mutante 190 (la guarda). Literales escritos a mano.
@@ -7490,8 +7652,8 @@ def bateria(arbol):
         for motivo in sin_conclusion:
             p(f"SIN CONCLUSION control: {motivo}")
     numeros = [n for n, _, _ in MUTANTES]
-    if numeros != list(range(1, 500)):
-        p(f"FALLA la lista de mutantes no es 1-499: {numeros}")
+    if numeros != list(range(1, 511)):
+        p(f"FALLA la lista de mutantes no es 1-510: {numeros}")
         mal = True
     control_k5 = control_k5_estatico(arbol) and control_k5_ejecucion(arbol)
     if not control_k5:
