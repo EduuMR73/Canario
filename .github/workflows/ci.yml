@@ -5,9 +5,10 @@
 # un repositorio público lo puede leer cualquiera. La lista blanca de lo que
 # puede aparecer en este fichero la comprueba tests/security/verificar_ci.py.
 # Sin secretos de GitHub, sin caché y sin CD. Artefactos: solo junit-<job> en 19
-# jobs y sbom en escaneos, lista cerrada de verificar_ci.py; ningún workflow los
-# descarga. upload-artifact va por SHA, como checkout, y con if: always(): el
-# junit de un job en rojo es el que más interesa.
+# jobs, sbom en escaneos y cobertura en unitarios, lista cerrada de
+# verificar_ci.py; ningún workflow los descarga. upload-artifact va por SHA,
+# como checkout, y con if: always(): el junit de un job en rojo es el que más
+# interesa.
 name: ci
 
 # pull_request sin filtros: un filtro de rutas o de ramas dejaría un PR sin
@@ -555,6 +556,14 @@ jobs:
           name: junit-unitarios
           path: ${{ runner.temp }}/informes/unitarios.xml
           retention-days: 7
+          if-no-files-found: error
+      - name: cobertura
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cobertura
+          path: ${{ runner.temp }}/cobertura/cobertura.xml
+          retention-days: 14
           if-no-files-found: error
 
   web:

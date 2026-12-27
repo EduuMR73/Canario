@@ -14,10 +14,10 @@ Qué prueba:
      dentro del ejecutar real (plan C5.3 v4.1, §2);
   b) pip (suborden pip): pip-audit, instalado con --require-hashes desde
      tests/security/requisitos_escaneos.txt, sobre requirements.txt,
-     tests/security/requisitos_escaneos.txt y tests/funcionales/requisitos.txt,
-     cada uno con su línea. Control: un requisito con Jinja2 2.10 da
-     PYSEC-2019-217. Cada fichero, además, tiene que leerse (un paquete literal
-     suyo aparece en el informe);
+     tests/security/requisitos_escaneos.txt, tests/funcionales/requisitos.txt y
+     tests/security/requisitos_cobertura.txt, cada uno con su línea. Control: un
+     requisito con Jinja2 2.10 da PYSEC-2019-217. Cada fichero, además, tiene que
+     leerse (un paquete literal suyo aparece en el informe);
   c) npm (suborden npm): npm audit sobre una copia que solo tiene package.json
      y package-lock.json de la SPA (sin .npmrc), con el registro oficial
      explícito y las dependencias de desarrollo, que se ejecutan al compilar.
@@ -166,6 +166,7 @@ FICHEROS_PIP = (
     ("requirements.txt", "/repo/requirements.txt", "fastapi"),
     ("tests/security/requisitos_escaneos.txt", "/repo/requisitos_escaneos.txt", "bandit"),
     ("tests/funcionales/requisitos.txt", "/repo/requisitos_funcionales.txt", "pytest"),
+    ("tests/security/requisitos_cobertura.txt", "/repo/requisitos_cobertura.txt", "coverage"),
 )
 REQUISITOS_PIP_AUDIT = "/repo/requisitos_escaneos.txt"
 CONTROL_PIP = "/control/vulnerable.txt"
@@ -1059,17 +1060,18 @@ def autoprueba_plazo():
 # b) pip-audit
 # ---------------------------------------------------------------------------
 def seccion_pip(control_criterio, plazo):
-    p("=== b) pip-audit sobre los tres ficheros de requisitos de Python")
+    p("=== b) pip-audit sobre los cuatro ficheros de requisitos de Python")
     control = TEMPORAL / "control_pip"
     escribir(control / "vulnerable.txt", REQUISITO_VULNERABLE)
     orden = {"instalar": REQUISITOS_PIP_AUDIT, "opciones": list(OPCIONES_PIP_AUDIT),
              "ficheros": [CONTROL_PIP, *(destino for _, destino, _ in FICHEROS_PIP)]}
     guion = escribir(TEMPORAL / "pip" / "guion.py", GUION_PIP)
     escribir(guion.parent / "orden.json", json.dumps(orden))
-    # C1: modos del guion, el control y los tres ficheros que se montan.
+    # C1: modos del guion, el control y los cuatro ficheros que se montan.
     fijar_modos([guion.parent, control, RAIZ / "requirements.txt",
                  RAIZ / "tests" / "security" / "requisitos_escaneos.txt",
-                 RAIZ / "tests" / "funcionales" / "requisitos.txt"])
+                 RAIZ / "tests" / "funcionales" / "requisitos.txt",
+                 RAIZ / "tests" / "security" / "requisitos_cobertura.txt"])
     montajes = [montaje(guion.parent, "/trabajo"), montaje(control, "/control")]
     montajes += [montaje(RAIZ / ruta, destino) for ruta, destino, _ in FICHEROS_PIP]
     r = herramienta("pip", IMG_PYTHON, ["python", "/trabajo/guion.py"], montajes=montajes, red=True,

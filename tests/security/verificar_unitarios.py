@@ -17,7 +17,15 @@ c) Mutantes: una copia de app/ con un cambio que rompe una medida de
    puede importar falla (la copia montada es la que se usa). Si el texto que
    se muta no aparece exactamente una vez, SIN CONCLUSION: un mutante que no
    cambia nada no prueba nada.
-s) Limpieza: la imagen construida se borra y el repositorio queda igual.
+b2) Cobertura de líneas de app/ con esas mismas pruebas, medida con coverage en
+   una imagen que lleva las capas exactas de la de la API y, encima, solo
+   coverage. Va después de c) para que un fallo suyo no se salte los mutantes.
+   Controles antes de medir: las capas, una app/ sintética con un resultado
+   conocido (3 líneas de 6) y el comparador con el suelo. La medida real solo
+   cuenta con código 0, el número exacto de pruebas y los 28 ficheros de app/ en
+   el informe; si algo falla, SIN CONCLUSION. El suelo es un freno a los
+   retrocesos, no un requisito.
+s) Limpieza: las imágenes construidas se borran y el repositorio queda igual.
 
 Cómo se ejecuta (desde la raíz del repositorio, en PowerShell, con Docker en
 marcha):
@@ -25,17 +33,21 @@ marcha):
     python tests/security/verificar_unitarios.py
 
 No necesita los secretos ni levanta servicios: construye la imagen de la API
-con la etiqueta canario_unitarios-api:prueba y ejecuta cada pasada en un
-contenedor efímero sin red, de solo lectura (con /tmp en memoria), sin
-capacidades y con el código montado en solo lectura. Las copias de app/ y los
-controles se escriben en un directorio temporal del sistema, nunca dentro del
-repositorio, y se borran al terminar. La salida completa se guarda en
-verificacion_unitarios.txt dentro del directorio temporal del sistema. El
-código de salida es 0 solo si el resultado global es OK.
+con la etiqueta canario_unitarios-api:prueba (y la de cobertura,
+canario_unitarios-cobertura:prueba, que descarga coverage de PyPI con sus
+hashes) y ejecuta cada pasada en un contenedor efímero sin red, de solo lectura
+(con /tmp en memoria), sin capacidades y con el código montado en solo lectura.
+Las copias de app/ y los controles se escriben en un directorio temporal del
+sistema, nunca dentro del repositorio, y se borran al terminar. La salida
+completa se guarda en verificacion_unitarios.txt dentro del directorio temporal
+del sistema, y el informe de cobertura, en canario_cobertura.xml, en el mismo
+sitio (en el CI lo publica tests/security/ejecutar_ci.py). El código de salida
+es 0 solo si el resultado global es OK.
 
 Solo usa la biblioteca estándar.
 """
 import importlib.util
+import json
 import os
 import pathlib
 import re
@@ -45,6 +57,7 @@ import subprocess
 import sys
 import tempfile
 import traceback
+import xml.etree.ElementTree as ET
 
 RAIZ = pathlib.Path.cwd()
 
@@ -71,6 +84,12 @@ fijar_modos = _modulo.fijar_modos
 PROYECTO = "canario_unitarios"
 IMAGEN = f"{PROYECTO}-api:prueba"
 SALIDA = pathlib.Path(tempfile.gettempdir()) / "verificacion_unitarios.txt"
+# b2) La imagen con coverage: mismo prefijo, para que las precondiciones y la
+# limpieza la vean.
+IMAGEN_COBERTURA = f"{PROYECTO}-cobertura:prueba"
+# El informe que publica ejecutar_ci.py (ORIGEN_COBERTURA es una copia de esta
+# línea y verificar_ci.py las compara).
+COBERTURA_XML = pathlib.Path(tempfile.gettempdir()) / "canario_cobertura.xml"
 
 lineas_salida = []
 estado = {"falla": False, "sin_conclusion": False}
@@ -115,6 +134,67 @@ PRUEBAS_POR_FICHERO = {
 # test_login_externo.LoQueRevocaLosVinculos.test_cambio_de_contrasena).
 TOTAL_PRUEBAS = 406
 SALIDA_SIN_PRUEBAS = 5  # unittest de Python 3.12: "NO TESTS RAN"
+
+# b2) Cobertura. Los .py de app/ que tiene que llevar el informe, también los
+# que ninguna prueba importa: sin este número, un fichero que coverage dejara
+# fuera subiría el porcentaje sin que nadie lo viera. Al añadir o quitar un
+# fichero de app/ se cambia a mano, aquí y en verificar_ci.py.
+FICHEROS_APP = 28
+# Suelo en décimas de punto (623 es 62,3 %), entero para no comparar reales. Es
+# un freno a los retrocesos, no un requisito: se fija a mano, aquí y en
+# verificar_ci.py, con la medida menos 10 décimas y su fecha.
+# Medida del 27 de diciembre de 2026: 75,7 % (3208 de 4236).
+SUELO_COBERTURA = 747
+# La imagen de cobertura. La primera etapa es la misma base que la de la API
+# (verificar_ci.py compara los dos FROM) y solo instala coverage, con hashes y
+# solo wheels. La segunda parte de la imagen de la API que acaba de construir
+# esta batería: es local, así que no tiene digest que fijar, y por eso se
+# comprueba con sus capas que es exactamente esa (capas_debajo). No se publica
+# ni se despliega. /opt/cobertura queda fuera de /opt/venv y solo se ve con
+# PYTHONPATH: el entorno de la API no cambia.
+DOCKERFILE_COBERTURA = (
+    "FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS cobertura\n"
+    "COPY requisitos_cobertura.txt /tmp/requisitos.txt\n"
+    "RUN python -m pip install --no-cache-dir --require-hashes --only-binary :all: --no-deps --target /cov "
+    "-r /tmp/requisitos.txt\n"
+    "FROM canario_unitarios-api:prueba\n"
+    "COPY --from=cobertura /cov /opt/cobertura\n"
+)
+# Se ejecuta dentro del contenedor, con python -c. --source con el directorio
+# cuenta también los ficheros que ninguna prueba importa. --rcfile=/dev/null en
+# las dos órdenes: ningún .coveragerc, setup.cfg, tox.ini ni pyproject.toml
+# puede excluir nada. La salida de las pruebas va a stderr, para que stdout
+# lleve solo el XML, y si las pruebas no salen con 0 no hay informe.
+GUION_COBERTURA = '''import subprocess
+import sys
+
+COBERTURA = [sys.executable, "-m", "coverage"]
+pruebas = subprocess.run([*COBERTURA, "run", "--rcfile=/dev/null", "--source", "/srv/app", "-m", "unittest", "discover",
+                          "-s", "/pruebas", "-t", "/pruebas", "-v"], stdout=sys.stderr, check=False)
+if pruebas.returncode != 0:
+    sys.exit(pruebas.returncode)
+sys.exit(subprocess.run([*COBERTURA, "xml", "--rcfile=/dev/null", "-o", "-"], check=False).returncode)
+'''
+# Control sintético: 6 sentencias y 3 ejecutadas, contadas a mano. __init__.py
+# lleva solo un docstring, como el de app/ (0 sentencias, y aun así tiene que
+# salir en el informe); medido.py tiene 4 y la prueba ejecuta 3; sin_importar.py
+# tiene 2 y no lo importa nadie. Si coverage no contara los ficheros sin
+# importar, saldrían 3 de 4 (75,0 %) y no 3 de 6 (50,0 %).
+APP_SINTETICA = {
+    "__init__.py": '"""Paquete sintético."""\n',
+    "medido.py": "def positivo(numero):\n    if numero > 0:\n        return True\n    return False\n",
+    "sin_importar.py": "UNO = 1\nDOS = 2\n",
+}
+PRUEBA_SINTETICA = '''import unittest
+
+from app import medido
+
+
+class Control(unittest.TestCase):
+    def test_positivo(self):
+        self.assertTrue(medido.positivo(1))
+'''
+MEDIDA_SINTETICA = (3, 6, 3)  # líneas cubiertas, líneas válidas y ficheros
 
 B = chr(92)  # barra invertida, para escribir el texto exacto del fuente sin escapes
 # Mutantes: (fichero de app/, texto exacto, sustituto, prueba que debe fallar, qué rompe).
@@ -603,15 +683,23 @@ def negativo(nombre, cond, control_ok, detalle=""):
         p(f"   {detalle}")
 
 
-def unittest_en_imagen(pruebas, app=None):
+def unittest_en_imagen(pruebas, app=None, cobertura=False):
     """Ejecuta unittest sobre el directorio pruebas dentro de la imagen de la
-    API. Con app, monta esa copia en lugar del app/ de la imagen."""
+    API. Con app, monta esa copia en lugar del app/ de la imagen. Con
+    cobertura, las mismas opciones sobre la imagen de cobertura y con su guion:
+    el XML sale por stdout y la salida de unittest, por stderr."""
     orden = ["docker", "run", "--rm", "--network", "none", "--read-only",
              "--tmpfs", "/tmp:size=16m,mode=1777", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
              "--mount", f"type=bind,src={pruebas},dst=/pruebas,readonly"]
     if app is not None:
         orden += ["--mount", f"type=bind,src={app},dst=/srv/app,readonly"]
-    orden += ["--entrypoint", "python", IMAGEN, "-m", "unittest", "discover", "-s", "/pruebas", "-t", "/pruebas", "-v"]
+    if cobertura:
+        # El fichero de datos, en /tmp: es lo único escribible.
+        orden += ["-e", "PYTHONPATH=/opt/cobertura", "-e", "COVERAGE_FILE=/tmp/.coverage",
+                  "--entrypoint", "python", IMAGEN_COBERTURA, "-c", GUION_COBERTURA]
+    else:
+        orden += ["--entrypoint", "python", IMAGEN, "-m", "unittest", "discover", "-s", "/pruebas", "-t", "/pruebas",
+                  "-v"]
     # C1: modos de las pruebas y, si se pasa, de la copia de app/ que se monta
     # (las copias mutantes se escriben justo antes, así que va en cada montaje).
     fijar_modos([pruebas, *([app] if app is not None else [])])
@@ -721,6 +809,117 @@ def seccion_c(temporal, base_ok):
                  f"codigo {r.rc}, fallan {sorted(falladas)}")
 
 
+def capas(imagen):
+    """Los identificadores de las capas de una imagen, de abajo arriba, o una
+    lista vacía si no se pueden leer."""
+    r = ejecutar(["docker", "image", "inspect", "--format", "{{json .RootFS.Layers}}", imagen])
+    try:
+        leidas = json.loads(r.out)
+    except ValueError:
+        return []
+    return leidas if r.rc == 0 and isinstance(leidas, list) else []
+
+
+def capas_debajo(base, derivada):
+    """True si derivada es exactamente base con alguna capa más encima."""
+    return bool(base) and len(derivada) > len(base) and derivada[:len(base)] == base
+
+
+def leer_cobertura(texto):
+    """(líneas cubiertas, líneas válidas, ficheros) del XML de coverage, o None
+    si no es ese informe o sus números no tienen sentido. Un ENTITY o un
+    DOCTYPE, que coverage no escribe, se rechazan antes de analizar nada."""
+    if "<!DOCTYPE" in texto or "<!ENTITY" in texto:
+        return None
+    try:
+        raiz = ET.fromstring(texto)
+        cubiertas, validas = int(raiz.get("lines-covered", "")), int(raiz.get("lines-valid", ""))
+    except (ET.ParseError, ValueError):
+        return None
+    if raiz.tag != "coverage" or not 0 <= cubiertas <= validas or validas == 0:
+        return None
+    return cubiertas, validas, len({clase.get("filename") for clase in raiz.iter("class")})
+
+
+def cumple_suelo(cubiertas, validas, suelo):
+    """La medida, en décimas de punto y truncada, llega al suelo. Con enteros:
+    un real redondeado podría pasar por una décima que no se tiene."""
+    return cubiertas * 1000 // validas >= suelo
+
+
+def en_porcentaje(decimas):
+    return f"{decimas // 10},{decimas % 10} %"
+
+
+def controles_cobertura(temporal):
+    """Los controles de b2). Devuelve True solo si pasan los tres. Si uno
+    falla es SIN CONCLUSION y no FALLA: dice que la medida no valdría, no que
+    app/ esté mal."""
+    # Sin este control, un FROM que resolviera a otra imagen mediría un código
+    # que no es el de la API.
+    capas_ok = capas_debajo(capas(IMAGEN), capas(IMAGEN_COBERTURA))
+    if capas_ok:
+        pasa(True, "b2) control: la imagen de cobertura es la de la API con capas encima")
+    else:
+        sinc("b2) control: las capas de la imagen de la API no son el comienzo de las de la imagen de cobertura")
+    app, pruebas = temporal / "control_cobertura" / "app", temporal / "control_cobertura" / "pruebas"
+    app.mkdir(parents=True)
+    pruebas.mkdir()
+    for nombre, texto in APP_SINTETICA.items():
+        (app / nombre).write_text(texto, encoding="utf-8", newline="\n")
+    (pruebas / "test_control.py").write_text(PRUEBA_SINTETICA, encoding="utf-8", newline="\n")
+    r = unittest_en_imagen(pruebas, app, cobertura=True)
+    medida = leer_cobertura(r.out)
+    sintetico_ok = r.rc == 0 and medida == MEDIDA_SINTETICA
+    if sintetico_ok:
+        pasa(True, "b2) control: la app sintetica da 3 lineas de 6 en 3 ficheros, con el que nadie importa")
+    else:
+        sinc("b2) control: la app sintetica no da 3 lineas de 6 en 3 ficheros")
+        p(f"   codigo {r.rc}, medida {medida!r}, {r.err.strip()[-300:]!r}")
+    # El mismo comparador que decide la medida real, en su frontera. Sobre lo
+    # medido, no sobre el literal: así recorre el mismo camino.
+    comparador_ok = medida is not None and cumple_suelo(*medida[:2], 500) and not cumple_suelo(*medida[:2], 501)
+    if comparador_ok:
+        pasa(True, "b2) control: con la app sintetica, un suelo de 50,0 % pasa y uno de 50,1 % no")
+    else:
+        sinc("b2) control: el comparador no distingue un suelo de 50,0 % de uno de 50,1 % con la app sintetica")
+    return capas_ok and sintetico_ok and comparador_ok
+
+
+def seccion_b2(temporal):
+    p("=== b2) cobertura de lineas de app/ con las pruebas unitarias")
+    # Un contexto propio con solo el Dockerfile y el requisito: nada más del
+    # repositorio llega a la construcción.
+    contexto = temporal / "contexto_cobertura"
+    contexto.mkdir()
+    (contexto / "Dockerfile").write_text(DOCKERFILE_COBERTURA, encoding="utf-8", newline="\n")
+    shutil.copyfile(RAIZ / "tests" / "security" / "requisitos_cobertura.txt", contexto / "requisitos_cobertura.txt")
+    r = ejecutar(["docker", "build", "-q", "-t", IMAGEN_COBERTURA, str(contexto)])
+    if r.rc != 0:
+        p(f"   {r.err.strip()[-300:]!r}")
+        raise Parada("no se puede construir la imagen de cobertura")
+    if not controles_cobertura(temporal):
+        sinc("b2) cobertura de lineas de app: un control de b2) fallo")
+        return
+    r = unittest_en_imagen(RAIZ / "tests" / "unit", cobertura=True)
+    medida = leer_cobertura(r.out)
+    if not (r.rc == 0 and f"Ran {TOTAL_PRUEBAS} tests" in r.err and medida is not None and medida[2] == FICHEROS_APP):
+        sinc(f"b2) cobertura de lineas de app: la pasada no da codigo 0, {TOTAL_PRUEBAS} pruebas y {FICHEROS_APP} "
+             "ficheros")
+        p(f"   codigo {r.rc}, medida {medida!r}, fallan {sorted(pruebas_falladas(r.err))!r}")
+        for linea in r.err.strip().splitlines()[-40:]:
+            p(f"   {linea!r}")
+        return
+    # Solo aquí, con los controles y las precondiciones cumplidos: con el suelo
+    # en FALLA el informe se publica (es lo que hay que mirar); con SIN
+    # CONCLUSION no, porque no se sabe qué mide.
+    COBERTURA_XML.write_bytes(r.out.encode("utf-8"))
+    cubiertas, validas, _ = medida
+    pasa(cumple_suelo(cubiertas, validas, SUELO_COBERTURA),
+         f"b2) cobertura de lineas de app: {en_porcentaje(cubiertas * 1000 // validas)} ({cubiertas} de {validas}), "
+         f"suelo {en_porcentaje(SUELO_COBERTURA)}")
+
+
 def estado_git():
     """Líneas de "git status --short -uall", o None si git no está disponible o falla."""
     try:
@@ -739,8 +938,11 @@ def imagenes_propias():
 
 def seccion_s(estado_git_arranque):
     p("=== s) limpieza")
-    r = ejecutar(["docker", "image", "rm", IMAGEN])
-    p(f"docker image rm {IMAGEN} -> codigo {r.rc}")
+    # Primero la de cobertura, que parte de la otra. Si b2) no llegó a
+    # construirla, su borrado sale con 1: lo que decide es la lista de abajo.
+    for imagen in (IMAGEN_COBERTURA, IMAGEN):
+        r = ejecutar(["docker", "image", "rm", imagen])
+        p(f"docker image rm {imagen} -> codigo {r.rc}")
     restos = imagenes_propias()
     pasa(not restos, f"s) ninguna imagen con prefijo {PROYECTO} {restos if restos else ''}".strip())
     final = estado_git()
@@ -771,6 +973,9 @@ def terminar_con_parada():
 
 
 def main():
+    # El informe de una ejecución anterior, fuera antes de nada: si esta parara
+    # antes de b2), se publicaría una medida que no es la suya.
+    COBERTURA_XML.unlink(missing_ok=True)
     # Estado de Git al arrancar: s) lo compara con el final.
     estado_git_arranque = estado_git()
     # Precondiciones: si fallan, no se limpia nada (podrían ser recursos ajenos).
@@ -792,6 +997,8 @@ def main():
         seccion_a(temporal)
         base_ok = seccion_b()
         seccion_c(temporal, base_ok)
+        # La última: una Parada en b2) no puede saltarse los mutantes de c).
+        seccion_b2(temporal)
     except Parada as e:
         parada = str(e)
         p(f"PARADA: {parada}")
