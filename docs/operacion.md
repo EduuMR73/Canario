@@ -73,6 +73,8 @@ En el **PC** (PowerShell, desde la raíz del repositorio), con las baterías en 
    scp "$env:TEMP\canario-imagenes.tar" ovh:canario-imagenes.tar
    ```
 
+   La construcción necesita internet: además de Docker Hub, npm y los espejos de Alpine y Debian, `proxy.golang.org`, de donde salen los módulos con los que se compila Caddy (`proxy/caddy/`). Si no responde, el build de `caddy` falla y se repite más tarde; no se cambia el origen de los módulos para salir del paso.
+
    La arquitectura tiene que ser la del VPS (`amd64`; en el VPS, `uname -m` da `x86_64`). El cartero no lleva imagen propia: en producción usa `canario-api`, que es la misma con otro punto de entrada. Desde el plan C4 (15 de diciembre de 2026) redis también se construye (`redis_imagen/Dockerfile`, con los arreglos de seguridad de Alpine que la imagen oficial aún no trae) y se despliega como `canario-redis`, igual que las demás: el VPS no la descarga ni la construye.
 
 En el **VPS** (`ssh ovh`, bash). Todo lo de Docker va con `sudo`: el usuario del VPS no está en el grupo `docker`, a propósito. Estar en ese grupo equivale a ser root sin contraseña (cualquiera de sus procesos puede arrancar un contenedor que monte `/`), y así cada orden con privilegios la pide y queda en el registro de `sudo`.

@@ -1,8 +1,8 @@
-# Imagen del proxy de Canario, en dos etapas. La primera compila la SPA del
-# personal con Node; la segunda es la oficial de Caddy con los ficheros ya
-# compilados y sin Node: lo que se ejecuta no lleva ni el compilador ni los
-# paquetes de npm. Las dos imágenes base, fijadas por versión y por digest
-# (índice multiarquitectura).
+# Imagen del proxy de Canario, en tres etapas. La primera compila la SPA del
+# personal con Node; la segunda compila Caddy con Go; la tercera es la oficial
+# de Caddy con nuestro binario y los ficheros ya compilados, sin Node ni Go: lo
+# que se ejecuta no lleva ni los compiladores ni los paquetes de npm. Las tres
+# imágenes base, fijadas por versión y por digest (índice multiarquitectura).
 
 # Etapa 1: compilación de la SPA (spa/, contexto adicional "spa" del compose).
 FROM node:24.20.0-alpine3.23@sha256:0388af2af070cd4736a1567cfed02469ba117848845b4165d87a333edb53d2ca AS compilacion
@@ -36,7 +36,38 @@ COPY --from=spa --chown=node:node angular.json tsconfig.json tsconfig.app.json t
 COPY --from=spa --chown=node:node src/ src/
 RUN npx ng build
 
-# Etapa 2: la imagen que se ejecuta.
+# Etapa 2: Caddy 2.11.9 compilado aquí. El binario oficial de esa versión lleva
+# Go 1.27.3, golang.org/x/net 0.60.0 y klauspost/compress 1.20.1, con
+# vulnerabilidades HIGH ya arregladas, y no hay una imagen oficial que traiga
+# los arreglos. Es el mismo Caddy con el Go y las dependencias al día: qué
+# cambia y cuándo se retira esta etapa, en docs/threat-model.md, 6.17.
+FROM golang:1.27.5-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868 AS compilacion_caddy
+
+# CGO_ENABLED=0: binario estático, como el oficial. GOTOOLCHAIN=local: Go no
+# descarga otra versión de sí mismo, compila la de la imagen fijada. GOPROXY sin
+# ",direct": los módulos salen solo del proxy de Go, nunca de un repositorio
+# ajeno. GOSUMDB explícito, para que nadie lo dé por apagado; con go.sum
+# completo no se consulta, y lo que protege en cada build es go.sum.
+ENV CGO_ENABLED=0 GOTOOLCHAIN=local GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org GOPATH=/tmp/go GOCACHE=/tmp/cache
+
+# Sin privilegios (nobody): el compilador no necesita root.
+WORKDIR /caddy
+RUN chown 65534:65534 /caddy
+USER 65534:65534
+
+# main.go es el de Caddy 2.11.9, sin cambios (por eso está en inglés). Los tres
+# ficheros van sellados por sha256 en tests/security/verificar_ci.py: cambiar
+# una dependencia obliga a cambiar el sello a propósito.
+COPY --chown=65534:65534 caddy/go.mod caddy/go.sum caddy/main.go ./
+
+# -mod=readonly: si go.mod no basta, el build falla en vez de corregirlo solo.
+# Baja lo que necesita, lo compara con go.sum y falla si falta o no cuadra una
+# suma. Las etiquetas (sin badger, mysql ni pgx) y las opciones son las del
+# release oficial; -buildvcs=false, porque aquí no hay repositorio de git. Que
+# el binario es este lo comprueba tests/security/verificar_escaneos.py, e).
+RUN go build -mod=readonly -trimpath -buildvcs=false -tags nobadger,nomysql,nopgx -ldflags '-s -w' -o /tmp/caddy .
+
+# Etapa 3: la imagen que se ejecuta.
 FROM caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
 
 # 1. setcap -r: el binario oficial lleva la file capability
@@ -66,6 +97,13 @@ RUN setcap -r /usr/bin/caddy \
  && chmod 0700 /data/caddy \
  && chown root:root /config/caddy \
  && chmod 0755 /config/caddy
+
+# Nuestro binario en lugar del oficial, de root (--chown=0:0: COPY --from
+# conserva el dueño de la etapa de origen) y con el 0755 que le da go build.
+# Llega sin file capabilities; el setcap -r de arriba se queda: si algún día se
+# quita este COPY, el binario oficial que asoma sigue sin ella. Después de esta
+# línea nada toca /usr/bin/caddy (lo vigila verificar_ci.py).
+COPY --from=compilacion_caddy --chown=0:0 /tmp/caddy /usr/bin/caddy
 
 # Arreglos de seguridad de Alpine que la imagen oficial todavía no trae
 # (busybox y OpenSSL, HIGH con arreglo; plan C4). Cada paquete con su versión

@@ -7,6 +7,7 @@ Este documento es la descripción del SBOM; el catálogo está en el artefacto `
 Un fichero CycloneDX JSON por cada pieza que se construye en el CI:
 
 - Producción: `api.cdx.json`, `caddy.cdx.json`, `postgres.cdx.json` y `redis.cdx.json`.
+  El de caddy describe nuestro binario, el que compila `proxy/Dockerfile` ([modelo de amenazas](threat-model.md), 6.17), y no el oficial: `github.com/caddyserver/caddy/v2` v2.11.9 con `golang.org/x/net` v0.64.0, `github.com/klauspost/compress` v1.20.2 y `stdlib` v1.27.5. La batería lo comprueba, con el de la imagen oficial como control (que no se publica).
 - Desarrollo: `mailpit.cdx.json` (el correo de desarrollo; no va a producción).
 - La SPA: `spa.cdx.json`, de `spa/package-lock.json` con las dependencias de desarrollo, que se ejecutan al compilar.
 

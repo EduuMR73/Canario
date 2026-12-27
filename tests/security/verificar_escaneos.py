@@ -26,9 +26,16 @@ Qué prueba:
      nueva con menos de 14 días es PENDIENTE (sale en el resumen y no cambia el
      resultado global), con 14 o más es FALLA;
      caddy sin curl, libcurl ni brotli-libs;
+     caddy con nuestro binario (proxy/Dockerfile lo compila con Go 1.27.5): go
+     version -m sobre el de la imagen y el de la base oficial, contra literales
+     (Go, dependencias con su suma, opciones de compilación) y con exactamente
+     siete dependencias distintas de las de la oficial; la misma versión y los
+     mismos módulos de Caddy. Control: la lectura de la base da sus literales;
+     si algo no se puede leer, SIN CONCLUSION;
      las cinco con el índice de la imagen base fijado cuyo manifiesto
      linux/amd64 es el literal esperado (la plataforma que se ejecuta, la que
-     cuenta para la espera de 14 días);
+     cuenta para la espera de 14 días), y lo mismo la imagen de Go que compila
+     Caddy;
      las cinco con la VERSIÓN EXACTA de cada paquete subido con apk o apt
      (VERSIONES_EXACTAS, leída sin privilegios de la base de datos de paquetes
      de la imagen construida): una revisión nueva es FALLA visible, se mira su
@@ -54,6 +61,12 @@ Qué prueba:
      frente a "image --input". Residual: las capas, los whiteouts y la
      configuración de la imagen solo existen en modo imagen, así que el
      control no los ejerce;
+     en caddy y mailpit, que llevan un binario de Go, se suma otro control: con
+     la imagen oficial de Caddy sin tocar, Trivy tiene que ver las de x/net
+     0.60.0 y las de la biblioteca estándar de Go 1.27.3. Sobre esa misma imagen,
+     un VEX sintético suprime dos y solo esas, y movido a otra versión, ninguna:
+     es el control de "el VEX no suprime nada fuera" ahora que el real no
+     declara nada;
      las vulnerabilidades sin arreglo se listan (riesgo residual, sección 8 del
      modelo de amenazas);
   f) que lo que el VEX declara no alcanzable no lo es, y las invariantes de
@@ -92,7 +105,10 @@ Qué prueba:
      tests/security/ejecutar_ci.py los sanea y los publica como el artefacto
      sbom. Cada SBOM de imagen está atado a la imagen escaneada: su ImageID es
      el Config del manifest.json del tar exportado (control: api con su tar;
-     negativo: api con el tar de redis). El de la SPA, con su control literal
+     negativo: api con el tar de redis). El de caddy lleva Caddy, x/net,
+     compress y la biblioteca estándar de Go en las versiones de nuestro
+     binario (control: el de la imagen oficial lleva las suyas y no las
+     nuestras). El de la SPA, con su control literal
      (@angular/core 22.2.2) y el lock de control de j) como negativo;
   i) versiones de las herramientas y fecha de la base de datos de Trivy, para
      poder reproducir el resultado;
@@ -523,6 +539,9 @@ PASSWD_ROOT = "root:x:0:0:"
 # verificar_spa.py, que es donde se prueba la SPA: si una cambia, la otra
 # también.
 IMG_NODE = _literales.IMG_NODE
+# Go que compila Caddy (proxy/Dockerfile, etapa "compilacion_caddy"). La misma
+# imagen lee aquí los binarios con go version -m, sin red.
+IMG_GO = "golang:1.27.5-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868"
 # Regla de los 14 días (docs/threat-model.md, 6.17): para una imagen cuenta la
 # subida del manifiesto de la plataforma que se ejecuta, no la del índice, que
 # se puede re-publicar sin cambiar lo que se ejecuta. Si el índice fijado
@@ -558,13 +577,18 @@ MANIFIESTOS_AMD64 = {
     # 2026-11-17T07:07:16Z. Desde el plan C4 mailpit se construye
     # (mailpit/Dockerfile) y su espera ya no se comprueba a mano.
     "mailpit": (IMG_MAILPIT_BASE, "sha256:5040a9c533087d25dcb8f2ac748f45c9be5f7bc1d9fe5b860afb9597a2471d57"),
+    # Docker Hub (etiqueta 1.27.5-alpine3.24), comprobado el 27 de diciembre de
+    # 2026: el manifiesto amd64 se subió el 2026-12-08T18:26:03Z (14 días
+    # cumplidos el 22 de diciembre). No es la base de ninguna imagen, pero de
+    # ella sale el binario de Caddy que se ejecuta: cuenta igual.
+    "compilador_go": (IMG_GO, "sha256:36cfc34f83827376c65008785f9be4be7928cfc9ac6c211f891b5380c15e4f5c"),
 }
 # Lista blanca de los FROM de cada Dockerfile (g): la imagen con su digest, en
 # orden, una por etapa. Se comparan con las constantes de esta batería, no con
 # copias: cambiar una base obliga a cambiar aquí a propósito.
 FROM_ESPERADOS = {
     "Dockerfile": [IMG_PYTHON, IMG_PYTHON],
-    "proxy/Dockerfile": [IMG_NODE, IMG_CADDY_BASE],
+    "proxy/Dockerfile": [IMG_NODE, IMG_GO, IMG_CADDY_BASE],
     "db/Dockerfile": [IMG_POSTGRES_BASE],
     "redis_imagen/Dockerfile": [IMG_REDIS_BASE],
     "mailpit/Dockerfile": [IMG_MAILPIT_BASE],
@@ -584,7 +608,8 @@ JUSTIFICACIONES_OPENVEX = {"component_not_present", "vulnerable_code_not_present
                            "vulnerable_code_not_in_execute_path",
                            "vulnerable_code_cannot_be_controlled_by_adversary",
                            "inline_mitigations_already_exist"}
-# Lo que el VEX declara no explotable en cada imagen.
+# Lo que el VEX declara no explotable en cada imagen: hoy, nada (al final de
+# este comentario). Lo que sigue es por qué entró y salió cada declaración.
 # Las de caddy (CVE-2026-78667, CVE-2026-78669, CVE-2026-97031, CVE-2026-111943
 # y CVE-2026-116587) se retiraron el 19 de noviembre de 2026 al adoptar Caddy
 # 2.11.9 (Go 1.27.3, go-jose v4 4.1.6), que las arregla, cumplidos los 14 días
@@ -616,22 +641,115 @@ JUSTIFICACIONES_OPENVEX = {"component_not_present", "vulnerable_code_not_present
 # docs/threat-model.md, 6.17). Se
 # retira al adoptar una Caddy oficial con compress 1.20.2 o posterior,
 # cumplidos los 14 días.
-# Ojo: el control de que el VEX es lo que suprime en el binario de Go de caddy
-# depende hoy de CVE-2026-78661 y CVE-2026-116591 (las dos de caddy). Cuando se
-# retiren, caddy dejará de estar en CVES_VEX y necesitará un control propio
-# para el binario de Go, o su cobertura desaparece en silencio.
-CVES_VEX = {"caddy": {"CVE-2026-78661", "CVE-2026-116591"}}
+# Las dos se retiraron el 27 de diciembre de 2026 (VEX versión 16) con el Caddy
+# compilado en proxy/Dockerfile, que lleva x/net 0.64.0 y compress 1.20.2. El
+# VEX se queda como fichero con "statements": [], a propósito fuera del esquema
+# de OpenVEX (pide al menos una): así el escaneo de cada imagen sigue pasando
+# --vex y una declaración nueva solo hay que escribirla. Con ellas se iba
+# también el control de que Trivy ve un binario de Go y de que el VEX suprime
+# en él justo lo declarado: lo sustituyen los de controles_go, sobre la imagen
+# oficial de Caddy, que conserva las versiones vulnerables.
+CVES_VEX = {}
 # Lo que el mismo VEX declara no explotable en spa/package-lock.json (j).
 # CVE-2026-109869 (undici 8.11.2) se retiró el 29 de octubre de 2026 al
 # adoptar undici 8.12.2, que la arregla, cumplidos los 14 días.
 CVES_VEX_LOCK = set()
 # Para el control de atadura a la versión: las mismas declaraciones con la
-# versión siguiente del componente no deben suprimir nada.
-VERSIONES_VEX = {"pkg:golang/golang.org/x/net@v0.60.0": "pkg:golang/golang.org/x/net@v0.62.0",
-                 # 1.20.2 es la versión que arregla CVE-2026-116591 (OSV): con
-                 # ella el VEX no debe suprimir nada.
-                 "pkg:golang/github.com/klauspost/compress@v1.20.1":
-                     "pkg:golang/github.com/klauspost/compress@v1.20.2"}
+# versión siguiente del componente no deben suprimir nada. Vacío, como
+# CVES_VEX: una clave que no está en el VEX es una PARADA (escribir_vex_movido).
+VERSIONES_VEX = {}
+
+# Control del binario de Go (e y h): la imagen oficial de Caddy sin tocar, con
+# esta etiqueta para docker save y con este nombre de tar.
+ETIQUETA_CONTROL_GO = f"{PROYECTO}-control_go"
+CONTROL_GO = "control_go"
+# Las imágenes con un binario de Go: su negativo de e) exige además este control.
+IMAGENES_GO = ("caddy", "mailpit")
+# Lo que Trivy tiene que ver en ese binario: por componente, al menos una de
+# estas CVE, para que la retirada de un aviso no deje sin control las demás.
+DETECCION_GO = (
+    ("golang.org/x/net", "v0.60.0", ("CVE-2026-78661", "CVE-2026-97044")),
+    ("stdlib", "v1.27.3", ("CVE-2026-97044", "CVE-2026-97048", "CVE-2026-97049", "CVE-2026-97050",
+                           "CVE-2026-97053")),
+)
+# Lo que suprime el VEX sintético: las dos declaraciones retiradas, cada una
+# (CVE, componente, versión afectada, versión a la que se mueve). Con las
+# versiones movidas no tiene que suprimir ninguna.
+SUPRESION_GO = (
+    ("CVE-2026-78661", "golang.org/x/net", "v0.60.0", "v0.62.0"),
+    ("CVE-2026-116591", "github.com/klauspost/compress", "v1.20.1", "v1.20.2"),
+)
+
+# El binario de Caddy de proxy/Dockerfile según go version -m (e). Literales
+# escritos el 27 de diciembre de 2026, ANTES de compilarlo por primera vez: las
+# versiones, de proxy/caddy/go.mod, y las sumas, de su go.sum. Si el binario no
+# cuadra, se busca la causa; el literal no se ajusta a lo que salga.
+GO_BINARIO = "go1.27.5"
+RUTA_BINARIO = "caddy"
+DEPENDENCIAS_BINARIO = {
+    "github.com/caddyserver/caddy/v2": ("v2.11.9", "h1:bhZtcRKQOq0fuLvEgCdPYvUxXyGn9kzjG4lh2332DTE="),
+    "github.com/klauspost/compress": ("v1.20.2", "h1:v5tiZvm1KGLyg5d5oXdXe3lsSPrbEUiKoXGia//I7Qo="),
+    "golang.org/x/net": ("v0.64.0", "h1:53ifrhEzp+ONK30skBCpjs0ucZyn/eIpWUhqQQjrFNM="),
+    "golang.org/x/crypto": ("v0.60.0", "h1:ZZMKc4TJTB73XU6H3cfAlI5bOWTnn47DUwAop52Vv/I="),
+}
+# Las únicas dependencias que cambian frente a la oficial: (allí, aquí).
+DIFERENCIAS_BINARIO = {
+    "github.com/klauspost/compress": ("v1.20.1", "v1.20.2"),
+    "golang.org/x/crypto": ("v0.57.0", "v0.60.0"),
+    "golang.org/x/net": ("v0.60.0", "v0.64.0"),
+    "golang.org/x/sync": ("v0.23.0", "v0.25.0"),
+    "golang.org/x/sys": ("v0.48.0", "v0.50.0"),
+    "golang.org/x/term": ("v0.46.0", "v0.48.0"),
+    "golang.org/x/text": ("v0.42.0", "v0.44.0"),
+}
+# No están en proxy/caddy/go.mod: en el binario querrían decir que el grafo de
+# dependencias no es el revisado.
+AUSENTES_BINARIO = ("golang.org/x/mod", "golang.org/x/tools")
+OPCIONES_BINARIO = ("-tags=nobadger,nomysql,nopgx", "-trimpath=true", "CGO_ENABLED=0")
+# Control: lo que la misma lectura tiene que dar en el binario oficial.
+GO_BINARIO_BASE = "go1.27.3"
+DEPENDENCIAS_BINARIO_BASE = {"golang.org/x/net": "v0.60.0", "github.com/klauspost/compress": "v1.20.1"}
+# caddy version: la versión de Caddy con su suma, igual en los dos binarios.
+VERSION_CADDY = "v2.11.9 h1:bhZtcRKQOq0fuLvEgCdPYvUxXyGn9kzjG4lh2332DTE="
+MODULO_CADDY_CONTROL = "http.handlers.reverse_proxy"
+EJECUTABLE_CADDY = "/usr/bin/caddy"
+# Con qué arranca la imagen: [Entrypoint, Cmd] de su configuración. Los de la
+# oficial, leídos el 27 de diciembre de 2026 en registry-1.docker.io (el blob
+# sha256:5813f7eb9b94... de su manifiesto amd64, con la suma comprobada): sin
+# Entrypoint y con esta orden. proxy/Dockerfile no los cambia, los hereda.
+ARRANQUE_CADDY = [[], ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]]
+# Control de leer_buildinfo: una salida sintética de go version -m con una
+# dependencia sustituida ("=>"), lo que se tiene que leer de ella, y salidas
+# que no se pueden interpretar y tienen que dar None, nunca una lista vacía.
+BUILDINFO_CONTROL = ("/b/x: go1.2.3\n\tpath\tejemplo\n\tmod\tejemplo\t(devel)\t\n\tdep\ta.test/uno\tv1.0.0\th1:uno=\n"
+                     "\tdep\ta.test/dos\tv2.0.0\n\t=>\tb.test/dos\tv2.0.1\th1:dos=\n\tbuild\t-trimpath=true\n")
+BUILDINFO_CONTROL_LEIDO = {
+    "go": "go1.2.3", "path": "ejemplo",
+    "dependencias": {"a.test/uno": ("v1.0.0", "h1:uno="), "a.test/dos": ("v2.0.0", "")},
+    "sustituidas": ["b.test/dos"], "build": ["-trimpath=true"]}
+BUILDINFO_ILEGIBLES = (
+    "", "/b/x: go1.2.3\n", "/b/x: could not read Go build info from /b/x: unrecognized file format\n",
+    "/b/x: go1.2.3\n\tpath\tejemplo\n\tbuild\t-trimpath=true\n",
+    "/b/x: go1.2.3\n\tpath\tejemplo\n\tdep\ta.test/uno\tv1.0.0\th1:uno=\n",
+    BUILDINFO_CONTROL + "\totra\tcosa\n", BUILDINFO_CONTROL + "\tdep\ta.test/uno\tv1.0.0\th1:uno=\n")
+
+# h), SBOM de caddy: nuestro binario, por name y version, con la forma del
+# caddy.cdx.json real de Trivy 0.74.0 (run 52006444382): el módulo entero en
+# name, sin group, y la versión con su "v", también la de stdlib.
+COMPONENTES_CADDY = (
+    {"name": "github.com/caddyserver/caddy/v2", "version": "v2.11.9"},
+    {"name": "golang.org/x/net", "version": "v0.64.0"},
+    {"name": "github.com/klauspost/compress", "version": "v1.20.2"},
+    {"name": "stdlib", "version": "v1.27.5"},
+)
+# Control: el de la imagen oficial lleva estos y ninguno de los nuevos. Caddy
+# no está entre los nuevos porque su versión es la misma en las dos.
+COMPONENTES_CADDY_BASE = ({"name": "golang.org/x/net", "version": "v0.60.0"}, {"name": "stdlib", "version": "v1.27.3"})
+COMPONENTES_CADDY_NUEVOS = (
+    {"name": "golang.org/x/net", "version": "v0.64.0"},
+    {"name": "github.com/klauspost/compress", "version": "v1.20.2"},
+    {"name": "stdlib", "version": "v1.27.5"},
+)
 
 # Caddy
 PROTOCOLOS_CADDY = ["h1"]
@@ -1085,7 +1203,7 @@ def volumen_salida(clave):
 # ---------------------------------------------------------------------------
 def seccion_a():
     p("=== a) herramientas fijadas")
-    for imagen in (IMG_TRIVY, IMG_GITLEAKS, IMG_PYTHON):
+    for imagen in (IMG_TRIVY, IMG_GITLEAKS, IMG_PYTHON, IMG_GO):
         r = ejecutar(["docker", "pull", "-q", imagen], timeout=600)
         if r.rc != 0:
             # La salida de la orden va aparte, sangrada y con !r; la SIN CONCLUSION lleva solo literal (K5a).
@@ -1860,6 +1978,15 @@ def hallazgos(informe):
     return vulns, suprimidas, secretos_img
 
 
+def suprimidas_por(suprimidas, vex):
+    """{(CVE, componente, versión)} de lo que ha suprimido ese fichero VEX, de
+    lo que devuelve hallazgos. Lo usan igual las imágenes y el control del VEX
+    sintético, para que el control pase por el mismo filtro de Source."""
+    return {(m["Finding"]["VulnerabilityID"], m["Finding"].get("PkgName"), m["Finding"].get("InstalledVersion"))
+            for m in suprimidas
+            if m.get("Status") == "not_affected" and str(m.get("Source", "")).endswith(vex.name)}
+
+
 def graves_con_arreglo(vulns):
     """El criterio de e): HIGH o CRITICAL (SEVERIDADES) y con FixedVersion. Lo
     usan igual el negativo de cada imagen y los controles de sistema, para que
@@ -2039,10 +2166,10 @@ def seccion_e():
     # Control: el índice se puede leer y tiene alguna entrada linux/amd64; sin
     # él, la comparación con el literal no demostraría nada (SIN CONCLUSION).
     # Las claves de la tabla son exactamente las cinco imágenes (literal, desde
-    # el plan C4 también redis y mailpit): una imagen base nueva sin su
-    # manifiesto, o uno que sobra, se ve aquí.
-    pasa(set(MANIFIESTOS_AMD64) == {"api", "caddy", "postgres", "redis", "mailpit"},
-         f"e) manifiestos amd64: la tabla es exactamente {{api, caddy, postgres, redis, mailpit}} "
+    # el plan C4 también redis y mailpit) y la de Go que compila Caddy: una
+    # imagen nueva sin su manifiesto, o uno que sobra, se ve aquí.
+    pasa(set(MANIFIESTOS_AMD64) == {"api", "caddy", "postgres", "redis", "mailpit", "compilador_go"},
+         f"e) manifiestos amd64: la tabla es exactamente {{api, caddy, postgres, redis, mailpit, compilador_go}} "
          f"({sorted(MANIFIESTOS_AMD64)})")
     for servicio, (imagen_base, manifiesto) in sorted(MANIFIESTOS_AMD64.items()):
         indice = indice_oci(imagen_base)
@@ -2058,6 +2185,9 @@ def seccion_e():
     # espera de 14 días, y el USER de redis y mailpit.
     comprobar_versiones_exactas()
     comprobar_usuarios_redis_mailpit()
+
+    # Que el Caddy de la imagen es el que compila proxy/Dockerfile.
+    comprobar_binario_caddy()
 
     # Control de Trivy: rootfs sintético con Jinja2 2.10 y un token.
     token = token_sintetico()
@@ -2083,11 +2213,17 @@ def seccion_e():
     controles_so = controles_sistema()
     control_soporte = control_eosl()
     control_forma = control_linea_tupla()
+    # Y el del binario de Go, para caddy y mailpit, con el del VEX sintético.
+    control_go, control_vex_go = controles_go()
 
     # VEX: forma y vigencia de cada declaración.
     documento = json_de(VEX)
     if documento is None:
         raise Parada(f"{VEX} no es JSON valido")
+    # Una lista vacía es lo que hay hoy; que falte es otra cosa: los bucles de
+    # abajo no comprobarían nada y nadie lo vería.
+    if not isinstance(documento, dict) or not isinstance(documento.get("statements"), list):
+        raise Parada("el VEX no tiene la lista statements")
     ahora = datetime.datetime.now(datetime.UTC)
     for d in documento.get("statements", []):
         cve = d["vulnerability"]["name"]
@@ -2154,9 +2290,7 @@ def seccion_e():
         vulns, suprimidas, secretos_img = hallazgos(informe)
         con_arreglo = sorted(graves_con_arreglo(vulns))
         sin_arreglo = sorted({(v["VulnerabilityID"], v["PkgName"], v.get("Status")) for _, v in vulns if not v.get("FixedVersion")})
-        for m in suprimidas:
-            if m.get("Status") == "not_affected" and str(m.get("Source", "")).endswith(VEX.name):
-                suprimidas_total.add((nombre, m["Finding"]["VulnerabilityID"]))
+        suprimidas_total |= {(nombre, cve) for cve, _, _ in suprimidas_por(suprimidas, VEX)}
         # El sistema que informa Trivy contra la tabla literal. Sin
         # Metadata.OS o sin Family no se sabe qué detector ha corrido: SIN
         # CONCLUSION. Si no coincide, FALLA (otra base, o un escaneo que ya no
@@ -2183,17 +2317,19 @@ def seccion_e():
                      "version sin soporte, cambia la imagen base" if eosl else "")
         # El control se elige POR LA TABLA, no por lo que diga Trivy, y se
         # SUMA al de Jinja2: sistema (esta familia y versión) y paquetes de
-        # Python. Sin control sintético para esa clave, SIN CONCLUSION.
+        # Python. Sin control sintético para esa clave, SIN CONCLUSION. En las
+        # que llevan un binario de Go se suma además el de controles_go: ni el
+        # del sistema ni el de Jinja2 ejercen ese analizador.
         control_so = controles_so.get(esperado_so)
         if control_so is None:
             sinc(f"e) {nombre}: no hay control sintetico de sistema para {esperado_so}")
             control_so = False
-        control_grave = control_vuln and control_so and so_ok
+        control_grave = control_vuln and control_so and so_ok and (control_go or nombre not in IMAGENES_GO)
         negativo(f"e) {nombre}: ninguna vulnerabilidad {SEVERIDADES} con arreglo sin declarar en el VEX",
                  not con_arreglo, control_grave,
                  str(con_arreglo) if control_grave else
                  f"(control Jinja2: {control_vuln}; control de sistema {esperado_so}: {control_so}; "
-                 f"familia y version informadas como se espera: {so_ok})")
+                 f"familia y version informadas como se espera: {so_ok}; control del binario de Go: {control_go})")
         # Plan C4: la línea sangrada de arriba no la publica el CI. Cada tupla
         # va además en su propia línea FALLA, con cada campo por su forma
         # cerrada (linea_tupla): el log publicado dice qué falla sin dejar
@@ -2219,12 +2355,15 @@ def seccion_e():
     # y su versión, no a una imagen: la de apt 3.0.3 que se declaró para la API
     # habría tapado en silencio la misma CVE en cualquier otra imagen que volviera a
     # traer esa versión. Lo suprimido tiene que ser exactamente CVES_VEX.
-    # Control: con una supresión de más (inventada) la comparación falla.
+    # Controles: con una supresión de más (inventada) la comparación falla, y el
+    # VEX sintético de controles_go suprime de verdad y se lee con
+    # suprimidas_por. Sin el segundo, un VEX que Trivy no aplicara, o una
+    # lectura rota, darían un PASA que no prueba nada.
     esperadas_sup = {(nombre, cve) for nombre, cves in CVES_VEX.items() for cve in cves}
     control_sobrante = bool((suprimidas_total | {("redis", "CVE-0000-0000")}) - esperadas_sup)
     pasa(control_sobrante, "e) control: una supresion fuera de CVES_VEX se detecta")
     negativo("e) VEX: no suprime nada fuera de CVES_VEX en ninguna imagen", not suprimidas_total - esperadas_sup,
-             control_sobrante, f"sobran {sorted(suprimidas_total - esperadas_sup)}")
+             control_sobrante and control_vex_go, f"sobran {sorted(suprimidas_total - esperadas_sup)}")
 
 
 def indice_oci(imagen):
@@ -2606,6 +2745,227 @@ def comprobar_usuarios_redis_mailpit():
              any(linea.startswith(PASSWD_ROOT) for linea in passwd_mailpit))
 
 
+def leer_buildinfo(texto):
+    """Lo que dice go version -m de un binario: la versión de Go, el paquete
+    principal, {dependencia: (versión, suma)}, las sustituidas ("=>") y las
+    opciones de compilación. None si algo no tiene la forma esperada o falta:
+    lo que no se sabe leer es SIN CONCLUSION, nunca una lista vacía."""
+    lineas = texto.splitlines()
+    cabecera = re.fullmatch(r"\S+: (go[0-9]+(?:\.[0-9]+)+)", lineas[0]) if lineas else None
+    if cabecera is None:
+        return None
+    leido = {"go": cabecera.group(1), "path": None, "dependencias": {}, "sustituidas": [], "build": []}
+    for linea in lineas[1:]:
+        if not linea.startswith("\t"):
+            return None
+        clave, *campos = linea[1:].split("\t")
+        if clave == "path" and len(campos) == 1 and campos[0] and leido["path"] is None:
+            leido["path"] = campos[0]
+        elif clave == "mod" and len(campos) in (2, 3):
+            continue
+        elif clave == "dep" and len(campos) in (2, 3) and campos[0] not in leido["dependencias"]:
+            # Una dependencia sustituida sale sin suma: la lleva su línea "=>".
+            leido["dependencias"][campos[0]] = (campos[1], campos[2] if len(campos) == 3 else "")
+        elif clave == "=>" and len(campos) in (2, 3):
+            leido["sustituidas"].append(campos[0])
+        elif clave == "build" and len(campos) == 1 and campos[0]:
+            leido["build"].append(campos[0])
+        else:
+            return None
+    return leido if leido["path"] and leido["dependencias"] and leido["build"] else None
+
+
+def copiar_binario(imagen, alias):
+    """EJECUTABLE_CADDY de una imagen, copiado a TEMPORAL/binarios/<alias> con
+    docker create y docker cp: el contenedor nunca arranca. Devuelve si se ha
+    copiado."""
+    contenedor = f"{PROYECTO}_binario_{alias}"
+    destino = TEMPORAL / "binarios" / alias
+    r = ejecutar(["docker", "create", "--name", contenedor, "--network", "none", "--read-only", "--cap-drop", "ALL",
+                  "--security-opt", "no-new-privileges", imagen])
+    if r.rc == 0:
+        r = ejecutar(["docker", "cp", f"{contenedor}:{EJECUTABLE_CADDY}", str(destino)])
+    if r.rc != 0:
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-200:]!r}")
+    ejecutar(["docker", "rm", "-f", contenedor])
+    return r.rc == 0 and destino.is_file()
+
+
+def leer_binario(alias):
+    """leer_buildinfo de un binario ya copiado, con el Go fijado y sin red: go
+    version -m lee el fichero, no lo ejecuta. None si falla."""
+    r = herramienta(IMG_GO, ["version", "-m", f"/b/{alias}"], montajes=[montaje(TEMPORAL / "binarios", "/b")],
+                    entrypoint="go")
+    if r.rc != 0:
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-200:]!r}")
+        return None
+    return leer_buildinfo(r.out)
+
+
+def en_caddy(imagen, entrypoint, *args):
+    """La salida de una orden en una imagen de Caddy, sin privilegios ni red, o
+    None si falla."""
+    r = ejecutar(["docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
+                  "--security-opt", "no-new-privileges", "--user", "65534:65534", "--entrypoint", entrypoint,
+                  imagen, *args], timeout=120)
+    return r.out.strip() if r.rc == 0 else None
+
+
+def arranque_de(imagen):
+    """[Entrypoint, Cmd] de la configuración de una imagen, o None si no se
+    puede leer. Sin declarar sale null, que aquí es una lista vacía."""
+    r = ejecutar(["docker", "image", "inspect",
+                  "--format", "[{{json .Config.Entrypoint}},{{json .Config.Cmd}}]", imagen])
+    leido = json_de_texto(r.out) if r.rc == 0 else None
+    return [x or [] for x in leido] if isinstance(leido, list) and len(leido) == 2 else None
+
+
+def comparar_binarios(propio, base):
+    """El binario de la imagen contra los literales y contra el oficial, los dos
+    ya leídos. Las líneas no llevan ninguna suma: el filtro del CI podría
+    tomarla por un secreto y taparía la batería entera. Los detalles van
+    sangrados y con !r, que no se publican."""
+    control = (base["go"] == GO_BINARIO_BASE
+               and all(base["dependencias"].get(d, ("",))[0] == v for d, v in DEPENDENCIAS_BINARIO_BASE.items()))
+    texto = "e) control: el binario oficial de Caddy da go1.27.3, x/net v0.60.0 y compress v1.20.1 con go version -m"
+    if control:
+        pasa(True, texto)
+    else:
+        sinc(texto + " (no los da)")
+    negativo(f"e) caddy: el binario esta compilado con {GO_BINARIO} y su paquete principal es {RUTA_BINARIO}",
+             (propio["go"], propio["path"]) == (GO_BINARIO, RUTA_BINARIO), control,
+             repr((propio["go"], propio["path"])))
+    for dependencia, (numero, suma) in sorted(DEPENDENCIAS_BINARIO.items()):
+        leida = propio["dependencias"].get(dependencia)
+        negativo(f"e) caddy: el binario lleva {dependencia} {numero} con la suma de go.sum", leida == (numero, suma),
+                 control, repr(leida))
+    # Versión y suma de todas, no solo de las cuatro de arriba: una dependencia
+    # de más, de menos o con el mismo número y otro contenido sale aquí.
+    distintas = {d: (base["dependencias"].get(d, (None,))[0], propio["dependencias"].get(d, (None,))[0])
+                 for d in {**base["dependencias"], **propio["dependencias"]}
+                 if base["dependencias"].get(d) != propio["dependencias"].get(d)}
+    negativo("e) caddy: las dependencias que difieren del binario oficial (version o suma) son exactamente las siete "
+             "de DIFERENCIAS_BINARIO", distintas == DIFERENCIAS_BINARIO, control, repr(sorted(distintas.items())))
+    negativo("e) caddy: el binario no lleva ninguna dependencia sustituida (=>)", propio["sustituidas"] == [], control,
+             repr(propio["sustituidas"]))
+    presentes = [d for d in AUSENTES_BINARIO if d in propio["dependencias"]]
+    negativo("e) caddy: el binario no lleva golang.org/x/mod ni golang.org/x/tools", presentes == [], control,
+             repr(presentes))
+    # vcs.* dice de qué commit salió el oficial; aquí se compila sin git.
+    opciones, opciones_base = (sorted(b for b in x["build"] if not b.startswith("vcs")) for x in (propio, base))
+    negativo("e) caddy: las opciones de compilacion (sin vcs) son las del binario oficial, con sus etiquetas, "
+             "-trimpath y CGO_ENABLED=0", opciones == opciones_base and all(x in opciones for x in OPCIONES_BINARIO),
+             control, repr(sorted(set(opciones) ^ set(opciones_base))))
+
+
+def comprobar_binario_caddy():
+    """e) Que lo que ejecuta la imagen de caddy es el binario que compila
+    proxy/Dockerfile, y que solo se separa del oficial en lo revisado. Si no se
+    puede sacar o leer alguno de los dos binarios, SIN CONCLUSION."""
+    control_lectura = (leer_buildinfo(BUILDINFO_CONTROL) == BUILDINFO_CONTROL_LEIDO
+                       and all(leer_buildinfo(x) is None for x in BUILDINFO_ILEGIBLES))
+    pasa(control_lectura, "e) control: la lectura de go version -m ve una dependencia sustituida y no da por buena "
+                          "una salida incompleta o con otra forma")
+    (TEMPORAL / "binarios").mkdir()
+    copiados = [copiar_binario(NOMBRES["caddy"], "propio"), copiar_binario(IMG_CADDY_BASE, "oficial")]
+    propio = base = None
+    if control_lectura and all(copiados):
+        # C1: modos de los dos binarios copiados.
+        fijar_modos([TEMPORAL / "binarios"])
+        propio, base = leer_binario("propio"), leer_binario("oficial")
+    if propio is None or base is None:
+        sinc("e) caddy: no se pudo sacar o leer con go version -m el binario de la imagen o el oficial: no se sabe "
+             "que binario se ejecuta")
+    else:
+        comparar_binarios(propio, base)
+    # Que ese fichero es el que arranca, y que se comporta como el oficial: la
+    # misma versión de Caddy, con su suma, y los mismos módulos. Control: el
+    # oficial contesta a las mismas órdenes con lo que se espera de él.
+    rutas = [en_caddy(x, "sh", "-c", "command -v caddy") for x in (NOMBRES["caddy"], IMG_CADDY_BASE)]
+    negativo(f"e) caddy: la orden caddy de la imagen es {EJECUTABLE_CADDY}", rutas[0] == EJECUTABLE_CADDY,
+             rutas[1] == EJECUTABLE_CADDY, repr(rutas))
+    # Y que la imagen arranca con esa orden: con otro Entrypoint o Cmd correría
+    # otra cosa y todo lo demás de esta función seguiría en PASA.
+    arranques = [arranque_de(x) for x in (NOMBRES["caddy"], IMG_CADDY_BASE)]
+    negativo("e) caddy: la imagen arranca con la orden de la oficial, caddy run con su Caddyfile y sin Entrypoint",
+             arranques[0] == ARRANQUE_CADDY, arranques[0] is not None and arranques[1] == ARRANQUE_CADDY,
+             repr(arranques))
+    versiones = [en_caddy(x, "caddy", "version") for x in (NOMBRES["caddy"], IMG_CADDY_BASE)]
+    negativo("e) caddy: caddy version da la v2.11.9 con la suma del modulo, como el oficial",
+             versiones[0] == VERSION_CADDY, versiones[1] == VERSION_CADDY, repr(versiones))
+    modulos = [en_caddy(x, "caddy", "list-modules") for x in (NOMBRES["caddy"], IMG_CADDY_BASE)]
+    negativo("e) caddy: caddy list-modules da lo mismo que el oficial", modulos[0] == modulos[1],
+             MODULO_CADDY_CONTROL in (modulos[1] or "").split(),
+             repr(sorted(set((modulos[0] or "").split()) ^ set((modulos[1] or "").split()))))
+
+
+def vex_control_go(nombre, movido):
+    """Un VEX sintético con las dos declaraciones que se retiraron de caddy, en
+    la versión afectada o, con movido, en la siguiente. Otro nombre de fichero
+    que el real: Trivy lo escribe en Source."""
+    declaraciones = [{"vulnerability": {"name": cve}, "timestamp": "2026-12-15T13:01:26Z",
+                      "products": [{"@id": "pkg:golang/caddy", "subcomponents": [
+                          {"@id": f"pkg:golang/{componente}@{siguiente if movido else afectada}"}]}],
+                      "status": "not_affected", "justification": "vulnerable_code_not_in_execute_path",
+                      "impact_statement": "Control sintetico de la bateria de escaneos: no declara nada de Canario."}
+                     for cve, componente, afectada, siguiente in SUPRESION_GO]
+    documento = {"@context": "https://openvex.dev/ns/v0.2.0", "@id": f"urn:canario:vex:{nombre}", "author": "Canario",
+                 "role": "Control de la bateria", "timestamp": "2026-12-15T13:01:26Z", "version": 1,
+                 "statements": declaraciones}
+    return escribir(TEMPORAL / "vex_control_go" / f"{nombre}.openvex.json", json.dumps(documento))
+
+
+def controles_go():
+    """Los dos controles sobre la imagen oficial de Caddy sin tocar, que lleva
+    un binario de Go con vulnerabilidades conocidas. Pasan por escanear y por
+    los mismos filtros que las imágenes. Devuelve (detección, VEX):
+      - detección: Trivy ve las de DETECCION_GO. Sin ella, "ninguna
+        vulnerabilidad" en caddy y mailpit no diría nada de su binario;
+      - VEX: uno sintético suprime las de SUPRESION_GO y solo esas, y movido a
+        otra versión, ninguna. Solo condiciona las líneas del VEX.
+    Van aparte para que un cambio en los avisos del segundo no deje sin
+    conclusión las vulnerabilidades de las imágenes."""
+    # docker save con el nombre fijado por digest dejaría el tar sin etiqueta.
+    # La de aquí lleva el prefijo del proyecto y se borra en limpiar().
+    r = ejecutar(["docker", "tag", IMG_CADDY_BASE, ETIQUETA_CONTROL_GO])
+    if r.rc == 0:
+        r = ejecutar(["docker", "save", "-o", str(TEMPORAL / "imagenes" / f"{CONTROL_GO}.tar"), ETIQUETA_CONTROL_GO])
+    if r.rc != 0:
+        # La salida de la orden va en una línea sangrada, que el filtro del CI no publica.
+        p(f"   {r.err.strip()[-200:]!r}")
+        sinc("e) control del binario de Go: no se pudo exportar la imagen oficial de Caddy")
+        return False, False
+    vulns = hallazgos(escanear(CONTROL_GO)[1])[0]
+    graves = {(cve, paquete, instalada) for cve, paquete, instalada, _ in graves_con_arreglo(vulns)}
+    detecta = all(any((cve, componente, numero) in graves for cve in cves) for componente, numero, cves in DETECCION_GO)
+    texto = (f"e) control: en el binario oficial de Caddy, Trivy detecta vulnerabilidades {SEVERIDADES} con arreglo de "
+             "x/net v0.60.0 y de stdlib v1.27.3")
+    if detecta:
+        pasa(True, texto)
+    else:
+        sinc(texto + " (no las detecta)")
+    esperadas = {(cve, componente, afectada) for cve, componente, afectada, _ in SUPRESION_GO}
+    resultados = {}
+    for nombre, movido in (("sintetico", False), ("movido", True)):
+        vex = vex_control_go(nombre, movido)
+        quedan, suprimidas, _ = hallazgos(escanear(CONTROL_GO, vex=vex)[1])
+        resultados[nombre] = (suprimidas_por(suprimidas, vex),
+                              {(v["VulnerabilityID"], v["PkgName"], v.get("InstalledVersion")) for _, v in quedan})
+    suprime = (esperadas <= {(v["VulnerabilityID"], v["PkgName"], v.get("InstalledVersion")) for _, v in vulns}
+               and resultados["sintetico"][0] == esperadas and not esperadas & resultados["sintetico"][1]
+               and resultados["movido"][0] == set() and esperadas <= resultados["movido"][1])
+    texto = ("e) control: en el binario oficial de Caddy, un VEX sintetico suprime CVE-2026-78661 y CVE-2026-116591 y "
+             "solo esas, y con otra version del componente no suprime ninguna")
+    if suprime:
+        pasa(True, texto)
+    else:
+        p(f"   {[sorted(x[0], key=repr) for x in resultados.values()]!r}")
+        sinc(texto + " (no se comporta asi)")
+    return detecta, suprime
+
+
 def json_de_texto(texto):
     try:
         return json.loads(texto)
@@ -2720,8 +3080,8 @@ def buffers_sobre_limite(configuracion):
     cortar con 413 un cuerpo por trozos demasiado grande (comun.caddy), así el
     servidor nunca escribe las cabeceras de la respuesta mientras lee el cuerpo
     limitado por MaxBytesReader, que es la carrera de GO-2026-6859 (net/http,
-    arreglada en Go 1.27.4; Caddy 2.11.9 trae Go 1.27.3). Sin request_body o
-    sin reverse_proxy no hay nada que comprobar y no cuenta como cumplida."""
+    arreglada en Go 1.27.4; nuestro Caddy se compila con Go 1.27.5 y la
+    invariante se queda). Sin request_body o sin reverse_proxy no hay nada que comprobar y no cuenta como cumplida."""
     limites = [c.get("max_size") for c in manejadores(configuracion, "request_body")]
     proxies = manejadores(configuracion, "reverse_proxy")
     return (bool(limites) and bool(proxies) and all(limites)
@@ -2776,7 +3136,8 @@ def mailpit_sin_salida(extra=()):
 # Cada log de la configuración adaptada escribe exactamente en este literal.
 # Un log a fichero lo escribe timberjack, que crea un zstd.Encoder (rotación
 # comprimida): es uno de los caminos de klauspost/compress (CVE-2026-116591,
-# GO-2026-6865) que el VEX da por no ejecutados. Un log sin "writer" usa el
+# GO-2026-6865) que el VEX daba por no ejecutados; el Caddy de proxy/Dockerfile
+# lleva ya la versión arreglada y la lista blanca se queda. Un log sin "writer" usa el
 # de por defecto de Caddy, StderrWriter (logging.go de v2.11.9, l.350-351),
 # que adaptado se llama "stderr".
 ESCRITOR_LOG = "stderr"
@@ -3566,6 +3927,46 @@ def coincide_componente(componente, literal):
     return isinstance(componente, dict) and all(componente.get(clave) == valor for clave, valor in literal.items())
 
 
+def sbom_imagen(nombre, volumen):
+    """Trivy en CycloneDX sobre el tar exportado de una imagen. Devuelve
+    (código, texto, JSON o None)."""
+    r = trivy(["image", "--input", f"/img/{nombre}.tar", "--format", "cyclonedx", "--output", f"/out/{nombre}.cdx.json",
+               "--skip-db-update", "--offline-scan", "--skip-version-check", "--no-progress", "-q"],
+              montajes=[montaje(TEMPORAL / "imagenes", "/img"), ["-v", f"{volumen}:/out"]])
+    texto = leer_volumen(volumen, f"{nombre}.cdx.json")
+    return r.rc, texto, json_de_texto(texto)
+
+
+def comprobar_componentes_caddy(sbom, volumen):
+    """h) El SBOM de caddy describe nuestro binario: lleva COMPONENTES_CADDY y
+    ninguno de COMPONENTES_CADDY_BASE, que son los del oficial tapado debajo.
+    Control: el de la imagen oficial, hecho igual, lleva los suyos y ninguno de
+    los nuevos; si no, SIN CONCLUSION. El de control no se guarda ni se
+    publica."""
+    rc, _, oficial = sbom_imagen(CONTROL_GO, volumen)
+    de_control = (oficial or {}).get("components") or []
+
+    def lleva(componentes, literal):
+        return any(coincide_componente(c, literal) for c in componentes)
+
+    control = (rc == 0 and all(lleva(de_control, x) for x in COMPONENTES_CADDY_BASE)
+               and not any(lleva(de_control, x) for x in COMPONENTES_CADDY_NUEVOS))
+    texto = ("h) control: el SBOM de la imagen oficial de Caddy lleva x/net v0.60.0 y stdlib v1.27.3 y no las "
+             "versiones de nuestro binario")
+    if control:
+        pasa(True, texto)
+    else:
+        sinc(texto + " (no es asi)")
+    componentes = (sbom or {}).get("components") or []
+    for literal in COMPONENTES_CADDY:
+        negativo(f"h) caddy: el SBOM contiene {literal['name']} {literal['version']}", lleva(componentes, literal),
+                 control)
+    for literal in COMPONENTES_CADDY_BASE:
+        # Con componentes: de un SBOM vacío también se podría decir que no lo lleva.
+        negativo(f"h) caddy: el SBOM no contiene {literal['name']} {literal['version']}, el del binario oficial",
+                 bool(componentes) and not lleva(componentes, literal), control)
+
+
 def seccion_h():
     p("=== h) SBOM CycloneDX por imagen")
     # /out es un volumen con nombre que escribe 65534 (D14).
@@ -3577,14 +3978,10 @@ def seccion_h():
     fijar_modos([TEMPORAL / "imagenes"])
     sboms = {}
     for nombre in IMAGENES:
-        r = trivy(["image", "--input", f"/img/{nombre}.tar", "--format", "cyclonedx", "--output", f"/out/{nombre}.cdx.json",
-                   "--skip-db-update", "--offline-scan", "--skip-version-check", "--no-progress", "-q"],
-                  montajes=[montaje(TEMPORAL / "imagenes", "/img"), ["-v", f"{volumen}:/out"]])
-        texto_sbom = leer_volumen(volumen, f"{nombre}.cdx.json")
-        sbom = json_de_texto(texto_sbom)
+        rc, texto_sbom, sbom = sbom_imagen(nombre, volumen)
         sboms[nombre] = sbom
         componentes = (sbom or {}).get("components") or []
-        pasa(r.rc == 0 and (sbom or {}).get("bomFormat") == "CycloneDX" and len(componentes) > 0,
+        pasa(rc == 0 and (sbom or {}).get("bomFormat") == "CycloneDX" and len(componentes) > 0,
              f"h) {nombre}: SBOM CycloneDX con {len(componentes)} componentes")
         if sbom is not None:
             (DIR_SBOM / f"{nombre}.cdx.json").write_text(texto_sbom, encoding="utf-8", newline="")
@@ -3602,6 +3999,7 @@ def seccion_h():
     control_atadura = ids_tar["api"] is not None and id_imagen_sbom(sboms["api"]) == ids_tar["api"]
     negativo("h) el ImageID del SBOM de api no cuadra con el Config del tar de redis",
              ids_tar["redis"] is not None and id_imagen_sbom(sboms["api"]) != ids_tar["redis"], control_atadura)
+    comprobar_componentes_caddy(sboms["caddy"], volumen)
     seccion_h_spa(volumen)
     p(f"   SBOM guardados en {DIR_SBOM}")
 
@@ -3676,14 +4074,18 @@ def seccion_i():
 def limpiar():
     for alias in ("real", "control"):
         ejecutar(["docker", "rm", "-f", f"{PROYECTO}_caddy_{alias}"])
+    # Los de copiar_binario, por si se cortó entre crearlos y borrarlos.
+    for alias in ("propio", "oficial"):
+        ejecutar(["docker", "rm", "-f", f"{PROYECTO}_binario_{alias}"])
     ejecutar(["docker", "network", "rm", NOMBRES["red"]])
     for clave in ("cache", "salida_gitleaks", "salida_python", "salida_sbom"):
         ejecutar(["docker", "volume", "rm", NOMBRES[clave]])
     r = dc("down", "-v", "--rmi", "local")
     # Plan C4: las cinco imágenes se construyen, y mailpit está bajo el perfil
     # desarrollo, que down sin --profile no ve. Se borran por nombre; s) sigue
-    # comprobando que no queda ninguna con el prefijo del proyecto.
-    ejecutar(["docker", "image", "rm", *[f"{PROYECTO}-{nombre}" for nombre in IMAGENES]])
+    # comprobando que no queda ninguna con el prefijo del proyecto. La de control
+    # es solo otra etiqueta de la imagen oficial de Caddy, que no se borra.
+    ejecutar(["docker", "image", "rm", *[f"{PROYECTO}-{nombre}" for nombre in IMAGENES], ETIQUETA_CONTROL_GO])
     return r
 
 
