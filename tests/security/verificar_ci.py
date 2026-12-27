@@ -29,7 +29,8 @@ sellados por sha256, la etapa que lo compila como literal, que la imagen lleva
 ese binario y que e) y h) de verificar_escaneos.py lo comprueban; y la
 cobertura de verificar_unitarios.py b2): el suelo, el Dockerfile, el guion y
 cómo se compara la medida, y ningún .py de app con una exclusión de coverage.
-Después aplica 510 mutantes, cada
+También, .github/dependabot.yml entero, ya leído, contra su literal.
+Después aplica 512 mutantes, cada
 uno sobre una copia en memoria, y exige que salga
 su motivo literal entre los motivos (o entre los SIN CONCLUSION, en los
 mutantes de la firma y de los prefijos) (plan del CI, v3 §5.1 a v9, y oleada 1). Los de ejecución (MUTANTES_EJECUCION) se miden con
@@ -170,7 +171,8 @@ otra ruta, ORIGEN_COBERTURA distinta y FICHEROS_PIP sin coverage); 509 y 510,
 de ejecución, con la autoprueba de la copia mutada de ejecutar_ci.py (publicar
 sin detectores y con el filtro saltado). Con el segundo artefacto de unitarios,
 420, 423, 425, 466 y 467 pasan al job web: su texto original dejó de salir una
-sola vez en unitarios.
+sola vez en unitarios. 511 y 512, estáticos, los de Dependabot:
+dependabot.yml sin el bloque de docker y pip sin su espera de 14 días.
 Además, 6 casos de YAML fuera del subconjunto que se admite tienen que dar SIN
 CONCLUSION.
 
@@ -228,6 +230,43 @@ CONTROL = ".github/workflows/control-token.yml"
 # C6 (plan C6 v2, §1): el tercer workflow, la vigilancia diaria.
 VIGILANCIA = ".github/workflows/vigilancia.yml"
 DEPENDABOT = ".github/dependabot.yml"
+# El fichero entero, ya leído: un ecosistema que falta, una espera más corta o
+# un ignore de más no dan ningún error en GitHub, solo dejan de avisar.
+DEPENDABOT_LITERAL = {
+    "version": 2,
+    "updates": [
+        {"package-ecosystem": "github-actions", "directory": "/", "schedule": {"interval": "weekly"},
+         "cooldown": {"default-days": 14}},
+        {"package-ecosystem": "pip", "directories": ["/", "/tests/security", "/tests/funcionales"],
+         "schedule": {"interval": "weekly", "day": "tuesday"}, "cooldown": {"default-days": 14},
+         "open-pull-requests-limit": 2,
+         "groups": {"pip": {"patterns": ["*"], "update-types": ["minor", "patch"]}}},
+        {"package-ecosystem": "npm", "directory": "/spa",
+         "schedule": {"interval": "weekly", "day": "tuesday"}, "cooldown": {"default-days": 14},
+         "open-pull-requests-limit": 2,
+         "groups": {"npm": {"patterns": ["*"], "update-types": ["minor", "patch"]}}},
+        {"package-ecosystem": "docker", "directories": ["/", "/db", "/proxy", "/redis_imagen", "/mailpit"],
+         "schedule": {"interval": "weekly", "day": "tuesday"}, "cooldown": {"default-days": 14},
+         "open-pull-requests-limit": 1,
+         "ignore": [{"dependency-name": "python", "versions": [">=3.13"]},
+                    {"dependency-name": "postgres", "versions": [">=19"]}]},
+        {"package-ecosystem": "gomod", "directory": "/proxy/caddy",
+         "schedule": {"interval": "weekly", "day": "tuesday"}, "cooldown": {"default-days": 14},
+         "open-pull-requests-limit": 1},
+    ],
+}
+# El bloque de pip hasta su espera, para el mutante 512: "default-days: 14" sale
+# una vez por ecosistema.
+PIP_DEPENDABOT = ("  - package-ecosystem: pip\n"
+                  "    directories:\n"
+                  "      - /\n"
+                  "      - /tests/security\n"
+                  "      - /tests/funcionales\n"
+                  "    schedule:\n"
+                  "      interval: weekly\n"
+                  "      day: tuesday\n"
+                  "    cooldown:\n"
+                  "      default-days: 14\n")
 SHA_CHECKOUT = "3d3c42e5aac5ba805825da76410c181273ba90b1"
 # C7 + SBOM (plan C7 + SBOM v2.2, §1.1 y §1.6): upload-artifact v7.0.2, por
 # SHA como checkout (el ajuste del repositorio exige SHA y su lista de
@@ -1304,7 +1343,7 @@ _CACHE_MEDIDA = {}
 # Paso 3 del plan verificar-ci-rapido v3.1: _reglas_spa_marcas hacía cuatro
 # ast.walk del módulo entero de verificar_spa.py y, en cada navegación, cuatro
 # recorridos de su función con ast.unparse de cada llamada, en cada revisar()
-# y en cada mutante, aunque solo 11 de los 510 tocan ese fichero. El índice de
+# y en cada mutante, aunque solo 11 de los 512 tocan ese fichero. El índice de
 # _indice_spa (y la parte de las navegaciones, _navegaciones_spa, que solo se
 # calcula con el inventario bien formado) se calcula una vez por contenido.
 # Clave, el contenido en bytes, como _CACHE_AST: nunca la ruta (no cambia
@@ -4266,7 +4305,8 @@ def revisar(arbol):
             _reglas_control(doc, texto, motivos)
     if DEPENDABOT in arbol:
         try:
-            cargar_yaml(_texto(arbol, DEPENDABOT))
+            if cargar_yaml(_texto(arbol, DEPENDABOT)) != DEPENDABOT_LITERAL:
+                motivos.append("dependabot.yml distinto del literal")
         except FueraDelSubconjunto as error:
             sin_conclusion.append(f"yaml fuera del subconjunto en {DEPENDABOT}: {error}")
     _reglas_codigo(arbol, motivos, sin_conclusion)
@@ -4721,6 +4761,20 @@ def sin_job(job, sustituto="", ruta=CI):
         texto = arbol[ruta].decode("utf-8")
         inicio, fin = _bloque_job(texto, job)
         arbol[ruta] = (texto[:inicio] + sustituto + texto[fin:]).encode("utf-8")
+    return aplicar
+
+
+def sin_bloque(ruta, principio, siguiente):
+    """Quita desde principio hasta siguiente, sin incluirlo; los dos tienen que
+    salir una sola vez y en ese orden."""
+    def aplicar(arbol):
+        texto = arbol[ruta].decode("utf-8")
+        if texto.count(principio) != 1 or texto.count(siguiente) != 1:
+            raise MutanteDefectuoso(f"{ruta}: el bloque no se encuentra una sola vez")
+        inicio, fin = texto.index(principio), texto.index(siguiente)
+        if inicio >= fin:
+            raise MutanteDefectuoso(f"{ruta}: el bloque esta al reves")
+        arbol[ruta] = (texto[:inicio] + texto[fin:]).encode("utf-8")
     return aplicar
 
 
@@ -6320,6 +6374,12 @@ MUTANTES = [
                      '        publicar_cobertura(destinos["origen_cobertura"], destinos["cobertura"], formas)\n'
                      "    if not filtrado:\n"),
      "FALLA cobertura: con el filtro de la bateria saltado no se publica"),
+    # 511 y 512 (plan de cobertura y Dependabot v1, §2, con sus correcciones),
+    # estáticos: dependabot.yml sin el bloque de docker y pip sin espera.
+    (511, sin_bloque(DEPENDABOT, "  - package-ecosystem: docker\n", "  # Solo mira las dependencias directas"),
+     "dependabot.yml distinto del literal"),
+    (512, en_fichero(DEPENDABOT, PIP_DEPENDABOT, PIP_DEPENDABOT.replace("default-days: 14", "default-days: 0")),
+     "dependabot.yml distinto del literal"),
 ]
 # Los mutantes cuyo motivo esperado sale como SIN CONCLUSION, no como motivo.
 MUTANTES_SIN_CONCLUSION = {93, 264, 265}
@@ -7652,8 +7712,8 @@ def bateria(arbol):
         for motivo in sin_conclusion:
             p(f"SIN CONCLUSION control: {motivo}")
     numeros = [n for n, _, _ in MUTANTES]
-    if numeros != list(range(1, 511)):
-        p(f"FALLA la lista de mutantes no es 1-510: {numeros}")
+    if numeros != list(range(1, 513)):
+        p(f"FALLA la lista de mutantes no es 1-512: {numeros}")
         mal = True
     control_k5 = control_k5_estatico(arbol) and control_k5_ejecucion(arbol)
     if not control_k5:

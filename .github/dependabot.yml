@@ -1,7 +1,23 @@
-# Dependabot solo para las acciones de GitHub, con una espera de 14 días desde
-# la publicación (cooldown, S6 sin verificar). Cada PR sale rojo en workflows a
-# propósito: el SHA de checkout es un literal de verificar_ci.py, que Eduardo
-# cambia en el mismo PR después de comprobar el tag y la fecha de la release.
+# Dependabot avisa de las versiones nuevas; no decide nada. Cada PR suya pasa
+# por el mismo camino que un cambio nuestro. Espera de 14 días desde la
+# publicación (cooldown); en docker no es una garantía: si el registro no da la
+# fecha, propone la versión igual (docs/threat-model.md, 6.17).
+#
+# Regla de fusión: ninguna PR de npm se fusiona hasta cerrar Q5, ni una que
+# toque rolldown hasta cerrar RL. En pip y docker, antes de fusionar se anota en
+# la PR la fecha de cada versión que cambia (en docker, la del manifiesto amd64)
+# y sus 14 días. Un verde no autoriza. En gomod no se fusiona: go.mod, go.sum y
+# la etapa que compila Caddy se cambian a la vez y a mano.
+# Q5: que la sección j) de verificar_escaneos.py compruebe el lock real de npm
+# también en el CI. RL: que acepte rolldown por rangos.
+#
+# Rojos a propósito, porque la versión está sellada como literal en las
+# baterías y se cambia a mano en la misma PR: github-actions (los SHA), docker
+# (los FROM y sus digests) y gomod (los sellos), en workflows; docker y gomod,
+# también en escaneos, y npm si toca Angular o los overrides.
+#
+# verificar_ci.py compara este fichero entero con DEPENDABOT_LITERAL, salvo los
+# comentarios.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -10,3 +26,77 @@ updates:
       interval: weekly
     cooldown:
       default-days: 14
+
+  # Los cuatro ficheros de requisitos, con sus hashes. Las mayores, sueltas.
+  - package-ecosystem: pip
+    directories:
+      - /
+      - /tests/security
+      - /tests/funcionales
+    schedule:
+      interval: weekly
+      day: tuesday
+    cooldown:
+      default-days: 14
+    open-pull-requests-limit: 2
+    groups:
+      pip:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: npm
+    directory: /spa
+    schedule:
+      interval: weekly
+      day: tuesday
+    cooldown:
+      default-days: 14
+    open-pull-requests-limit: 2
+    groups:
+      npm:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
+  # Sin grupo: cada imagen se estudia sola, con su digest y su fecha.
+  - package-ecosystem: docker
+    directories:
+      - /
+      - /db
+      - /proxy
+      - /redis_imagen
+      - /mailpit
+    schedule:
+      interval: weekly
+      day: tuesday
+    cooldown:
+      default-days: 14
+    open-pull-requests-limit: 1
+    ignore:
+      # Los hashes de requirements.txt están resueltos para CPython 3.12. Se
+      # revisa el 31/03/2027 o al cambiar de Python, lo que llegue antes.
+      - dependency-name: python
+        versions:
+          - ">=3.13"
+      # Otra versión mayor de PostgreSQL exige migrar los datos. Se revisa el
+      # 31/03/2027 o al planificar esa migración, lo que llegue antes.
+      - dependency-name: postgres
+        versions:
+          - ">=19"
+
+  # Solo mira las dependencias directas, y proxy/caddy/go.mod tiene una: Caddy.
+  # De x/net, compress y las demás indirectas no avisa; la imagen de Go la mira
+  # el bloque de docker.
+  - package-ecosystem: gomod
+    directory: /proxy/caddy
+    schedule:
+      interval: weekly
+      day: tuesday
+    cooldown:
+      default-days: 14
+    open-pull-requests-limit: 1

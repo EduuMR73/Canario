@@ -296,6 +296,10 @@ Para cambiar el suelo se escribe a mano la medida en décimas menos 10, con su f
 - 509 y 510, de ejecución (la autoprueba de la copia mutada de `ejecutar_ci.py`): publicar sin los detectores y con el filtro saltado.
 - Sin mutante propio: el primer `FROM` del Dockerfile de cobertura, que tiene que ser el mismo que el de la imagen de la API, y el 28 de `FICHEROS_APP`.
 
+#### Dependabot
+
+`verificar_ci.py` lee `.github/dependabot.yml` y lo compara entero, sin los comentarios, con `DEPENDABOT_LITERAL`: un ecosistema que falta, una espera más corta o un `ignore` de más no dan ningún error en GitHub, solo dejan de avisar. Control: el fichero real no da motivos. Mutantes 511 y 512, estáticos: sin el bloque de docker y pip con `default-days: 0`. Que GitHub lo acepte no lo comprueba ninguna batería: se mira en Insights, Dependency graph, Dependabot, al fusionarlo.
+
 ### Análisis estático: ruff
 
 `ruff.toml` fija la versión de Python y el ancho de línea del proyecto, y explica la única regla desactivada. ruff no se instala en el equipo: se ejecuta con su imagen oficial fijada por versión y digest, sin red, de solo lectura y montando solo el código (nunca `secrets/`). Debe terminar con `All checks passed!` sobre todo el código, sin exclusiones. Esta es la orden del proyecto, la misma que lanza el CI (`tests/security/ejecutar_ci.py ruff`, una sola invocación con los mismos montajes y argumentos):
