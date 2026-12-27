@@ -1113,6 +1113,13 @@ class DockerDeEscaneos(DockerFalso):
             self.al_limpiar()
         return 0, json.dumps(CONFIG_COMPOSE) if "config" in args else ""
 
+    def d_tag(self, args):
+        if args[2] != self.bateria.IMG_CADDY_BASE:
+            return super().d_tag(args)
+        # La imagen oficial de Caddy, con la etiqueta de los controles de e) y h).
+        self.imagenes[args[3]] = config_imagen((E,), ["caddy oficial"])
+        return 0, ""
+
     def d_image(self, args):
         if args[2] == "rm":
             for nombre in args[3:]:
@@ -1449,6 +1456,12 @@ class SeccionesFijadas(ConBateria):
         ("canario_escaneos-mailpit", COMPARADOR), ("canario_escaneos-mailpit", "/lib/apk/db/installed"),
         ("redis", "{{.Config.User}}"), ("canario_escaneos-mailpit", "{{.Config.User}}"),
         ("redis", "/etc/passwd"), ("canario_escaneos-mailpit", "/etc/passwd"),
+        # El contenedor del que se copia el binario de Caddy (docker create, sin
+        # orden propia), cuál es la orden caddy, con qué arranca la imagen, su
+        # versión y sus módulos.
+        ("caddy", ""), ("caddy", "-c command -v caddy"),
+        ("caddy", "[{{json .Config.Entrypoint}},{{json .Config.Cmd}}]"),
+        ("caddy", "version"), ("caddy", "list-modules"),
         # f): la configuración local, los tres controles, la de producción, el
         # usuario de la api y los dos Caddy de la prueba de ALPN.
         ("caddy", "adapt --config /etc/ca"), ("caddy", "adapt --config /c/Cadd"), ("caddy", "adapt --config /c/Cadd"),
@@ -1472,7 +1485,7 @@ class SeccionesFijadas(ConBateria):
         return {propias[a] for o in self.docker.ordenes if o[1] == orden for a in o if a in propias}
 
     def usos(self):
-        """(imagen, qué se le pide) de cada inspect y cada run de una imagen
+        """(imagen, qué se le pide) de cada inspect, run y create de una imagen
         propia, en orden: las anotadas, por su servicio; las que construye la
         batería, por su nombre. De la orden, solo el comienzo."""
         servicio = {f"canario_escaneos-{s}": f"canario_escaneos-{s}"
@@ -1481,7 +1494,7 @@ class SeccionesFijadas(ConBateria):
                      if s in ("api", "caddy", "postgres", "redis")}
         usos = []
         for o in self.docker.ordenes:
-            if o[1] == "run" or (o[1:3] == ["image", "inspect"] and o[4] != "{{.Id}}"):
+            if o[1] in ("run", "create") or (o[1:3] == ["image", "inspect"] and o[4] != "{{.Id}}"):
                 for a in (x for x in o if x in servicio):
                     usos.append((servicio[a], o[4] if o[1] == "image" else " ".join(o[o.index(a) + 1:])[:22]))
         return usos
@@ -1495,11 +1508,13 @@ class SeccionesFijadas(ConBateria):
         self.assertEqual([o for o in self.docker.ordenes if "build" in o],
                          [[*COMPOSE_ESCANEOS, "--profile", "desarrollo", "build", "mailpit"]])
         self.assertEqual(self.usos(), list(self.USOS))
+        # La última es la imagen oficial de Caddy, el control del binario de Go.
         self.assertEqual([o[4] for o in self.docker.ordenes if o[1] == "save"],
                          [*(f"canario_q13-{s}:{self.p[:12]}" for s in ("redis", "postgres", "api", "broker", "gestion",
-                                                                       "caddy")), "canario_escaneos-mailpit"])
+                                                                       "caddy")), "canario_escaneos-mailpit",
+                          "canario_escaneos-control_go"])
         self.assertEqual(self.escaneadas("json"), list(self.CINCO))
-        self.assertEqual(self.escaneadas("cyclonedx"), list(self.CINCO))
+        self.assertEqual(self.escaneadas("cyclonedx"), [*self.CINCO, "/img/control_go.tar"])
         anotado = json.loads(self.json.read_bytes())["servicios"]
         self.assertEqual([x for x in lineas if "la imagen que ha escaneado Trivy" in x],
                          [f"PASA  e) {s}: la imagen que ha escaneado Trivy es la anotada en el JSON "
@@ -1529,6 +1544,19 @@ class SeccionesFijadas(ConBateria):
                 self.assertEqual([x for x in lineas if x.startswith("FALLA") and "anotada en el JSON" in x],
                                  [(f"FALLA e) {servicio}: la imagen que ha escaneado Trivy es la anotada en el JSON "
                                    f"({digest})")])
+
+    def test_un_vex_sin_la_lista_statements_es_parada(self):
+        # El control: con el VEX real, que lleva la lista vacía, llega al final.
+        self.recorrido("--imagenes", str(self.json))
+        for documento in ({"version": 16}, {"statements": None}, {"statements": {}}, []):
+            with self.subTest(documento=documento):
+                ruta = self.dir / "canario.openvex.json"
+                ruta.write_text(json.dumps(documento), encoding="utf-8")
+                with mock.patch.object(self.bat, "VEX", ruta):
+                    codigo, lineas = self.correr("--imagenes", str(self.json))
+                self.assertEqual([x for x in lineas if x.startswith(("PARADA", "ERROR INESPERADO"))],
+                                 ["PARADA: el VEX no tiene la lista statements"])
+                self.assertEqual((codigo, lineas[-1]), (1, "RESULTADO GLOBAL: NO OK (PARADA)"))
 
 
 class CargaEnEscaneos(ConBateria):

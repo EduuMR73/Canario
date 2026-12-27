@@ -40,7 +40,7 @@ El enunciado recomienda React o Vue. Se usa Angular porque trae de serie lo que 
 | Base de datos | PostgreSQL 18.7, con seguridad por filas (RLS) entre empresas |
 | Límites de peticiones | Redis 8.10.2 |
 | Frontend | Angular 22.2.2, TypeScript 6.0.3 |
-| Proxy y TLS | Caddy 2.11.9, con su propia autoridad de certificación |
+| Proxy y TLS | Caddy 2.11.9 compilado aquí con Go 1.27.5, con su propia autoridad de certificación |
 | Criptografía | Argon2id (argon2-cffi), JWT (PyJWT), AES-GCM para el contenido de las denuncias (cryptography) |
 | Correo | Un servicio propio (el cartero) que entrega por TLS: a Mailjet en producción, a Mailpit en desarrollo |
 | Pruebas | Baterías propias en Python, unittest, Vitest, Playwright con Chromium, ruff, bandit, pip-audit, gitleaks y Trivy |
@@ -194,20 +194,12 @@ El CI no se debilita para dejarlos pasar: `veredicto` sigue en rojo mientras hay
 
 | Job | Línea literal del log | Run | Causa | Arreglo previsto | Fecha límite |
 |---|---|---|---|---|---|
-| `escaneos` (caddy) | `FALLA e) caddy: CVE-2026-97044 golang.org/x/net v0.60.0 -> 0.64.0`, `FALLA e) caddy: CVE-2026-<id> stdlib v1.27.3 -> 1.26.12, 1.27.5` con 97044, 97048, 97049 y 97053, y `FALLA e) caddy: CVE-2026-97050 stdlib v1.27.3 -> 1.27.5` | [51680313413](https://github.com/EduuMR73/Canario/actions/runs/51680313413) | [H] CVE de Go en la imagen de upstream de Caddy, que aparecieron en los runs del CI el 16/12/2026, salvo CVE-2026-97050, que apareció el 17/12/2026. El 22/12/2026 la última versión de Caddy era la 2.11.9, la que ya se usa: todavía no hay una imagen corregida. Producción (`e2bd349`) usa esta misma base 2.11.9; está sin comprobar si estas CVE se pueden explotar ahí. | Bloque Q17 (el que pone los escaneos en verde, previsto para mediados de enero de 2027): subir a la primera imagen oficial de Caddy elegible con x/net 0.64.0 o posterior y Go 1.27.5 o posterior. Si al empezar el bloque no hay ninguna, se compila un Caddy propio con esas versiones, que se retira cuando salga una oficial elegible. [Issue #3](https://github.com/EduuMR73/Canario/issues/3) | 24/01/2027 (revisiones: 27/12/2026 y 12/01/2027). Es la fecha del rojo del CI, no la de producción, que sigue con la 2.11.9 hasta el segundo despliegue (Q18), posterior a Q17 |
-| `escaneos` (mailpit) | Las mismas que caddy, con `golang.org/x/net v0.62.0` y `stdlib v1.27.4` | [51680313413](https://github.com/EduuMR73/Canario/actions/runs/51680313413) | [H] Lo mismo que en caddy, en la imagen de upstream de Mailpit (solo desarrollo). La 1.35.1, del 13/12/2026, ya pide x/net 0.65.0 y cumple los 14 días el 27/12; falta comprobar con qué Go está compilada. | Primer commit del bloque Q17: subir a la 1.35.1 o posterior si está compilada con Go 1.27.5 o posterior, que se mira el 27/12/2026 (la 1.26.12 no arregla CVE-2026-97050). Si no lo está, no se sube y se pone una fecha nueva. [Issue #3](https://github.com/EduuMR73/Canario/issues/3) | 17/01/2027 (revisión: 12/01/2027). Cuenta ese commit en `main` con su run leído y sin las líneas `FALLA e) mailpit:` de x/net y stdlib |
+| `escaneos` (mailpit) | `FALLA e) mailpit: CVE-2026-97044 golang.org/x/net v0.62.0 -> 0.64.0`; las de `stdlib v1.27.4 -> 1.26.12, 1.27.5` (CVE-2026-97044, CVE-2026-97048, CVE-2026-97049 y CVE-2026-97053); `FALLA e) mailpit: CVE-2026-97050 stdlib v1.27.4 -> 1.27.5`; y el resumen de la imagen | [51680313413](https://github.com/EduuMR73/Canario/actions/runs/51680313413) | [H] El binario de la imagen de upstream de Mailpit (solo desarrollo) lleva Go 1.27.4 y `golang.org/x/net` 0.62.0, y la base de Trivy da en los dos vulnerabilidades HIGH con arreglo. La 1.35.1, del 13/12/2026, ya pide x/net 0.65.0 y cumple los 14 días el 27/12; falta comprobar con qué Go está compilada. | Primer commit del bloque Q17: subir a la 1.35.1 o posterior si está compilada con Go 1.27.5 o posterior, que se mira el 27/12/2026 (la 1.26.12 no arregla CVE-2026-97050). Si no lo está, no se sube y se pone una fecha nueva. [Issue #3](https://github.com/EduuMR73/Canario/issues/3) | 17/01/2027 (revisión: 12/01/2027). Cuenta ese commit en `main` con su run leído y sin las líneas `FALLA e) mailpit:` de x/net y stdlib |
 | `funcionales` (webkit) | `SIN CONCLUSION el humo de webkit no concluye: webkit falla sin ignore_https_errors, pero no con el error de certificado fijado`, `SIN CONCLUSION webkit: 2 prueba(s) SIN CONCLUSION: un control positivo fallo`, `FALLA webkit: pasan las 2 pruebas esperadas (0 de 2)` y `FALLA webkit: pytest termina con codigo 0 (1, 1)`. Desde el arreglo de esta fila, la primera termina en `(categoria: <x>)` | [49628790456](https://github.com/EduuMR73/Canario/actions/runs/49628790456) y [51791208802](https://github.com/EduuMR73/Canario/actions/runs/51791208802) | Desconocida. Es intermitente: salió el 15/12/2026 y el 25/12/2026, y no se reprodujo en 5 ejecuciones en local. Falla el control negativo de TLS: webkit no carga el 8444 sin la excepción, como debe, pero con un error distinto del fijado, que el log no publicaba | Publicar la categoría del error, nunca su texto crudo, y arreglarlo según la que salga cuando se repita. Un run en verde no lo cierra. Esta fila declara el defecto, no lo admite: con webkit en SIN CONCLUSION no se fusiona ninguna PR. Única excepción: la PR de diagnóstico, la de la rama `fix/webkit-categoria`, con las condiciones de su plan. [Issue #20](https://github.com/EduuMR73/Canario/issues/20) | 27/01/2027 |
 
-Las 14 líneas FALLA de la batería `escaneos`, copiadas literalmente del log del run 51680313413, del 24/12/2026. El lanzador del CI añade otras dos por el mismo fallo (`FALLA escaneos: codigo de salida 1` y `FALLA escaneos: la ultima linea no es RESULTADO GLOBAL: OK`): 16 en total. Las dos de "ninguna vulnerabilidad HIGH,CRITICAL" son el resumen de cada imagen y se cierran con sus CVE. Son las únicas admitidas, cada una hasta la fecha límite de su fila; pasada la fecha, se arregla o se vuelve a decidir por escrito. Cualquier otra línea, una de estas que falte, o un SIN CONCLUSION, se para y se estudia antes de fusionar.
+Las 7 líneas FALLA de la batería `escaneos`, copiadas literalmente del log del run 51680313413, del 24/12/2026. El lanzador del CI añade otras dos por el mismo fallo (`FALLA escaneos: codigo de salida 1` y `FALLA escaneos: la ultima linea no es RESULTADO GLOBAL: OK`): 9 en total. La de "ninguna vulnerabilidad HIGH,CRITICAL" es el resumen de la imagen y se cierra con sus CVE. Son las únicas admitidas, hasta la fecha límite de su fila; pasada la fecha, se arregla o se vuelve a decidir por escrito. Cualquier otra línea, una de estas que falte, o un SIN CONCLUSION, se para y se estudia antes de fusionar.
 
 ```text
-FALLA e) caddy: ninguna vulnerabilidad HIGH,CRITICAL con arreglo sin declarar en el VEX
-FALLA e) caddy: CVE-2026-97044 golang.org/x/net v0.60.0 -> 0.64.0
-FALLA e) caddy: CVE-2026-97044 stdlib v1.27.3 -> 1.26.12, 1.27.5
-FALLA e) caddy: CVE-2026-97048 stdlib v1.27.3 -> 1.26.12, 1.27.5
-FALLA e) caddy: CVE-2026-97049 stdlib v1.27.3 -> 1.26.12, 1.27.5
-FALLA e) caddy: CVE-2026-97050 stdlib v1.27.3 -> 1.27.5
-FALLA e) caddy: CVE-2026-97053 stdlib v1.27.3 -> 1.26.12, 1.27.5
 FALLA e) mailpit: ninguna vulnerabilidad HIGH,CRITICAL con arreglo sin declarar en el VEX
 FALLA e) mailpit: CVE-2026-97044 golang.org/x/net v0.62.0 -> 0.64.0
 FALLA e) mailpit: CVE-2026-97044 stdlib v1.27.4 -> 1.26.12, 1.27.5
@@ -217,7 +209,9 @@ FALLA e) mailpit: CVE-2026-97050 stdlib v1.27.4 -> 1.27.5
 FALLA e) mailpit: CVE-2026-97053 stdlib v1.27.4 -> 1.26.12, 1.27.5
 ```
 
-Respecto a la lista anterior (run 51045291024, del 22/12/2026) desaparecen 15 líneas: las 12 de busybox, busybox-binsh y ssl_client, y las 3 de postgres (CVE-2026-137717, CVE-2026-144713 y su resumen). Las cierra el bloque PD, que instala `krb5-libs` 1.22.5-r0 y busybox 1.37.0-r35 (1.37.0-r34 en redis) con la excepción de seguridad de los 14 días; el motivo, en el [modelo de amenazas](docs/threat-model.md), 6.17. Las cuatro líneas de CVE-2026-97047 no salen desde el 21/12/2026, sin que hayan cambiado las versiones de x/net ni de Go: no se da por arreglada, y si vuelve, se para y se estudia.
+Ese run tenía otras 7 líneas, las de caddy (el resumen y sus CVE de `golang.org/x/net` v0.60.0 y de `stdlib` v1.27.3). Salen de la lista porque `proxy/Dockerfile` pasa a compilar Caddy con Go 1.27.5 y x/net 0.64.0. Que el binario de la imagen lleve esas versiones y que Trivy no dé ahí ninguna HIGH con arreglo lo comprueba `verificar_escaneos.py`, e), en cada pasada: si vuelve a salir una, se para y se estudia. Es un cambio del CI y de lo que se construye, no de producción, que sigue con la imagen oficial de Caddy 2.11.9 hasta el despliegue que lleve la nueva ([modelo de amenazas](docs/threat-model.md), 6.17 y 8).
+
+Respecto a la lista de antes (run 51045291024, del 22/12/2026) desaparecen 15 líneas: las 12 de busybox, busybox-binsh y ssl_client, y las 3 de postgres (CVE-2026-137717, CVE-2026-144713 y su resumen). Las cierra el bloque PD, que instala `krb5-libs` 1.22.5-r0 y busybox 1.37.0-r35 (1.37.0-r34 en redis) con la excepción de seguridad de los 14 días; el motivo, en el [modelo de amenazas](docs/threat-model.md), 6.17. Las cuatro líneas de CVE-2026-97047 no salen desde el 21/12/2026, sin que hayan cambiado las versiones de x/net ni de Go: no se da por arreglada, y si vuelve, se para y se estudia.
 
 ## Límites aceptados
 
@@ -260,7 +254,7 @@ Decisiones tomadas a sabiendas, con su motivo en la [sección 8 del modelo de am
 |---|---|
 | `app/` | La API, las páginas del denunciante (`rutas_web.py` y `plantillas/`), el broker del login externo (`broker.py`), el cartero del correo (`cartero.py`) y la herramienta `gestion.py` |
 | `db/` | Imagen de PostgreSQL y el esquema (`db/init/`) |
-| `proxy/` | Imagen y `Caddyfile` del proxy, el único punto de entrada |
+| `proxy/` | Imagen y `Caddyfile` del proxy, el único punto de entrada, y los módulos de Go con los que se compila Caddy (`caddy/`) |
 | `spa/` | La SPA del personal, que la imagen del proxy compila y sirve |
 | `scripts/` | `generar_secretos.py`, `generar_tls_desarrollo.py` (el TLS del correo de desarrollo) y `buzon.py` (los correos de Mailpit) |
 | `tests/` | Baterías de seguridad (`security/`) y pruebas unitarias (`unit/`) |
