@@ -30,7 +30,7 @@ ese binario y que e) y h) de verificar_escaneos.py lo comprueban; y la
 cobertura de verificar_unitarios.py b2): el suelo, el Dockerfile, el guion y
 cómo se compara la medida, y ningún .py de app con una exclusión de coverage.
 También, .github/dependabot.yml entero, ya leído, contra su literal.
-Después aplica 512 mutantes, cada
+Después aplica 513 mutantes, cada
 uno sobre una copia en memoria, y exige que salga
 su motivo literal entre los motivos (o entre los SIN CONCLUSION, en los
 mutantes de la firma y de los prefijos) (plan del CI, v3 §5.1 a v9, y oleada 1). Los de ejecución (MUTANTES_EJECUCION) se miden con
@@ -172,7 +172,9 @@ de ejecución, con la autoprueba de la copia mutada de ejecutar_ci.py (publicar
 sin detectores y con el filtro saltado). Con el segundo artefacto de unitarios,
 420, 423, 425, 466 y 467 pasan al job web: su texto original dejó de salir una
 sola vez en unitarios. 511 y 512, estáticos, los de Dependabot:
-dependabot.yml sin el bloque de docker y pip sin su espera de 14 días.
+dependabot.yml sin el bloque de docker y pip sin su espera de 14 días. 513,
+estático y de _reglas_caddy: los componentes de Go de mailpit distintos de su
+copia.
 Además, 6 casos de YAML fuera del subconjunto que se admite tienen que dar SIN
 CONCLUSION.
 
@@ -1343,7 +1345,7 @@ _CACHE_MEDIDA = {}
 # Paso 3 del plan verificar-ci-rapido v3.1: _reglas_spa_marcas hacía cuatro
 # ast.walk del módulo entero de verificar_spa.py y, en cada navegación, cuatro
 # recorridos de su función con ast.unparse de cada llamada, en cada revisar()
-# y en cada mutante, aunque solo 11 de los 512 tocan ese fichero. El índice de
+# y en cada mutante, aunque solo 11 de los 513 tocan ese fichero. El índice de
 # _indice_spa (y la parte de las navegaciones, _navegaciones_spa, que solo se
 # calcula con el inventario bien formado) se calcula una vez por contenido.
 # Clave, el contenido en bytes, como _CACHE_AST: nunca la ruta (no cambia
@@ -3523,8 +3525,8 @@ ARRANQUE_PROHIBIDO_CADDY = ("CMD", "ENTRYPOINT")
 CONTROL_GRAVE_CADDY = "control_vuln and control_so and so_ok and (control_go or nombre not in IMAGENES_GO)"
 ASIGNACION_CONTROL_GO = "control_go, control_vex_go = controles_go()"
 LLAMADA_E_CADDY = "comprobar_binario_caddy()"
-# - y h) comprueba sus componentes en el SBOM.
-LLAMADA_H_CADDY = "comprobar_componentes_caddy(sboms['caddy'], volumen)"
+# - y h) comprueba en el SBOM los componentes de ese binario y los del de mailpit.
+LLAMADA_H_CADDY = "comprobar_componentes_go(sboms, volumen)"
 # - Los controles se usan: las dos sentencias de e) que dependen de ellos,
 #   enteras. Con True en su sitio, el control se calcularía para nada.
 NEGATIVO_GRAVE_CADDY = r'''
@@ -3552,10 +3554,11 @@ CONSTANTES_CADDY = ("IMG_CADDY_BASE", "IMG_GO", "SEVERIDADES", "ETIQUETA_CONTROL
                     "DIFERENCIAS_BINARIO", "AUSENTES_BINARIO", "OPCIONES_BINARIO", "GO_BINARIO_BASE",
                     "DEPENDENCIAS_BINARIO_BASE", "VERSION_CADDY", "MODULO_CADDY_CONTROL", "EJECUTABLE_CADDY",
                     "ARRANQUE_CADDY", "BUILDINFO_CONTROL", "BUILDINFO_CONTROL_LEIDO", "BUILDINFO_ILEGIBLES",
-                    "COMPONENTES_CADDY", "COMPONENTES_CADDY_BASE", "COMPONENTES_CADDY_NUEVOS")
+                    "COMPONENTES_CADDY", "COMPONENTES_CADDY_BASE", "COMPONENTES_CADDY_NUEVOS",
+                    "COMPONENTES_MAILPIT")
 FUNCIONES_CADDY = ("suprimidas_por", "leer_buildinfo", "copiar_binario", "leer_binario", "en_caddy", "arranque_de",
                    "comparar_binarios", "comprobar_binario_caddy", "vex_control_go", "controles_go", "sbom_imagen",
-                   "comprobar_componentes_caddy")
+                   "comprobar_componentes_go")
 FORMAS_CADDY = r'''
 IMG_CADDY_BASE = "caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0"
 IMG_GO = "golang:1.27.5-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868"
@@ -3618,6 +3621,10 @@ COMPONENTES_CADDY_BASE = ({"name": "golang.org/x/net", "version": "v0.60.0"}, {"
 COMPONENTES_CADDY_NUEVOS = (
     {"name": "golang.org/x/net", "version": "v0.64.0"},
     {"name": "github.com/klauspost/compress", "version": "v1.20.2"},
+    {"name": "stdlib", "version": "v1.27.5"},
+)
+COMPONENTES_MAILPIT = (
+    {"name": "golang.org/x/net", "version": "v0.65.0"},
     {"name": "stdlib", "version": "v1.27.5"},
 )
 
@@ -3862,12 +3869,12 @@ def sbom_imagen(nombre, volumen):
     return r.rc, texto, json_de_texto(texto)
 
 
-def comprobar_componentes_caddy(sbom, volumen):
+def comprobar_componentes_go(sboms, volumen):
     """h) El SBOM de caddy describe nuestro binario: lleva COMPONENTES_CADDY y
     ninguno de COMPONENTES_CADDY_BASE, que son los del oficial tapado debajo.
-    Control: el de la imagen oficial, hecho igual, lleva los suyos y ninguno de
-    los nuevos; si no, SIN CONCLUSION. El de control no se guarda ni se
-    publica."""
+    El de mailpit lleva COMPONENTES_MAILPIT. Control de los dos: el de la imagen
+    oficial de Caddy, hecho igual, lleva los suyos y ninguno de los nuevos; si
+    no, SIN CONCLUSION. El de control no se guarda ni se publica."""
     rc, _, oficial = sbom_imagen(CONTROL_GO, volumen)
     de_control = (oficial or {}).get("components") or []
 
@@ -3875,17 +3882,19 @@ def comprobar_componentes_caddy(sbom, volumen):
         return any(coincide_componente(c, literal) for c in componentes)
 
     control = (rc == 0 and all(lleva(de_control, x) for x in COMPONENTES_CADDY_BASE)
-               and not any(lleva(de_control, x) for x in COMPONENTES_CADDY_NUEVOS))
+               and not any(lleva(de_control, x) for x in (*COMPONENTES_CADDY_NUEVOS, *COMPONENTES_MAILPIT)))
     texto = ("h) control: el SBOM de la imagen oficial de Caddy lleva x/net v0.60.0 y stdlib v1.27.3 y no las "
-             "versiones de nuestro binario")
+             "versiones de nuestro binario ni las de mailpit")
     if control:
         pasa(True, texto)
     else:
         sinc(texto + " (no es asi)")
-    componentes = (sbom or {}).get("components") or []
-    for literal in COMPONENTES_CADDY:
-        negativo(f"h) caddy: el SBOM contiene {literal['name']} {literal['version']}", lleva(componentes, literal),
-                 control)
+    for nombre, literales in (("caddy", COMPONENTES_CADDY), ("mailpit", COMPONENTES_MAILPIT)):
+        componentes = (sboms[nombre] or {}).get("components") or []
+        for literal in literales:
+            negativo(f"h) {nombre}: el SBOM contiene {literal['name']} {literal['version']}",
+                     lleva(componentes, literal), control)
+    componentes = (sboms["caddy"] or {}).get("components") or []
     for literal in COMPONENTES_CADDY_BASE:
         # Con componentes: de un SBOM vacío también se podría decir que no lo lleva.
         negativo(f"h) caddy: el SBOM no contiene {literal['name']} {literal['version']}, el del binario oficial",
@@ -3981,7 +3990,7 @@ def _reglas_caddy_bateria(arbol, motivos):
     llegan_e, llegan_h = [sin_salida_go], []
     for cuerpo, sentencia, llegan, motivo in (
             (cuerpo_e, LLAMADA_E_CADDY, llegan_e, "e) no comprueba el binario propio"),
-            (cuerpo_h, LLAMADA_H_CADDY, llegan_h, "h) no comprueba los componentes del binario propio"),
+            (cuerpo_h, LLAMADA_H_CADDY, llegan_h, "h) no comprueba los componentes de los binarios de Go"),
             (cuerpo_bucle, NEGATIVO_GRAVE_CADDY, llegan_e, "e) el negativo de vulnerabilidades no exige control_grave"),
             (cuerpo_e, NEGATIVO_VEX_CADDY, llegan_e, "e) el negativo del VEX no exige sus dos controles")):
         esta, sin_salida = _estado_sentencia(cuerpo, sentencia)
@@ -6291,8 +6300,8 @@ MUTANTES = [
      "CADDY e) no exige el control del binario de Go: tests/security/verificar_escaneos.py"),
     (487, en_fichero(ESCANEOS, "\n    comprobar_binario_caddy()\n", "\n"),
      "CADDY e) no comprueba el binario propio: tests/security/verificar_escaneos.py"),
-    (488, en_fichero(ESCANEOS, '\n    comprobar_componentes_caddy(sboms["caddy"], volumen)\n', "\n"),
-     "CADDY h) no comprueba los componentes del binario propio: tests/security/verificar_escaneos.py"),
+    (488, en_fichero(ESCANEOS, "\n    comprobar_componentes_go(sboms, volumen)\n", "\n"),
+     "CADDY h) no comprueba los componentes de los binarios de Go: tests/security/verificar_escaneos.py"),
     # 489: un cuarto fichero junto a los sellados.
     (489, nuevo_fichero("proxy/caddy/otro.go", b"package main\n"),
      "CADDY ficheros de mas en proxy/caddy/: ['proxy/caddy/otro.go']"),
@@ -6380,6 +6389,13 @@ MUTANTES = [
      "dependabot.yml distinto del literal"),
     (512, en_fichero(DEPENDABOT, PIP_DEPENDABOT, PIP_DEPENDABOT.replace("default-days: 14", "default-days: 0")),
      "dependabot.yml distinto del literal"),
+    # 513 (plan de Mailpit y Caddy v1, corrección 3), estático: h) aceptaría un
+    # mailpit compilado con el Go anterior, el de las vulnerabilidades HIGH.
+    (513, en_fichero(ESCANEOS, '    {"name": "golang.org/x/net", "version": "v0.65.0"},\n'
+                               '    {"name": "stdlib", "version": "v1.27.5"},\n',
+                     '    {"name": "golang.org/x/net", "version": "v0.65.0"},\n'
+                     '    {"name": "stdlib", "version": "v1.27.4"},\n'),
+     "CADDY COMPONENTES_MAILPIT distinta de la copia: tests/security/verificar_escaneos.py"),
 ]
 # Los mutantes cuyo motivo esperado sale como SIN CONCLUSION, no como motivo.
 MUTANTES_SIN_CONCLUSION = {93, 264, 265}
@@ -7712,8 +7728,8 @@ def bateria(arbol):
         for motivo in sin_conclusion:
             p(f"SIN CONCLUSION control: {motivo}")
     numeros = [n for n, _, _ in MUTANTES]
-    if numeros != list(range(1, 513)):
-        p(f"FALLA la lista de mutantes no es 1-512: {numeros}")
+    if numeros != list(range(1, 514)):
+        p(f"FALLA la lista de mutantes no es 1-513: {numeros}")
         mal = True
     control_k5 = control_k5_estatico(arbol) and control_k5_ejecucion(arbol)
     if not control_k5:

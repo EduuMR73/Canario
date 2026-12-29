@@ -8,7 +8,7 @@ Un fichero CycloneDX JSON por cada pieza que se construye en el CI:
 
 - Producción: `api.cdx.json`, `caddy.cdx.json`, `postgres.cdx.json` y `redis.cdx.json`.
   El de caddy describe nuestro binario, el que compila `proxy/Dockerfile` ([modelo de amenazas](threat-model.md), 6.17), y no el oficial: `github.com/caddyserver/caddy/v2` v2.11.9 con `golang.org/x/net` v0.64.0, `github.com/klauspost/compress` v1.20.2 y `stdlib` v1.27.5. La batería lo comprueba, con el de la imagen oficial como control (que no se publica).
-- Desarrollo: `mailpit.cdx.json` (el correo de desarrollo; no va a producción).
+- Desarrollo: `mailpit.cdx.json` (el correo de desarrollo; no va a producción). La batería comprueba que lleva `golang.org/x/net` v0.65.0 y `stdlib` v1.27.5.
 - La SPA: `spa.cdx.json`, de `spa/package-lock.json` con las dependencias de desarrollo, que se ejecutan al compilar.
 
 Los genera `tests/security/verificar_escaneos.py`, sección h), con Trivy 0.74.0 fijado por versión y digest (`IMG_TRIVY`), sin red. Cada SBOM de imagen lleva en `metadata.component` el `ImageID` de la imagen escaneada, que la batería comprueba igual al `Config` del `manifest.json` del tar exportado.
