@@ -1,5 +1,7 @@
 # Canario
 
+[![CI](https://github.com/EduuMR73/Canario/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/EduuMR73/Canario/actions/workflows/ci.yml?query=branch%3Amain)
+
 Canal de denuncias anónimo para varias empresas, pensado para cumplir la Ley 2/2023, de 20 de febrero, reguladora de la protección de las personas que informen sobre infracciones normativas y de lucha contra la corrupción.
 
 Quien denuncia no se registra ni da su nombre: escribe la denuncia y recibe un código para seguirla. El personal de la empresa la gestiona desde una aplicación con tres roles.
@@ -43,8 +45,45 @@ El enunciado recomienda React o Vue. Se usa Angular porque trae de serie lo que 
 | Proxy y TLS | Caddy 2.11.9 compilado aquí con Go 1.27.5, con su propia autoridad de certificación |
 | Criptografía | Argon2id (argon2-cffi), JWT (PyJWT), AES-GCM para el contenido de las denuncias (cryptography) |
 | Correo | Un servicio propio (el cartero) que entrega por TLS: a Mailjet en producción, a Mailpit en desarrollo |
-| Pruebas | Baterías propias en Python, unittest, Vitest, Playwright con Chromium, ruff, bandit, pip-audit, gitleaks y Trivy |
+| Pruebas | Baterías propias en Python, unittest, coverage, Vitest, Playwright (Chromium, Firefox y WebKit), ruff, bandit, pip-audit, npm audit, gitleaks y Trivy |
 | Despliegue | Docker Compose. Imágenes fijadas por versión y digest, contenedores de solo lectura, sin capacidades y sin root |
+
+## Qué se automatiza
+
+`ci.yml` corre en cada pull request, en cada push a `main`, una vez por semana y a mano. `vigilancia.yml` repite cada día los escaneos y las dos auditorías de dependencias, porque una vulnerabilidad puede publicarse sin que cambie el código.
+
+| Qué | Job | Herramienta | Artefacto |
+|---|---|---|---|
+| Unitarias del backend, con cobertura y mutantes | `unitarios` | unittest y coverage | `junit-unitarios`, `cobertura` |
+| Unitarias del frontend | `vitest` | Vitest | Ninguno, solo log |
+| Funcionales de extremo a extremo, en tres navegadores | `funcionales` | pytest y Playwright | `junit-funcionales` |
+| La SPA en un navegador real | `spa` | Playwright con Chromium | `junit-spa` |
+| Proxy, red y endurecimiento de los contenedores | `esqueleto` | Batería propia | `junit-esqueleto` |
+| Páginas del denunciante | `web` | Batería propia | `junit-web` |
+| Arranque verificado de la API | `arranque` | Batería propia | `junit-arranque` |
+| Esquema, permisos y aislamiento entre empresas | `esquema` | Batería propia | `junit-esquema` |
+| Denuncia anónima, cifrado y supresión | `denuncia` | Batería propia | `junit-denuncia` |
+| Identidad, roles y auditoría del personal | `personal` | Batería propia | `junit-personal` |
+| Sesión del personal con cookies, con la batería en el papel del navegador | `sesion` | Batería propia | `junit-sesion` |
+| Inyección SQL y validación de la entrada | `inyeccion` | Batería propia | `junit-inyeccion` |
+| Registro del personal y correo | `registro` | Batería propia | `junit-registro` |
+| Canje del login con Google | `externo` | Batería propia | `junit-externo` |
+| Login con Google de punta a punta | `login_externo` | Batería propia | `junit-login_externo` |
+| Despliegue de producción detrás de Traefik | `despliegue` | Batería propia | `junit-despliegue` |
+| Copias de seguridad cifradas y su restauración | `copias` | Batería propia | `junit-copias` |
+| Dependencias de Python | `pip_audit` | pip-audit | `junit-pip_audit` |
+| Dependencias de JavaScript | `npm_audit` | npm audit | `junit-npm_audit` |
+| Imágenes, secretos, análisis estático de seguridad y SBOM | `escaneos` | Trivy, gitleaks y bandit | `junit-escaneos`, `sbom` |
+| Análisis estático de Python | `ruff` | ruff | Ninguno, solo log |
+| El propio CI, con 513 mutantes | `workflows` | Batería propia | Ninguno, solo log |
+| Permisos de los ficheros en las imágenes | `c5` | Batería propia | Ninguno, solo log |
+| Resultado final: verde solo si los otros 23 lo están | `veredicto` | Orden de shell en `ci.yml` | Ninguno, solo log |
+
+- **Cobertura:** el 75,7 % de las líneas de `app/` con las pruebas unitarias (3208 de 4236, medida del 27/12/2026), sin excluir ningún fichero. No incluye lo que ejercitan las baterías contra contenedores, que no se instrumentan para probar la misma imagen que se despliega. Por eso `gestion.py`, `broker.py` y `comprobar_salud.py` salen a 0 %.
+- **SBOM:** qué describe, cómo descargarlo y cómo verificarlo, en [sbom.md](docs/sbom.md).
+- **Por qué Trivy y no Grype:** una sola herramienta, fijada por versión y digest, cubre las imágenes, la configuración de los Dockerfiles, el lock de npm y el SBOM en CycloneDX, con un único VEX. Grype añadiría otra base de datos y otra revisión de los mismos hallazgos. El límite: lo que falte en la base de Trivy no lo ve nadie más en los paquetes del sistema. En Python y en npm sí contrastan pip-audit y npm audit.
+- **Dependabot** propone versiones nuevas de pip, npm, Docker, Go (solo Caddy, la dependencia directa) y las acciones de GitHub, con 14 días de espera; en Docker no es una garantía: si el registro no da la fecha, propone la versión igual. Propone, no decide: muchas de sus PR salen en rojo a propósito, porque las versiones están selladas en las baterías y se cambian a mano ([modelo de amenazas](docs/threat-model.md), 6.17).
+- **Las pruebas de estrés y las de producción no corren en el CI:** se lanzan a mano ([informe de pruebas](docs/informe-pruebas.md)).
 
 ## Puesta en marcha
 
@@ -214,7 +253,7 @@ Decisiones tomadas a sabiendas, con su motivo en la [sección 8 del modelo de am
 - **La supresión legal no se ejecuta sola:** hay que programarla cada hora ([operacion.md](docs/operacion.md)).
 - **Las copias de seguridad guardan lo suprimido o tachado ~31 días.** Van cifradas a un bucket con Object Lock en modo compliance que nadie puede vaciar antes. Quien tenga root en el VPS puede parar, envenenar, falsificar u ocultar las copias (no borrarlas), y solo se ve desde fuera (los latidos, con el registro de lo subido, y el simulacro mensual); la restauración y la reaplicación de eventos son manuales ([operacion.md](docs/operacion.md), copias de seguridad).
 - **No se puede cambiar el nombre de una empresa.**
-- **Probado solo en Chromium.** Trusted Types y las pruebas del navegador no se ejecutan en Firefox ni Safari.
+- **La SPA se prueba a fondo solo en Chromium.** Firefox recorre el circuito completo entre el denunciante y el personal, y WebKit, el motor de Safari, solo las páginas del denunciante. Trusted Types y la batería de la SPA no se ejecutan en ninguno de los dos.
 - **Sin adjuntos y sin avisos al personal de una denuncia nueva:** diseñados, no implementados (modelo de amenazas, 6.6 y 10).
 
 ## Mejoras futuras
@@ -236,6 +275,8 @@ Decisiones tomadas a sabiendas, con su motivo en la [sección 8 del modelo de am
 | [docs/operacion.md](docs/operacion.md) | Puesta en marcha completa, producción en el VPS, correo con Mailjet, `gestion`, supresión legal programada, copias de seguridad cifradas (y restaurarlas), log y reaplicación de eventos |
 | [docs/estudio-costes.md](docs/estudio-costes.md) | Coste de explotar Canario en OVHcloud, Render, AWS, Azure y Google Cloud, con su versión en [PDF](docs/estudio-costes.pdf) |
 | [docs/pruebas.md](docs/pruebas.md) | Las baterías de seguridad, las pruebas unitarias y ruff, y cómo ejecutarlas |
+| [docs/informe-pruebas.md](docs/informe-pruebas.md) | Pruebas funcionales, de estrés y de producción: criterios, resultados y erratas |
+| [docs/sbom.md](docs/sbom.md) | Qué describe el SBOM, cómo obtenerlo y cómo verificarlo |
 | [docs/threat-model.md](docs/threat-model.md) | Modelo de amenazas: decisiones de diseño, tabla de amenazas y límites |
 
 ## Estructura del repositorio
@@ -247,5 +288,5 @@ Decisiones tomadas a sabiendas, con su motivo en la [sección 8 del modelo de am
 | `proxy/` | Imagen y `Caddyfile` del proxy, el único punto de entrada, y los módulos de Go con los que se compila Caddy (`caddy/`) |
 | `spa/` | La SPA del personal, que la imagen del proxy compila y sirve |
 | `scripts/` | `generar_secretos.py`, `generar_tls_desarrollo.py` (el TLS del correo de desarrollo) y `buzon.py` (los correos de Mailpit) |
-| `tests/` | Baterías de seguridad (`security/`) y pruebas unitarias (`unit/`) |
+| `tests/` | Baterías de seguridad (`security/`), pruebas unitarias (`unit/`), funcionales (`funcionales/`), de estrés (`estres/`) y de producción (`produccion/`) |
 | `docs/` | La documentación de la tabla anterior |
