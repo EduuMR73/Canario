@@ -7,6 +7,16 @@ def junitVersion = rootProject.ext.junitVersion
 def androidxJunitVersion = rootProject.ext.androidxJunitVersion
 def androidxEspressoCoreVersion = rootProject.ext.androidxEspressoCoreVersion
 
+// La clave de demo y su contraseña viven fuera del repositorio y las crea
+// movil/crear_clave_demo.py. Si faltan, demo no se firma y su compilación falla;
+// debug y las pruebas unitarias no las necesitan.
+def carpetaFirma = new File(System.getProperty("user.home"), ".canario-firma")
+def firmaDemo = new Properties()
+def ficheroFirma = new File(carpetaFirma, "demo.properties")
+if (ficheroFirma.isFile()) {
+    ficheroFirma.withInputStream { firmaDemo.load(it) }
+}
+
 android {
     namespace = "dev.eduumr.canario.personal"
     compileSdk = rootProject.ext.compileSdkVersion
@@ -22,6 +32,17 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    signingConfigs {
+        demo {
+            if (ficheroFirma.isFile()) {
+                storeFile = new File(carpetaFirma, "demo.p12")
+                storeType = "PKCS12"
+                storePassword = firmaDemo.getProperty("contrasena")
+                keyAlias = "demo"
+                keyPassword = firmaDemo.getProperty("contrasena")
+            }
+        }
+    }
     buildTypes {
         // La de desarrollo, con otro identificador: nunca se instala encima de la real.
         debug {
@@ -31,6 +52,24 @@ android {
             minifyEnabled true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
+        // El APK que se prueba, se entrega y se enseña. Es release contra el
+        // Canario del PC: no depurable, porque en una app depurable Chromium
+        // abre siempre la depuración del WebView, diga lo que diga Capacitor.
+        demo {
+            initWith release
+            applicationIdSuffix = ".dev"
+            debuggable = false
+            matchingFallbacks = ["release"]
+            signingConfig = signingConfigs.demo
+        }
+    }
+    // Las pruebas corren sobre lo mismo que se entrega.
+    testBuildType = "demo"
+    // La confianza en la CA local solo entra en estas dos versiones. release se
+    // queda con el seguridad_red.xml de main.
+    sourceSets {
+        debug.res.srcDir "src/local/res"
+        demo.res.srcDir "src/local/res"
     }
 }
 

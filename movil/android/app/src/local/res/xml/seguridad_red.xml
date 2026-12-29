@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Sustituye al de main en debug y en demo, las dos versiones que hablan con
+     el Canario del PC. La CA de Caddy solo vale para localhost: no va en
+     base-config ni en debug-overrides, que se la darían a todos los dominios
+     (y debug-overrides, además, se ignora en una app no depurable).
+     raw/ca_local no se versiona: si falta, no compila. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="false">localhost</domain>
+        <trust-anchors>
+            <certificates src="@raw/ca_local" />
+        </trust-anchors>
+    </domain-config>
+</network-security-config>
