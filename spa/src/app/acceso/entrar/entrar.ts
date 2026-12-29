@@ -4,6 +4,7 @@ import { NonNullableFormBuilder, ReactiveFormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { Canario } from '../../marca/canario';
 import { Google } from '../../marca/google';
+import { EN_APP } from '../../movil/plataforma';
 import { ApiPersonal } from '../../nucleo/api';
 import { ApiExterno, NAVEGAR, PROVEEDORES, Proveedor, Resultado, resultadoDe, urlPermitida } from '../../nucleo/api-externo';
 import { Caducidad } from '../../nucleo/caducidad';
@@ -103,7 +104,9 @@ const TEXTOS_VUELTA: Record<Resultado, string> = {
           </button>
         }
       </form>
-      <p class="tarjeta-pie">¿No tiene cuenta? <a routerLink="/registro">Solicitar acceso</a></p>
+      @if (!enApp) {
+        <p class="tarjeta-pie">¿No tiene cuenta? <a routerLink="/registro">Solicitar acceso</a></p>
+      }
     </main>
   `,
 })
@@ -114,6 +117,8 @@ export class Entrar {
   private readonly externo = inject(ApiExterno);
   private readonly navegar = inject(NAVEGAR);
 
+  // En la app no hay registro ni acceso con Google (movil/plataforma.ts).
+  readonly enApp = inject(EN_APP);
   readonly registro = PROVEEDORES;
   readonly textosVuelta = TEXTOS_VUELTA;
   readonly proveedores = signal<Proveedor[]>([]);
@@ -173,6 +178,9 @@ export class Entrar {
       }
     } else if (this.cierre() !== null) {
       enfocarEncabezado(injector, '#entrar-cierre');
+    }
+    if (this.enApp) {
+      return;
     }
     // Sin la lista, no hay botones: la entrada con contraseña no depende de
     // ella, y un error aquí sería un aviso rojo en la puerta por algo que no
