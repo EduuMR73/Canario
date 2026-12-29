@@ -1,0 +1,20 @@
+{
+  "appId": "dev.eduumr.canario.personal",
+  "appName": "Canario",
+  "webDir": "../spa/dist/canario-app/browser",
+  "loggingBehavior": "none",
+  "android": {
+    "allowMixedContent": false,
+    "loggingBehavior": "none",
+    "webContentsDebuggingEnabled": false,
+    "resolveServiceWorkerRequests": false
+  },
+  "plugins": {
+    "CapacitorCookies": {
+      "disabled": true
+    },
+    "CapacitorHttp": {
+      "disabled": true
+    }
+  }
+}

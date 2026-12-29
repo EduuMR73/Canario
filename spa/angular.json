@@ -48,6 +48,14 @@
               ],
               "outputHashing": "all"
             },
+            "app": {
+              "browser": "src/main-app.ts",
+              "index": {
+                "input": "src/index-app.html",
+                "output": "index.html"
+              },
+              "outputPath": "dist/canario-app"
+            },
             "development": {
               "optimization": false,
               "sourceMap": true

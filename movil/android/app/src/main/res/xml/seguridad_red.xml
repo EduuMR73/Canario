@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Todo por TLS. localhost va aparte porque Android 17 le aplica una regla
+     propia que admite tráfico en claro si aquí no se dice otra cosa. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>

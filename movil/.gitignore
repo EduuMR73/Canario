@@ -1,0 +1,2 @@
+# Lo instala npm ci desde package-lock.json: no se versiona.
+/node_modules/

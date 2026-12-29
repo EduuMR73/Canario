@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Canario</string>
+    <string name="title_activity_main">Canario</string>
+    <string name="package_name">dev.eduumr.canario.personal</string>
+    <string name="webview_antiguo">Canario no puede abrirse en este móvil: su componente Android System WebView es demasiado antiguo. Actualícelo y vuelva a abrir la aplicación, o entre desde el navegador de un ordenador.</string>
+</resources>

@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <!-- En la web, la CSP la pone Caddy (proxy/comun.caddy). Dentro del APK no
+       hay Caddy: sin esta etiqueta, la app no tendría ninguna. Es la misma
+       salvo connect-src, que aquí es 'none' porque las peticiones salen del
+       código nativo, y frame-ancestors, que en una etiqueta meta no vale.
+       Va antes que cualquier recurso: solo protege lo que viene después. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'none'; require-trusted-types-for 'script'; trusted-types angular; base-uri 'self'; form-action 'none'">
+  <title>Canario</title>
+  <base href="/">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+</head>
+<body>
+  <app-root><p>Cargando...</p></app-root>
+</body>
+</html>

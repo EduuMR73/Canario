@@ -1,0 +1,63 @@
+package dev.eduumr.canario.personal;
+
+import android.content.Context;
+import android.os.Bundle;
+import android.view.Gravity;
+import android.view.WindowManager;
+import android.webkit.WebSettings;
+import android.widget.TextView;
+import androidx.activity.EdgeToEdge;
+import androidx.webkit.WebViewFeature;
+import com.getcapacitor.BridgeActivity;
+
+public class MainActivity extends BridgeActivity {
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        // Antes de crear ninguna vista: sin capturas, sin grabación y sin
+        // miniatura en la lista de aplicaciones recientes.
+        getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE);
+        // Capacitor arranca desde la ruta que haya guardada aquí, que un script
+        // podría haber puesto. Se borra antes de que exista el puente, con
+        // commit() y no con apply(): tiene que estar hecho al volver.
+        getSharedPreferences(com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().clear().commit();
+        registerPlugin(WebViewCerrado.class);
+        super.onCreate(savedInstanceState);
+        EdgeToEdge.enable(this);
+    }
+
+    /**
+     * Capacitor crea aquí el puente y carga la página. La opción
+     * minWebViewVersion no sirve de barrera: sin una página de error, carga la
+     * app igual, y en Huawei compara la versión del paquete y no la de
+     * Chromium.
+     */
+    @Override
+    protected void load() {
+        String motivo = motivoDeRechazo();
+        if (motivo == null) {
+            super.load();
+            return;
+        }
+        // Sin puente: el ciclo de vida de BridgeActivity ya cuenta con que sea null.
+        TextView aviso = new TextView(this);
+        aviso.setText(motivo);
+        aviso.setTextSize(18);
+        aviso.setGravity(Gravity.CENTER);
+        int margen = Math.round(24 * getResources().getDisplayMetrics().density);
+        aviso.setPadding(margen, margen, margen, margen);
+        setContentView(aviso);
+    }
+
+    private String motivoDeRechazo() {
+        // Sin estas dos funciones, Capacitor usa addJavascriptInterface, que no
+        // mira el origen ni el marco de quien llama, e inyecta su script en el HTML.
+        boolean funciones = WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
+            && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT);
+        if (VersionWebView.suficiente(WebSettings.getDefaultUserAgent(this)) && funciones) {
+            return null;
+        }
+        return getString(R.string.webview_antiguo);
+    }
+}
