@@ -23,6 +23,7 @@ public class MainActivity extends BridgeActivity {
         getSharedPreferences(com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE)
             .edit().clear().commit();
         registerPlugin(WebViewCerrado.class);
+        registerPlugin(SesionSegura.class);
         super.onCreate(savedInstanceState);
         EdgeToEdge.enable(this);
     }

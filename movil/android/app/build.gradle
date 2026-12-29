@@ -32,6 +32,9 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    buildFeatures {
+        buildConfig = true
+    }
     signingConfigs {
         demo {
             if (ficheroFirma.isFile()) {
@@ -47,8 +50,12 @@ android {
         // La de desarrollo, con otro identificador: nunca se instala encima de la real.
         debug {
             applicationIdSuffix ".dev"
+            // A quién llama SesionSegura: el Canario del PC, por adb reverse.
+            buildConfigField "String", "ORIGEN_API", '"https://localhost:8443"'
         }
         release {
+            // Todavía sin API asignada: el plugin lo rechaza todo.
+            buildConfigField "String", "ORIGEN_API", '""'
             minifyEnabled true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
@@ -61,6 +68,7 @@ android {
             debuggable = false
             matchingFallbacks = ["release"]
             signingConfig = signingConfigs.demo
+            buildConfigField "String", "ORIGEN_API", '"https://localhost:8443"'
         }
     }
     // Las pruebas corren sobre lo mismo que se entrega.
@@ -81,6 +89,9 @@ dependencies {
     implementation "androidx.webkit:webkit:$androidxWebkitVersion"
     implementation project(':capacitor-android')
     testImplementation "junit:junit:$junitVersion"
+    // En la JVM, el org.json de android.jar no tiene código. Solo para las
+    // pruebas: en el móvil está el del sistema. La versión, la que ya usa Gradle.
+    testImplementation "org.json:json:20250517"
     androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
     androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
 }
