@@ -7,6 +7,7 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.Map;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -51,6 +52,7 @@ final class ClienteApi {
     private static final int ESPERA_LECTURA_MS = 30_000;
     private static final int MAXIMO_RESPUESTA = 16 * 1024 * 1024;
 
+    private static final String RUTA_RENOVACION = "/v1/personal/sesiones/renovacion";
     private static final String ACCESO = "token_acceso";
     private static final String RENOVACION = "token_renovacion";
     private static final String DISPOSITIVO = "token_dispositivo";
@@ -61,8 +63,6 @@ final class ClienteApi {
 
     private String tokenAcceso;
     private String tokenRenovacion;
-    // Se pidió cerrar con el acceso ya caducado y falta renovar para hacerlo.
-    private boolean cierrePendiente;
 
     /** origen vacío: una versión sin API asignada, que lo rechaza todo. */
     ClienteApi(String origen, GuardaDispositivo dispositivo, Conector conector) {
@@ -87,18 +87,39 @@ final class ClienteApi {
             // Lo mismo que respondería la API sin sesión, sin preguntarle.
             return new Respuesta(401, null, "Bearer", null);
         }
-        if (destino.tipo != Rutas.Tipo.RENOVACION) {
-            cierrePendiente = false;
+        if (destino.tipo == Rutas.Tipo.CIERRE) {
+            return cerrar(destino);
         }
+        Respuesta respuesta = enviar(metodo, destino, conCuerpo ? preparar(destino.tipo, cuerpo) : null);
+        return asimilar(destino.tipo, respuesta);
+    }
+
+    /**
+     * El cierre entero, en una sola llamada. Con el acceso caducado hay que
+     * renovar para poder cerrar en el servidor; si de eso se encargara la
+     * página, otra petición podría colarse en medio, o la página dejar de
+     * esperar y quedar aquí una sesión recién renovada.
+     *
+     * Pase lo que pase, al volver no queda ningún token: cerrar la sesión vale
+     * también sin red.
+     */
+    private Respuesta cerrar(Rutas.Destino destino) throws IOException {
         try {
-            Respuesta respuesta = enviar(metodo, destino, conCuerpo ? preparar(destino.tipo, cuerpo) : null);
-            return asimilar(destino.tipo, respuesta);
-        } catch (IOException | RuntimeException e) {
-            // Cerrar la sesión vale también sin red.
-            if (destino.tipo == Rutas.Tipo.CIERRE || cierrePendiente) {
-                olvidar();
+            Respuesta respuesta = asimilar(destino.tipo, enviar("DELETE", destino, null));
+            if (respuesta.estado != 401) {
+                return respuesta;
             }
-            throw e;
+            Rutas.Destino renovacion = Rutas.resolver("POST", RUTA_RENOVACION, Collections.emptyMap());
+            Respuesta renovada = asimilar(renovacion.tipo,
+                enviar("POST", renovacion, preparar(renovacion.tipo, null)));
+            if (renovada.estado < 200 || renovada.estado >= 300) {
+                // Este fallo y no el 401 de antes: con un 503 no se sabe si la
+                // sesión sigue abierta en el servidor, y la página lo dice.
+                return renovada;
+            }
+            return asimilar(destino.tipo, enviar("DELETE", destino, null));
+        } finally {
+            olvidar();
         }
     }
 
@@ -184,15 +205,7 @@ final class ClienteApi {
     /** Guarda los tokens que traiga la respuesta y la devuelve sin ellos. */
     private Respuesta asimilar(Rutas.Tipo tipo, Respuesta respuesta) throws IOException {
         boolean correcta = respuesta.estado >= 200 && respuesta.estado < 300;
-        if (tipo == Rutas.Tipo.CIERRE) {
-            // Con el acceso caducado, la página renueva y repite el cierre.
-            // Borrar ahora dejaría la sesión viva en el servidor.
-            if (respuesta.estado == 401) {
-                cierrePendiente = true;
-            } else {
-                olvidar();
-            }
-        } else if (tipo == Rutas.Tipo.RENOVACION && !correcta && (respuesta.estado == 401 || cierrePendiente)) {
+        if (tipo == Rutas.Tipo.RENOVACION && respuesta.estado == 401) {
             olvidar();
         }
         JSONObject datos = objeto(respuesta.cuerpo);
@@ -225,7 +238,6 @@ final class ClienteApi {
     private void olvidar() {
         tokenAcceso = null;
         tokenRenovacion = null;
-        cierrePendiente = false;
     }
 
     private static JSONObject objeto(String cuerpo) {

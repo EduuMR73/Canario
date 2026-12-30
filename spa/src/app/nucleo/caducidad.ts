@@ -34,6 +34,10 @@ const AVISO_MS = 2 * 60 * 1000;
 export const AVISO_INACTIVIDAD = 'Su sesión se ha cerrado por inactividad. Vuelva a entrar.';
 export const AVISO_MAXIMO = 'Su sesión ha llegado a las 8 horas y se ha cerrado. Vuelva a entrar.';
 export const AVISO_CERRADA = 'Su sesión se ha cerrado. Vuelva a entrar.';
+// Solo en la app (armazon/armazon.ts, cerrarEnApp). "Unos" y no "como mucho":
+// si el cierre se quedó a medias, los 15 minutos pueden haber vuelto a empezar.
+export const AVISO_SIN_CONFIRMAR = 'Ha salido de la app, pero no se ha podido confirmar el cierre en el servidor. '
+  + 'Si la sesión sigue abierta allí, se cerrará sola en unos 15 minutos.';
 
 function segundosValidos(valor: unknown): valor is number {
   return typeof valor === 'number' && Number.isSafeInteger(valor) && valor >= 0 && valor <= MAXIMO_SEGUNDOS;
@@ -139,6 +143,11 @@ export class Caducidad {
   anunciarCierre(): void {
     const cierre = this.cierre();
     this.aviso = cierre !== null && cierre <= this.reloj() ? this.motivo() : AVISO_CERRADA;
+  }
+
+  // En la app, la persona cerró la sesión y el servidor no lo confirmó.
+  anunciarCierreSinConfirmar(): void {
+    this.aviso = AVISO_SIN_CONFIRMAR;
   }
 
   // El aviso pendiente para /entrar; después de leerlo ya no está.

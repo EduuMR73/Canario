@@ -621,6 +621,13 @@ PRUEBAS_UNITARIAS = (
     "respeta el tiempo de espera y no antes",
     "en la app no ofrece el registro ni pregunta por otros proveedores",
     "control: en la web, sin configurar nada, las dos cosas siguen",
+    "en la app, un cierre que falla sale a /entrar con el aviso y sin la cuenta",
+    "control: en la web, los mismos fallos se quedan en la página y enseñan el error",
+    "en la app, el expediente se oculta al pulsar; en la web, no",
+    "en la app sale a los 10 segundos sin respuesta y no antes; en la web espera",
+    "en la app, un cierre confirmado sale sin aviso, y dos pulsaciones hacen una petición",
+    "en la app, con la sesión ya cerrada en el servidor, /entrar dice eso y no que falta confirmar",
+    "en la app, si la sesión vence mientras se cierra, queda el aviso de inactividad",
 )
 ORDEN_PRUEBAS = "npx ng test --watch=false --reporters=verbose"
 # Mutantes del interceptor, del guard, del cliente de denuncias y de los
@@ -686,6 +693,11 @@ MUTANTES_UNITARIOS = (
      "    return this.http.post(`${BASE}/usuarios/${usuarioId}/baja`, { codigo_totp: codigoTotp }, conSesion());",
      "    return this.http.post(`${BASE}/usuarios/${usuarioId}/baja`, {}, conSesion());",
      "invitar, reinvitar, dar de baja y aprobar mandan el código, con la sesión renovable"),
+    # La app: el código nativo ya ha olvidado los tokens, y quedarse en la
+    # página dejaría la denuncia a la vista.
+    ("en la app, un cierre que falla se queda en la pagina", "src/app/armazon/armazon.ts",
+     "    if (this.enApp) {", "    if (false) {",
+     "en la app, un cierre que falla sale a /entrar con el aviso y sin la cuenta"),
 )
 # process.exit: el agente de Node mantiene viva la conexión y el proceso no
 # terminaría solo.

@@ -1,7 +1,10 @@
 import { HttpErrorResponse } from '@angular/common/http';
-import { Component, ElementRef, computed, effect, inject, signal, untracked, viewChild } from '@angular/core';
+import { Component, DestroyRef, ElementRef, computed, effect, inject, signal, untracked, viewChild } from '@angular/core';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { Router, RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
+import { timeout } from 'rxjs';
 import { Canario } from '../marca/canario';
+import { EN_APP } from '../movil/plataforma';
 import { ApiPersonal } from '../nucleo/api';
 import { Caducidad } from '../nucleo/caducidad';
 import { textoDeError } from '../nucleo/errores';
@@ -9,6 +12,10 @@ import { menuDe } from '../nucleo/permisos';
 import { Renovador, sesionCaducada } from '../nucleo/renovacion';
 import { Sesion } from '../nucleo/sesion';
 import { nombreRol } from '../nucleo/roles';
+
+// En la app, lo que se espera a que el servidor confirme el cierre. El plugin
+// aguanta bastante más (ClienteApi.java) y termina por su cuenta.
+const ESPERA_CIERRE_MS = 10_000;
 
 // El armazón de las páginas con sesión: la barra con la cuenta, el menú del
 // rol y el cierre de la sesión, y el único <main> de esas páginas, donde se
@@ -61,7 +68,7 @@ import { nombreRol } from '../nucleo/roles';
       @if (error(); as texto) {
         <p class="error barra-error" role="alert">{{ texto }}</p>
       }
-      <main class="ancho">
+      <main class="ancho" [hidden]="enApp && cerrando()">
         <router-outlet />
       </main>
       <dialog #aviso class="tarjeta aviso-sesion" aria-labelledby="aviso-sesion-titulo"
@@ -96,6 +103,8 @@ export class Armazon {
   private readonly api = inject(ApiPersonal);
   private readonly renovador = inject(Renovador);
   private readonly router = inject(Router);
+  private readonly destruccion = inject(DestroyRef);
+  protected readonly enApp = inject(EN_APP);
   private readonly dialogo = viewChild<ElementRef<HTMLDialogElement>>('aviso');
 
   readonly menu = computed(() => {
@@ -179,6 +188,12 @@ export class Armazon {
     }
     this.cerrando.set(true);
     this.error.set(null);
+    if (this.enApp) {
+      this.cerrarEnApp();
+      return;
+    }
+    // En el navegador, si el cierre falla la sesión sigue viva en sus cookies,
+    // que ningún script puede borrar: salir haría creer que se ha cerrado.
     this.api.cerrarSesion().subscribe({
       next: () => this.salir(),
       error: (error: unknown) => {
@@ -189,6 +204,29 @@ export class Armazon {
         }
         this.cerrando.set(false);
         this.error.set(textoDeError(error));
+      },
+    });
+  }
+
+  // En la app se sale siempre: el código nativo olvida los tokens pase lo que
+  // pase (ClienteApi.java, cerrar), así que quedarse solo dejaría la denuncia a
+  // la vista. El contenido se oculta desde que se pulsa (la plantilla), y
+  // cerrando() ya no vuelve a false.
+  //
+  // takeUntilDestroyed: una vez fuera, una respuesta tardía no puede dejar un
+  // aviso para otra visita ni echar a quien acabe de entrar. Dejar de escuchar
+  // no detiene la petición nativa.
+  private cerrarEnApp(): void {
+    this.api.cerrarSesion().pipe(timeout(ESPERA_CIERRE_MS), takeUntilDestroyed(this.destruccion)).subscribe({
+      next: () => this.salir(),
+      error: (error: unknown) => {
+        const yaCerrada = error instanceof HttpErrorResponse && error.status === 401;
+        // Sin cuenta, la sesión venció mientras se cerraba y /entrar ya tiene
+        // su aviso.
+        if (!yaCerrada && this.sesion.yo() !== null) {
+          this.caducidad.anunciarCierreSinConfirmar();
+        }
+        this.salir();
       },
     });
   }

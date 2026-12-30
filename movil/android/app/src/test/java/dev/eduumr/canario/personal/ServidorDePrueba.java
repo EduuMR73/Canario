@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.CountDownLatch;
 
 /**
  * Un servidor HTTP mínimo que responde lo que se le prepara y apunta lo que
@@ -35,6 +36,7 @@ final class ServidorDePrueba implements AutoCloseable {
     private final ServerSocket escucha = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"));
     private final Deque<String[]> respuestas = new ArrayDeque<>();
     private final List<Recibida> recibidas = Collections.synchronizedList(new ArrayList<>());
+    private volatile CountDownLatch permiso = new CountDownLatch(0);
 
     ServidorDePrueba() throws IOException {
         Thread hilo = new Thread(this::atender);
@@ -54,6 +56,21 @@ final class ServidorDePrueba implements AutoCloseable {
         return this;
     }
 
+    /** Desde ahora recibe, pero no responde hasta que se le deje. */
+    void retener(CountDownLatch hasta) {
+        permiso = hasta;
+    }
+
+    List<String> lineas() {
+        List<String> lineas = new ArrayList<>();
+        synchronized (recibidas) {
+            for (Recibida recibida : recibidas) {
+                lineas.add(recibida.linea);
+            }
+        }
+        return lineas;
+    }
+
     int conexiones() {
         return recibidas.size();
     }
@@ -70,6 +87,7 @@ final class ServidorDePrueba implements AutoCloseable {
                 // Antes de leer: una conexión sin petición también cuenta.
                 recibidas.add(recibida);
                 leer(conexion.getInputStream(), recibida);
+                permiso.await();
                 String[] respuesta;
                 synchronized (respuestas) {
                     respuesta = respuestas.isEmpty() ? new String[] {"200 OK", "{}", ""} : respuestas.remove();
@@ -83,6 +101,8 @@ final class ServidorDePrueba implements AutoCloseable {
                     conexion.getOutputStream().write(cuerpo);
                     conexion.getOutputStream().flush();
                 }
+            } catch (InterruptedException e) {
+                return;
             } catch (IOException e) {
                 // El cliente se ha ido o la prueba ha terminado: lo recibido ya está apuntado.
             }

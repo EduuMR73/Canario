@@ -8,8 +8,13 @@ import static org.junit.Assert.assertTrue;
 
 import java.io.IOException;
 import java.net.HttpURLConnection;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import org.json.JSONObject;
 import org.junit.After;
 import org.junit.Before;
@@ -222,28 +227,98 @@ public class ClienteApiTest {
     }
 
     @Test
-    public void cerrarConElAccesoCaducadoRenuevaYCierraDeVerdad() throws Exception {
+    public void cerrarConElAccesoCaducadoRenuevaYCierraEnUnaLlamada() throws Exception {
         entrar("1", null);
         servidor.responder("401 Unauthorized", "{}", "WWW-Authenticate: Bearer");
-        assertEquals(401, pedir("DELETE", "/sesiones/actual", null).estado);
         servidor.responder("200 OK", sesion("2", null));
-        assertEquals(200, pedir("POST", "/sesiones/renovacion", "{}").estado);
         servidor.responder("204 No Content", "");
-        assertEquals(204, pedir("DELETE", "/sesiones/actual", null).estado);
+        ClienteApi.Respuesta respuesta = pedir("DELETE", "/sesiones/actual", null);
+        assertEquals(204, respuesta.estado);
+        assertNull(respuesta.cuerpo);
+        assertEquals(Arrays.asList("POST /v1/personal/sesiones HTTP/1.1",
+            "DELETE /v1/personal/sesiones/actual HTTP/1.1", "POST /v1/personal/sesiones/renovacion HTTP/1.1",
+            "DELETE /v1/personal/sesiones/actual HTTP/1.1"), servidor.lineas());
         assertEquals("Bearer ACCESO-2", servidor.ultima().cabeceras.get("authorization"));
         assertEquals(401, pedir("GET", "/yo", null).estado);
         assertEquals(4, servidor.conexiones());
     }
 
     @Test
-    public void siElCierrePendienteNoPuedeRenovarSeOlvidaLaSesion() throws Exception {
+    public void cerrarOlvidaLaSesionFalleLoQueFalle() throws Exception {
+        String[] caducado = {"401 Unauthorized", "{}", "WWW-Authenticate: Bearer"};
+        String[] renovada = {"200 OK", sesion("2", null), "X-Otra: 1"};
+        String[] caido = {"503 Service Unavailable", "{}", "X-Otra: 1"};
+        String[] limite = {"429 Too Many Requests", "{}", "X-Otra: 1"};
+        String[] sinSesion = {"200 OK", "{" + TIEMPOS + "}", "X-Otra: 1"};
+        String[] cortada = {ServidorDePrueba.CORTAR, "", "X-Otra: 1"};
+        // Lo que llega a la página (0, sin respuesta) y lo que responde el servidor a cada conexión.
+        // Un DELETE cortado son dos: Java lo repite una vez por su cuenta. No hace daño, porque
+        // cerrar dos veces es cerrar. La renovación, que es un POST, no se repite.
+        Object[][] casos = {
+            {503, caido}, {429, limite}, {0, cortada, cortada},
+            {401, caducado, caducado}, {503, caducado, caido}, {0, caducado, cortada}, {0, caducado, sinSesion},
+            {401, caducado, renovada, caducado}, {503, caducado, renovada, caido}, {0, caducado, renovada, cortada, cortada},
+        };
+        for (int i = 0; i < casos.length; i++) {
+            String caso = "caso " + i;
+            entrar("1", null);
+            // Control: antes de cerrar, la sesión se usa, y un 503 no la borra.
+            servidor.responder(caido[0], caido[1]);
+            assertEquals(caso, 503, pedir("GET", "/yo", null).estado);
+            assertEquals(caso, 200, pedir("GET", "/yo", null).estado);
+            int antes = servidor.conexiones();
+            for (int paso = 1; paso < casos[i].length; paso++) {
+                String[] respuesta = (String[]) casos[i][paso];
+                servidor.responder(respuesta[0], respuesta[1], respuesta[2]);
+            }
+            int estado;
+            try {
+                estado = pedir("DELETE", "/sesiones/actual", null).estado;
+            } catch (IOException e) {
+                estado = 0;
+            }
+            assertEquals(caso, casos[i][0], estado);
+            assertEquals(caso, antes + casos[i].length - 1, servidor.conexiones());
+            assertEquals(caso, 401, pedir("GET", "/yo", null).estado);
+            assertEquals(caso, 401, pedir("POST", "/sesiones/renovacion", "{}").estado);
+            assertEquals(caso + ": ya no pregunta", antes + casos[i].length - 1, servidor.conexiones());
+        }
+    }
+
+    /** Quien entra mientras el cierre anterior sigue en marcha no pierde su sesión. */
+    @Test
+    public void unCierreLentoNoCierraLaSesionSiguiente() throws Exception {
         entrar("1", null);
+        CountDownLatch permiso = new CountDownLatch(1);
+        servidor.retener(permiso);
         servidor.responder("401 Unauthorized", "{}", "WWW-Authenticate: Bearer");
-        pedir("DELETE", "/sesiones/actual", null);
-        servidor.responder("503 Service Unavailable", "{}");
-        assertEquals(503, pedir("POST", "/sesiones/renovacion", "{}").estado);
-        assertEquals(401, pedir("GET", "/yo", null).estado);
-        assertEquals(3, servidor.conexiones());
+        servidor.responder("200 OK", sesion("2", null));
+        servidor.responder("204 No Content", "");
+        servidor.responder("201 Created", sesion("3", null));
+        FutureTask<Integer> cierre = new FutureTask<>(() -> pedir("DELETE", "/sesiones/actual", null).estado);
+        FutureTask<Integer> login = new FutureTask<>(() -> pedir("POST", "/sesiones", "{}").estado);
+        Thread hiloDelLogin = new Thread(login);
+        try {
+            new Thread(cierre).start();
+            esperar(() -> servidor.conexiones() == 2);
+            hiloDelLogin.start();
+            // El login está esperando a que termine el cierre, no en la red.
+            esperar(() -> hiloDelLogin.getState() == Thread.State.BLOCKED);
+        } finally {
+            permiso.countDown();
+        }
+        assertEquals(204, (int) cierre.get(10, TimeUnit.SECONDS));
+        assertEquals(201, (int) login.get(10, TimeUnit.SECONDS));
+        assertEquals("POST /v1/personal/sesiones HTTP/1.1", servidor.ultima().linea);
+        pedir("GET", "/yo", null);
+        assertEquals("Bearer ACCESO-3", servidor.ultima().cabeceras.get("authorization"));
+    }
+
+    private static void esperar(BooleanSupplier condicion) throws InterruptedException {
+        for (int i = 0; i < 500 && !condicion.getAsBoolean(); i++) {
+            Thread.sleep(10);
+        }
+        assertTrue("no ha llegado a tiempo", condicion.getAsBoolean());
     }
 
     @Test
