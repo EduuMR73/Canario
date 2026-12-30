@@ -21,8 +21,6 @@ public class RutasTest {
         {"GET", "/v1/personal/yo"},
         {"POST", "/v1/personal/contrasena"},
         {"GET", "/v1/personal/usuarios"},
-        {"POST", "/v1/personal/usuarios"},
-        {"POST", "/v1/personal/usuarios/" + ID + "/invitacion"},
         {"DELETE", "/v1/personal/usuarios/" + ID + "/invitacion"},
         {"POST", "/v1/personal/usuarios/" + ID + "/baja"},
         {"GET", "/v1/personal/solicitudes"},
@@ -38,7 +36,7 @@ public class RutasTest {
     };
 
     @Test
-    public void aceptaLasVeinteYSoloConSuMetodo() {
+    public void aceptaLasDieciochoYSoloConSuMetodo() {
         int aceptadas = 0;
         for (String[] permitida : PERMITIDAS) {
             Rutas.Destino destino = Rutas.resolver(permitida[0], permitida[1], NADA);
@@ -46,14 +44,23 @@ public class RutasTest {
             assertEquals(permitida[1], destino.rutaConConsulta);
         }
         for (String[] permitida : PERMITIDAS) {
-            if (!permitida[1].equals("/v1/personal/usuarios") && !permitida[1].endsWith("/invitacion")) {
-                for (String metodo : new String[] {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "get", ""}) {
-                    aceptadas += Rutas.resolver(metodo, permitida[1], NADA) == null ? 0 : 1;
-                }
+            for (String metodo : new String[] {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "get", ""}) {
+                aceptadas += Rutas.resolver(metodo, permitida[1], NADA) == null ? 0 : 1;
             }
         }
-        // Las 20 menos las 4 de las dos rutas con dos métodos.
-        assertEquals(16, aceptadas);
+        // Cada ruta, con un solo método.
+        assertEquals(18, aceptadas);
+    }
+
+    /** Se hacen desde la web. En las mismas rutas, ver las cuentas y anular siguen. */
+    @Test
+    public void noSePuedeInvitarNiReinvitar() {
+        String cuentas = "/v1/personal/usuarios";
+        String invitacion = cuentas + "/" + ID + "/invitacion";
+        assertNull(Rutas.resolver("POST", cuentas, NADA));
+        assertNull(Rutas.resolver("POST", invitacion, NADA));
+        assertNotNull("control", Rutas.resolver("GET", cuentas, NADA));
+        assertNotNull("control", Rutas.resolver("DELETE", invitacion, NADA));
     }
 
     @Test

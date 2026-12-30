@@ -13,7 +13,8 @@ import java.util.regex.Pattern;
  * Lo único que la app puede pedir a la API: método y ruta, uno a uno. Un script
  * colado en la página podría llamar al plugin, así que aquí no hay prefijos ni
  * comodines. Fuera a propósito: las rutas del denunciante, el registro, el
- * login externo y la activación.
+ * login externo, la activación, e invitar y reinvitar, que se hacen desde la
+ * web: así ningún token de invitación pasa por la app.
  */
 final class Rutas {
 
@@ -54,8 +55,6 @@ final class Rutas {
         new Permitida("GET", "/yo", Tipo.NORMAL),
         new Permitida("POST", "/contrasena", Tipo.CONTRASENA),
         new Permitida("GET", "/usuarios", Tipo.NORMAL),
-        new Permitida("POST", "/usuarios", Tipo.NORMAL),
-        new Permitida("POST", "/usuarios/{id}/invitacion", Tipo.NORMAL),
         new Permitida("DELETE", "/usuarios/{id}/invitacion", Tipo.NORMAL),
         new Permitida("POST", "/usuarios/{id}/baja", Tipo.NORMAL),
         new Permitida("GET", "/solicitudes", Tipo.NORMAL),

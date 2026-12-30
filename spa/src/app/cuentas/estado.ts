@@ -16,14 +16,15 @@ export function situacionDe(cuenta: Cuenta): string {
 
 // Lo que un admin tiene que mirar, además de la situación. La invitación
 // abierta es el aviso de una reinvitación (NIST SP 800-63B-4, 4.2.3); el
-// camino sin dispositivo de confianza, el bloqueo por intentos fallidos.
-export function avisosDe(cuenta: Cuenta): string[] {
+// camino sin dispositivo de confianza, el bloqueo por intentos fallidos. En la
+// app no se invita (movil/plataforma.ts): el texto dice dónde.
+export function avisosDe(cuenta: Cuenta, enApp = false): string[] {
   const avisos: string[] = [];
   if (cuenta.invitacion_pendiente) {
     avisos.push('Invitación abierta');
   }
   if (cuenta.camino_sin_confianza_cerrado) {
-    avisos.push('Entrada desde navegadores nuevos cerrada: se reabre con una invitación');
+    avisos.push(`Entrada desde navegadores nuevos cerrada: se reabre con una invitación${enApp ? ' desde la web' : ''}`);
   } else if (cuenta.en_espera) {
     avisos.push('Entrada desde navegadores nuevos en espera por intentos fallidos');
   }

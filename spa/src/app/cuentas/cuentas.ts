@@ -3,6 +3,7 @@ import { HttpErrorResponse } from '@angular/common/http';
 import { Component, Injector, computed, inject, signal } from '@angular/core';
 import { NonNullableFormBuilder, ReactiveFormsModule } from '@angular/forms';
 import { Observable } from 'rxjs';
+import { EN_APP } from '../movil/plataforma';
 import { Rol } from '../nucleo/api';
 import { ApiCuentas, Cuenta, Invitacion } from '../nucleo/api-cuentas';
 import { AYUDA_CODIGO_ACCION, TEXTO_CODIGO_NO_VALE } from '../nucleo/codigo-admin';
@@ -30,6 +31,10 @@ import { avisosDe, enlaceDeActivacion, situacionDe } from './estado';
 // esta página, en memoria: no va a la URL, ni al almacenamiento, ni a la
 // consola, y desaparece al salir de la página o al pulsar "Ya lo he
 // entregado".
+//
+// En la app Android no se invita ni se reinvita: la app no conoce la dirección
+// de la web, y el enlace saldría con la suya, que solo existe dentro del móvil.
+// El código nativo tampoco deja salir esas dos peticiones (Rutas.java).
 
 const TEXTO_NO_EXISTE = 'La cuenta ya no existe o no tiene ninguna invitación abierta. Se ha actualizado la lista.';
 
@@ -51,6 +56,9 @@ interface EnlaceMostrado {
   template: `
     <h1 tabindex="-1">Cuentas</h1>
 
+    @if (enApp) {
+      <p class="aviso">Para invitar o reinvitar a una persona, entre en Canario desde un navegador. También vale el de este móvil.</p>
+    } @else {
     <h2>Invitar a una persona</h2>
     <form class="invitar" [formGroup]="formulario" (ngSubmit)="invitar()" ngNativeValidate>
       <p class="campo">
@@ -83,6 +91,7 @@ interface EnlaceMostrado {
       }
       <p class="ayuda" id="cuentas-invitar-codigo-ayuda">{{ ayudaCodigo }}</p>
     </form>
+    }
 
     @if (mostrado(); as invitacion) {
       <section class="aviso enlace-invitacion" aria-labelledby="cuentas-enlace-titulo">
@@ -159,10 +168,12 @@ interface EnlaceMostrado {
                       </p>
                     </form>
                   } @else {
-                    <button type="button" class="secundario" (click)="pedir(cuenta, 'reinvitar')"
-                            [attr.aria-disabled]="ocupado() !== null || null">
-                      Reinvitar<span class="visualmente-oculto"> a {{ cuenta.email }}</span>
-                    </button>
+                    @if (!enApp) {
+                      <button type="button" class="secundario" (click)="pedir(cuenta, 'reinvitar')"
+                              [attr.aria-disabled]="ocupado() !== null || null">
+                        Reinvitar<span class="visualmente-oculto"> a {{ cuenta.email }}</span>
+                      </button>
+                    }
                     @if (cuenta.invitacion_pendiente) {
                       <button type="button" class="secundario" (click)="anular(cuenta)"
                               [attr.aria-disabled]="ocupado() !== null || null">
@@ -197,11 +208,12 @@ export class Cuentas {
   private readonly injector = inject(Injector);
   private readonly origen = inject(DOCUMENT).location.origin;
   private readonly sesion = inject(Sesion);
+  readonly enApp = inject(EN_APP);
 
   readonly roles = Object.keys(NOMBRES_ROL) as Rol[];
   readonly nombreRol = nombreRol;
   readonly situacion = situacionDe;
-  readonly avisos = avisosDe;
+  readonly avisos = (cuenta: Cuenta): string[] => avisosDe(cuenta, this.enApp);
   readonly propia = computed(() => this.sesion.yo()?.usuario_id);
   readonly ayudaCodigo = AYUDA_CODIGO_ACCION;
   readonly textoCodigoNoVale = TEXTO_CODIGO_NO_VALE;
@@ -298,7 +310,7 @@ export class Cuentas {
         (invitacion) => this.mostrarEnlace(cuenta.email, invitacion), { 404: TEXTO_NO_EXISTE }, 'confirmacion');
     } else if (accion === 'baja') {
       this.actuar(cuenta.usuario_id, this.api.darDeBaja(cuenta.usuario_id, codigo_totp),
-        () => this.terminar(`${cuenta.email} está de baja: sus sesiones se han cerrado. Se puede reactivar con una invitación.`), {
+        () => this.terminar(`${cuenta.email} está de baja: sus sesiones se han cerrado. Se puede reactivar con una invitación${this.enApp ? ' desde la web' : ''}.`), {
           404: TEXTO_NO_EXISTE,
           409: 'No se puede dar de baja: la empresa se quedaría sin ningún admin activo.',
         }, 'confirmacion');

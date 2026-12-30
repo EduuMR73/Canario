@@ -1,5 +1,6 @@
 import { Component, computed, inject, signal } from '@angular/core';
 import { RouterLink } from '@angular/router';
+import { EN_APP } from '../movil/plataforma';
 import { MENU, menuDe } from '../nucleo/permisos';
 import { Sesion } from '../nucleo/sesion';
 
@@ -47,6 +48,11 @@ const DESCRIPCIONES: Record<Exclude<Ruta, '/inicio'>, string> = {
   '/auditoria': 'Quién hizo qué y si el registro está intacto.',
   '/cuenta': 'Su contraseña y las cuentas externas con las que entra.',
 };
+// En la app Android no se invita (cuentas/cuentas.ts).
+const DESCRIPCIONES_APP: typeof DESCRIPCIONES = {
+  ...DESCRIPCIONES,
+  '/cuentas': 'Anular una invitación o dar de baja.',
+};
 
 @Component({
   selector: 'app-inicio',
@@ -92,6 +98,7 @@ const DESCRIPCIONES: Record<Exclude<Ruta, '/inicio'>, string> = {
 })
 export class Inicio {
   protected readonly sesion = inject(Sesion);
+  private readonly descripciones = inject(EN_APP) ? DESCRIPCIONES_APP : DESCRIPCIONES;
 
   // Derivado de la cuenta, no guardado aparte: cambia solo si cambia ella.
   readonly accesos = computed(() => {
@@ -101,7 +108,7 @@ export class Inicio {
     }
     return menuDe(yo.rol)
       .filter((entrada) => entrada.ruta !== MENU.inicio.ruta)
-      .map((entrada) => ({ ...entrada, descripcion: DESCRIPCIONES[entrada.ruta as Exclude<Ruta, '/inicio'>] }));
+      .map((entrada) => ({ ...entrada, descripcion: this.descripciones[entrada.ruta as Exclude<Ruta, '/inicio'>] }));
   });
 
   // Los mismos roles que la entrada de las denuncias del menú: si cambian

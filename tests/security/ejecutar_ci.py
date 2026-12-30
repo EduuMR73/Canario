@@ -227,7 +227,7 @@ MOTIVO_MEDIDA = "MEDIDA fuera de la forma cerrada"
 ULTIMA_LINEA_OK = b"RESULTADO GLOBAL: OK"
 
 # Vitest (S3, sin verificar): el literal se fija con el run de lectura R0.
-RESUMEN_VITEST = "Tests  98 passed (98)"
+RESUMEN_VITEST = "Tests  102 passed (102)"
 # Para fijar el literal S3 en R0 se publica cada línea de resumen ("Tests ...")
 # que solo tenga letras, cifras, espacios, barras y paréntesis y que además
 # pase el detector de forma.
@@ -2351,18 +2351,18 @@ def autoprueba():
     )
     for datos, codigo, texto in malos:
         negativo(comprobar_salida(datos, codigo) != [], control_c2, f"comprobar: {texto} no es OK")
-    vitest_bueno = "     Test Files  12 passed (12)\n      Tests  98 passed (98)\n"
+    vitest_bueno = "     Test Files  12 passed (12)\n      Tests  102 passed (102)\n"
     control_vitest = comprobar_vitest(vitest_bueno, 0) == []
-    caso(control_vitest, "comprobar vitest: 98 pasadas con 0 es OK")
-    negativo(comprobar_vitest(vitest_bueno.replace("98", "99"), 0) != [], control_vitest,
-             "comprobar vitest: 99 no es OK")
-    negativo(comprobar_vitest("      Tests  97 passed | 1 skipped (98)\n", 0) != [], control_vitest,
+    caso(control_vitest, "comprobar vitest: 102 pasadas con 0 es OK")
+    negativo(comprobar_vitest(vitest_bueno.replace("102", "103"), 0) != [], control_vitest,
+             "comprobar vitest: 103 no es OK")
+    negativo(comprobar_vitest("      Tests  101 passed | 1 skipped (102)\n", 0) != [], control_vitest,
              "comprobar vitest: 1 saltada no es OK")
     negativo(comprobar_vitest(vitest_bueno, 1) != [], control_vitest, "comprobar vitest: codigo 1 no es OK")
-    raro = "Tests 97 passed | 1 skipped | 0 todo (98)"
-    negativo(resumenes_vitest(vitest_bueno + raro + chr(10) + "Tests  98 passed token_invitacion=x" + chr(10)
+    raro = "Tests 101 passed | 1 skipped | 0 todo (102)"
+    negativo(resumenes_vitest(vitest_bueno + raro + chr(10) + "Tests  102 passed token_invitacion=x" + chr(10)
                               + "Tests ABCDEFGHIJKLMNOPQRSTUVWXYZ234567" + chr(10))
-             == ["Tests  98 passed (98)", raro], control_vitest,
+             == ["Tests  102 passed (102)", raro], control_vitest,
              "vitest: se publica el resumen con [A-Za-z0-9 ()|] y sin forma de secreto, y nada mas")
 
     # -- Precontrol del modo hostil -----------------------------------------

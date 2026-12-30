@@ -628,6 +628,10 @@ PRUEBAS_UNITARIAS = (
     "en la app, un cierre confirmado sale sin aviso, y dos pulsaciones hacen una petición",
     "en la app, con la sesión ya cerrada en el servidor, /entrar dice eso y no que falta confirmar",
     "en la app, si la sesión vence mientras se cierra, queda el aviso de inactividad",
+    "en la app no se invita ni se reinvita y dice dónde; anular y dar de baja siguen",
+    "control: en la web están las cuatro acciones y no sale el aviso",
+    "tras una baja o una aprobación, la app dice que se reinvita en la web",
+    "el inicio de la app no ofrece invitar; el de la web, sí",
 )
 ORDEN_PRUEBAS = "npx ng test --watch=false --reporters=verbose"
 # Mutantes del interceptor, del guard, del cliente de denuncias y de los
@@ -698,6 +702,9 @@ MUTANTES_UNITARIOS = (
     ("en la app, un cierre que falla se queda en la pagina", "src/app/armazon/armazon.ts",
      "    if (this.enApp) {", "    if (false) {",
      "en la app, un cierre que falla sale a /entrar con el aviso y sin la cuenta"),
+    ("la app ofrece invitar", "src/app/cuentas/cuentas.ts",
+     "  readonly enApp = inject(EN_APP);", "  readonly enApp = inject(EN_APP) && false;",
+     "en la app no se invita ni se reinvita y dice dónde; anular y dar de baja siguen"),
 )
 # process.exit: el agente de Node mantiene viva la conexión y el proceso no
 # terminaría solo.

@@ -3,6 +3,7 @@ import { Component, Injector, inject, signal } from '@angular/core';
 import { NonNullableFormBuilder, ReactiveFormsModule } from '@angular/forms';
 import { Observable } from 'rxjs';
 import { Leila } from '../marca/leila';
+import { EN_APP } from '../movil/plataforma';
 import { Rol } from '../nucleo/api';
 import { ApiCuentas, ListadoSolicitudes, Solicitud } from '../nucleo/api-cuentas';
 import { AYUDA_CODIGO_ACCION, TEXTO_CODIGO_NO_VALE } from '../nucleo/codigo-admin';
@@ -138,6 +139,7 @@ type Confirmacion =
 export class Solicitudes {
   private readonly api = inject(ApiCuentas);
   private readonly injector = inject(Injector);
+  private readonly enApp = inject(EN_APP);
 
   readonly roles = Object.keys(NOMBRES_ROL) as Rol[];
   readonly nombreRol = nombreRol;
@@ -203,9 +205,9 @@ export class Solicitudes {
     this.actuar(solicitud, this.api.aprobar(solicitud.solicitud_id, rol, this.confirmacion.getRawValue().codigo_totp),
       // La salida si el correo no llega: el admin no puede saber si se
       // entregó, pero sí reinvitar desde Cuentas, que le enseña el enlace
-      // para dárselo en mano.
+      // para dárselo en mano. En la app no se reinvita (cuentas.ts).
       `Aprobada: ${solicitud.email} recibirá un correo para activar su cuenta como ${nombreRol(rol)}. ` +
-      'Si no le llega, reinvite la cuenta desde Cuentas y entréguele el enlace en mano.', {
+      `Si no le llega, reinvite la cuenta desde Cuentas${this.enApp ? ', en la web,' : ''} y entréguele el enlace en mano.`, {
         404: TEXTO_YA_CERRADA,
         409: 'Ya existe una cuenta con ese email. Se ha actualizado la lista.',
       }, true);
