@@ -12,8 +12,9 @@ Se mira la tabla de recursos y no los nombres de fichero: al compilar release y
 demo, los ficheros de res/ pueden cambiar de nombre. La tabla la lee aapt2, del
 SDK de Android.
 
-Sin comprobar todavía: que release no use localhost como origen de la API. Ese
-origen no existe hasta que exista el plugin SesionSegura.
+El origen de la API se busca en el código compilado (classes*.dex): debug y demo
+llaman al Canario del PC, y release, a ninguno. Cuando release tenga el suyo,
+habrá que ponerlo aquí a mano.
 """
 
 import hashlib
@@ -41,6 +42,11 @@ PAQUETE = {
     "debug": "dev.eduumr.canario.personal.dev",
     "demo": "dev.eduumr.canario.personal.dev",
     "release": "dev.eduumr.canario.personal",
+}
+ORIGENES_LOCALES = {
+    "debug": ["https://localhost:8443"],
+    "demo": ["https://localhost:8443"],
+    "release": [],
 }
 RED_LOCAL = [
     "E: network-security-config",
@@ -149,11 +155,17 @@ def leer_apk(ruta):
     with zipfile.ZipFile(ruta) as apk:
         opciones = json.loads(apk.read("assets/capacitor.config.json"))
         certificados = [apk.read(f) for f in ficheros.get("raw/ca_local", [])]
+        codigo = [apk.read(f) for f in apk.namelist() if re.fullmatch(r"classes\d*\.dex", f)]
+    if not codigo:
+        raise Parada(f"{ruta.name}: no lleva ningun classes.dex")
+    # 10.0.2.2 es el PC visto desde el emulador.
+    locales = re.findall(rb"https?://(?:localhost|127\.0\.0\.1|10\.0\.2\.2)(?::\d+)?", b"\n".join(codigo))
     return {
         "paquete": paquete.group(1),
         "depurable": re.search(r"^application-debuggable", insignia, re.MULTILINE) is not None,
         "ca_en_tabla": "raw/ca_local" in ficheros,
         "certificados": certificados,
+        "origenes_locales": sorted({origen.decode("ascii") for origen in locales}),
         "red": normalizar_xml(aapt2("xmltree", "--file", red[0], str(ruta)), nombres),
         "depuracion_web": opciones.get("android", {}).get("webContentsDebuggingEnabled", "<ausente>"),
     }
@@ -190,6 +202,12 @@ def comprobar(datos):
              "E: certificates" in demo["red"])
     negativo("release: sin sufijo .dev (control: demo si)",
              not release["paquete"].endswith(".dev"), demo["paquete"].endswith(".dev"))
+    for nombre in ("debug", "demo"):
+        pasa(datos[nombre]["origenes_locales"] == ORIGENES_LOCALES[nombre],
+             f"{nombre}: la API es {ORIGENES_LOCALES[nombre]} {datos[nombre]['origenes_locales']}")
+    negativo("release: ningun origen local en el codigo (control: demo si)",
+             release["origenes_locales"] == ORIGENES_LOCALES["release"], bool(demo["origenes_locales"]),
+             str(release["origenes_locales"]))
     pasa(release["red"] == RED_RELEASE, "release: seguridad_red es el de main, sin trafico en claro")
     if release["red"] != RED_RELEASE:
         p(f"   {release['red']!r}")

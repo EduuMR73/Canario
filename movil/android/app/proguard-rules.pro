@@ -19,3 +19,13 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# R8 la fusiona con otra clase, y DiscoTest la llama desde el APK de prueba. Va
+# aquí, para demo y para release, porque demo tiene que ser igual que release.
+# Solo deja a la vista el nombre: lo que protege el token es la clave del
+# Keystore.
+-keep class dev.eduumr.canario.personal.AlmacenDispositivo {
+    <init>(android.content.Context);
+    java.lang.String leer();
+    boolean guardar(java.lang.String);
+}

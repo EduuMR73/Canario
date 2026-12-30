@@ -4,8 +4,6 @@ def androidxAppCompatVersion = rootProject.ext.androidxAppCompatVersion
 def androidxCoordinatorLayoutVersion = rootProject.ext.androidxCoordinatorLayoutVersion
 def coreSplashScreenVersion = rootProject.ext.coreSplashScreenVersion
 def junitVersion = rootProject.ext.junitVersion
-def androidxJunitVersion = rootProject.ext.androidxJunitVersion
-def androidxEspressoCoreVersion = rootProject.ext.androidxEspressoCoreVersion
 
 // La clave de demo y su contraseña viven fuera del repositorio y las crea
 // movil/crear_clave_demo.py. Si faltan, demo no se firma y su compilación falla;
@@ -25,7 +23,9 @@ android {
         minSdkVersion rootProject.ext.minSdkVersion
         versionCode 1
         versionName "1.0"
-        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        // El de androidx necesita clases de Kotlin que R8 quita de la app: habría
+        // que conservarlas en el APK que se entrega solo para probarlo.
+        testInstrumentationRunner "dev.eduumr.canario.personal.Ejecutor"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
              // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
@@ -92,8 +92,7 @@ dependencies {
     // En la JVM, el org.json de android.jar no tiene código. Solo para las
     // pruebas: en el móvil está el del sistema. La versión, la que ya usa Gradle.
     testImplementation "org.json:json:20250517"
-    androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
-    androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
+    androidTestImplementation "junit:junit:$junitVersion"
 }
 
 apply from: 'capacitor.build.gradle'
