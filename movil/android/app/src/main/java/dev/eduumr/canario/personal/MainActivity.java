@@ -2,6 +2,7 @@ package dev.eduumr.canario.personal;
 
 import android.content.Context;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.WindowManager;
 import android.webkit.WebSettings;
@@ -13,6 +14,8 @@ import androidx.webkit.WebViewFeature;
 import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
+
+    private final Atras atras = new Atras();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -41,13 +44,33 @@ public class MainActivity extends BridgeActivity {
     private void atras() {
         // Sin puente (WebView antiguo) solo está el aviso: se sale.
         WebView pagina = bridge == null ? null : bridge.getWebView();
-        if (pagina != null && Atras.vuelve(pagina.getUrl(), pagina.canGoBack())) {
-            pagina.goBack();
+        if (pagina == null) {
+            finish();
             return;
         }
-        // finish() y no pasar a segundo plano: la sesión vive en memoria, y al
-        // salir hay que volver a entrar.
-        finish();
+        Atras.Paso paso = atras.alPulsar(SystemClock.elapsedRealtime());
+        if (paso != Atras.Paso.PREGUNTAR) {
+            hacer(paso, pagina);
+            return;
+        }
+        long numero = atras.numero();
+        pagina.evaluateJavascript(Atras.PREGUNTA, respuesta -> {
+            if (isFinishing() || isDestroyed()) {
+                return;
+            }
+            hacer(atras.alResponder(numero, respuesta, SystemClock.elapsedRealtime(), pagina.getUrl(),
+                pagina.canGoBack()), pagina);
+        });
+    }
+
+    private void hacer(Atras.Paso paso, WebView pagina) {
+        if (paso == Atras.Paso.VOLVER) {
+            pagina.goBack();
+        } else if (paso == Atras.Paso.SALIR) {
+            // finish() y no pasar a segundo plano: la sesión vive en memoria, y
+            // al salir hay que volver a entrar.
+            finish();
+        }
     }
 
     /**

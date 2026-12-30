@@ -19,7 +19,7 @@ import org.junit.runner.notification.Failure;
 import org.junit.runner.notification.RunListener;
 
 /**
- * Ejecuta DiscoTest con JUnit a secas y da un resultado por prueba: PASA, FALLA
+ * Ejecuta DiscoTest o AtrasEnPantallaTest con JUnit a secas y da un resultado por prueba: PASA, FALLA
  * o SIN CONCLUSION. No usa Result.wasSuccessful(), que da por bueno que las
  * pruebas se omitan. El veredicto lo da movil/probar_en_emulador.py, y solo si
  * llega la línea final: si el proceso muere, no llega.
@@ -39,9 +39,19 @@ public class Ejecutor extends Instrumentation {
         "laClaveNoSePuedeSacarDelKeystore",
         "unFicheroAlteradoNoSeAceptaYSeBorra");
     private static final List<String> DE_SESION = Collections.singletonList("trasUnaSesionNoQuedaNadaEnDisco");
+    private static final List<String> DE_ATRAS = Arrays.asList(
+        "cierraElAvisoYNoSale",
+        "conLaPaginaBloqueadaSaleQuienInsiste",
+        "sinAvisoSaleDesdeEntrar");
 
+    private static Instrumentation instrumentacion;
     private static Context app;
     private static String buscar;
+    private boolean soloAtras;
+
+    static Instrumentation instrumentacion() {
+        return instrumentacion;
+    }
 
     static Context app() {
         return app;
@@ -56,6 +66,8 @@ public class Ejecutor extends Instrumentation {
     public void onCreate(Bundle argumentos) {
         super.onCreate(argumentos);
         buscar = argumentos == null ? null : argumentos.getString("buscar");
+        soloAtras = argumentos != null && "atras".equals(argumentos.getString("modo"));
+        instrumentacion = this;
         start();
     }
 
@@ -92,20 +104,14 @@ public class Ejecutor extends Instrumentation {
             return SIN_CONCLUSION + " el control del ejecutor no da lo esperado";
         }
 
-        List<String> todas = new ArrayList<>(DE_ALMACEN);
-        todas.addAll(DE_SESION);
-        List<String> hay = new ArrayList<>();
-        for (Description prueba : Request.aClass(DiscoTest.class).getRunner().getDescription().getChildren()) {
-            hay.add(prueba.getMethodName());
-        }
-        Collections.sort(todas);
-        Collections.sort(hay);
-        if (!todas.equals(hay)) {
+        List<String> deDisco = new ArrayList<>(DE_ALMACEN);
+        deDisco.addAll(DE_SESION);
+        if (!sonLasDe(DiscoTest.class, deDisco) || !sonLasDe(AtrasEnPantallaTest.class, DE_ATRAS)) {
             return FALLA + " las pruebas no son las de la lista";
         }
 
-        List<String> elegidas = buscar == null ? DE_ALMACEN : DE_SESION;
-        Map<String, String> resultados = ejecutar(DiscoTest.class, elegidas);
+        List<String> elegidas = soloAtras ? DE_ATRAS : buscar == null ? DE_ALMACEN : DE_SESION;
+        Map<String, String> resultados = ejecutar(soloAtras ? AtrasEnPantallaTest.class : DiscoTest.class, elegidas);
         for (Map.Entry<String, String> uno : resultados.entrySet()) {
             informar(uno.getValue() + " " + uno.getKey());
         }
@@ -114,6 +120,17 @@ public class Ejecutor extends Instrumentation {
         }
         boolean completas = resultados.keySet().equals(new java.util.TreeSet<>(elegidas));
         return completas && !resultados.containsValue(SIN_CONCLUSION) ? PASA : SIN_CONCLUSION;
+    }
+
+    private static boolean sonLasDe(Class<?> clase, List<String> esperadas) {
+        List<String> todas = new ArrayList<>(esperadas);
+        List<String> hay = new ArrayList<>();
+        for (Description prueba : Request.aClass(clase).getRunner().getDescription().getChildren()) {
+            hay.add(prueba.getMethodName());
+        }
+        Collections.sort(todas);
+        Collections.sort(hay);
+        return todas.equals(hay);
     }
 
     /** Las pruebas de la clase, o solo las elegidas, con su resultado. */

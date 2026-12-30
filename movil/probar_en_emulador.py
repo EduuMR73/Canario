@@ -1,4 +1,4 @@
-"""Lo que la app deja en el disco, probado en el emulador sobre el APK demo.
+"""Lo que la app deja en el disco y lo que hace "Atrás", en el emulador y sobre el APK demo.
 
 Uso (PowerShell, desde la raíz del repositorio), con un solo emulador encendido
 y los APK ya compilados (gradlew :app:assembleDemo :app:assembleDemoAndroidTest):
@@ -6,6 +6,9 @@ y los APK ya compilados (gradlew :app:assembleDemo :app:assembleDemoAndroidTest)
     (entrar en la app con una cuenta inventada, abrir una denuncia)
     python -I -X utf8 movil\\probar_en_emulador.py sesion correo@inventado,identificador
     python -I -X utf8 movil\\probar_en_emulador.py almacen
+    python -I -X utf8 movil\\probar_en_emulador.py atras
+
+atras no necesita sesión, pero reinicia la app: la que hubiera se pierde.
 
 preparar BORRA los datos de la app en el emulador: así, lo que mira "sesion" es
 de esa sesión y no de una anterior.
@@ -40,6 +43,11 @@ ESPERADAS = {
         "unFicheroAlteradoNoSeAceptaYSeBorra",
     },
     "sesion": {"trasUnaSesionNoQuedaNadaEnDisco"},
+    "atras": {
+        "cierraElAvisoYNoSale",
+        "conLaPaginaBloqueadaSaleQuienInsiste",
+        "sinAvisoSaleDesdeEntrar",
+    },
 }
 
 
@@ -105,7 +113,7 @@ def main():
     modo = sys.argv[1] if len(sys.argv) > 1 else ""
     # Sin espacios ni signos del shell: adb vuelve a pasar la línea por el del móvil.
     con_datos = len(sys.argv) == 3 and re.fullmatch(r"[A-Za-z0-9@._-]{8,}(,[A-Za-z0-9@._-]{8,})*", sys.argv[2])
-    if not (modo in ("preparar", "almacen") and len(sys.argv) == 2 or modo == "sesion" and con_datos):
+    if not (modo in ("preparar", "almacen", "atras") and len(sys.argv) == 2 or modo == "sesion" and con_datos):
         print(__doc__)
         return 2
     un_emulador()
@@ -121,6 +129,8 @@ def main():
     orden = ["shell", "am", "instrument", "-w", "-r"]
     if modo == "sesion":
         orden += ["-e", "buscar", sys.argv[2]]
+    if modo == "atras":
+        orden += ["-e", "modo", "atras"]
     try:
         salida = adb(*orden, EJECUTOR, plazo=120)
     except subprocess.TimeoutExpired:
