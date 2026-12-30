@@ -220,7 +220,7 @@ def main():
         for nombre, ruta in APKS.items():
             if not ruta.is_file():
                 raise Parada(f"falta el APK de {nombre}: compilelo antes")
-            p(f"{nombre:8} sha256 {hashlib.sha256(ruta.read_bytes()).hexdigest()}")
+            p(f"sha256 de {nombre}: {hashlib.sha256(ruta.read_bytes()).hexdigest()}")
         comprobar({nombre: leer_apk(ruta) for nombre, ruta in APKS.items()})
     except Parada as error:
         p(f"PARADA: {error}")

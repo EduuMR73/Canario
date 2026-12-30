@@ -608,6 +608,19 @@ PRUEBAS_UNITARIAS = (
     # El código TOTP de las acciones de admin (nucleo/api-cuentas.ts).
     "invitar, reinvitar, dar de baja y aprobar mandan el código, con la sesión renovable",
     "anular y rechazar no llevan código: solo cierran",
+    # La app Android (spa/src/app/movil).
+    "manda el método, la ruta y el cuerpo, y no usa fetch",
+    "los parámetros van aparte de la ruta",
+    "un 204 sin cuerpo es un éxito",
+    "un 401 del login llega a la página sin renovar",
+    "con el acceso caducado renueva una vez y repite",
+    "sin sesión que renovar va a la entrada",
+    "un 429 conserva la espera",
+    "sin red, con un rechazo o con una respuesta que no se entiende, el estado es 0",
+    "un cuerpo que no es JSON solo falla si el estado era correcto",
+    "respeta el tiempo de espera y no antes",
+    "en la app no ofrece el registro ni pregunta por otros proveedores",
+    "control: en la web, sin configurar nada, las dos cosas siguen",
 )
 ORDEN_PRUEBAS = "npx ng test --watch=false --reporters=verbose"
 # Mutantes del interceptor, del guard, del cliente de denuncias y de los

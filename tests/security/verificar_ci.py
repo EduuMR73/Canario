@@ -557,6 +557,7 @@ FIRMAS_K5 = {
     "tests/security/literales_dependencias.py": {},
     "tests/security/modos_montaje.py": {"p": ("texto",), "caso": ("cond", "texto"),
                                         "negativo": ("cond", "control", "texto")},
+    "tests/security/verificar_app_apk.py": _FIRMAS_BATERIA,
     "tests/security/verificar_arranque.py": _FIRMAS_BATERIA,
     "tests/security/verificar_ci.py": {"p": ("texto",)},
     "tests/security/verificar_copias.py": _FIRMAS_BATERIA,
