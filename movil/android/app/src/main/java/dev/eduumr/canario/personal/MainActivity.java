@@ -5,8 +5,10 @@ import android.os.Bundle;
 import android.view.Gravity;
 import android.view.WindowManager;
 import android.webkit.WebSettings;
+import android.webkit.WebView;
 import android.widget.TextView;
 import androidx.activity.EdgeToEdge;
+import androidx.activity.OnBackPressedCallback;
 import androidx.webkit.WebViewFeature;
 import com.getcapacitor.BridgeActivity;
 
@@ -26,6 +28,26 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(SesionSegura.class);
         super.onCreate(savedInstanceState);
         EdgeToEdge.enable(this);
+        // Capacitor no hace nada con "Atrás", y Android cerraría la app en
+        // medio de un expediente.
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                atras();
+            }
+        });
+    }
+
+    private void atras() {
+        // Sin puente (WebView antiguo) solo está el aviso: se sale.
+        WebView pagina = bridge == null ? null : bridge.getWebView();
+        if (pagina != null && Atras.vuelve(pagina.getUrl(), pagina.canGoBack())) {
+            pagina.goBack();
+            return;
+        }
+        // finish() y no pasar a segundo plano: la sesión vive en memoria, y al
+        // salir hay que volver a entrar.
+        finish();
     }
 
     /**
