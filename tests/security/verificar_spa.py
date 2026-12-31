@@ -632,6 +632,7 @@ PRUEBAS_UNITARIAS = (
     "control: en la web están las cuatro acciones y no sale el aviso",
     "tras una baja o una aprobación, la app dice que se reinvita en la web",
     "el inicio de la app no ofrece invitar; el de la web, sí",
+    "en la app, el inicio da el enlace del canal para copiarlo y no lo abre; en la web, lo abre",
 )
 ORDEN_PRUEBAS = "npx ng test --watch=false --reporters=verbose"
 # Mutantes del interceptor, del guard, del cliente de denuncias y de los
@@ -705,6 +706,9 @@ MUTANTES_UNITARIOS = (
     ("la app ofrece invitar", "src/app/cuentas/cuentas.ts",
      "  readonly enApp = inject(EN_APP);", "  readonly enApp = inject(EN_APP) && false;",
      "en la app no se invita ni se reinvita y dice dónde; anular y dar de baja siguen"),
+    ("la app enlaza el formulario", "src/app/inicio/inicio.ts",
+     "        @if (!enApp) {", "        @if (true) {",
+     "en la app, el inicio da el enlace del canal para copiarlo y no lo abre; en la web, lo abre"),
 )
 # process.exit: el agente de Node mantiene viva la conexión y el proceso no
 # terminaría solo.

@@ -35,7 +35,10 @@ import { Sesion } from '../nucleo/sesion';
 // porque es un dato de consulta; los accesos son lo de cada día. Lo da la
 // API en /yo (la SPA no conoce el origen del sitio del denunciante).
 // "Abrir el formulario" dice en su texto visible que abre una pestaña nueva
-// (WCAG, G201): quien ve la pantalla también tiene que saberlo.
+// (WCAG, G201): quien ve la pantalla también tiene que saberlo. Solo está en
+// la web: la app bloquea toda navegación hacia fuera (movil/android,
+// WebViewCerrado.java) y el enlace no haría nada, así que allí se dice cómo
+// abrirlo.
 type Ruta = (typeof MENU)[keyof typeof MENU]['ruta'];
 
 // Una descripción por página, con la ruta como clave: si alguien añade una
@@ -90,15 +93,21 @@ const DESCRIPCIONES_APP: typeof DESCRIPCIONES = {
           <button type="button" class="secundario" (click)="copiar(yo.enlace_canal)">Copiar el enlace</button>
         </p>
         <p role="status">{{ copiado() }}</p>
+        @if (enApp) {
+          <p class="ayuda">Para abrir el formulario, copie el enlace y péguelo en un navegador.</p>
+        }
         <p class="ayuda">Lo que envíe desde ahí llega como una denuncia real de su empresa.</p>
-        <p><a [href]="yo.enlace_canal" target="_blank" rel="noopener noreferrer">Abrir el formulario (se abre en una pestaña nueva)</a></p>
+        @if (!enApp) {
+          <p><a [href]="yo.enlace_canal" target="_blank" rel="noopener noreferrer">Abrir el formulario (se abre en una pestaña nueva)</a></p>
+        }
       </section>
     }
   `,
 })
 export class Inicio {
   protected readonly sesion = inject(Sesion);
-  private readonly descripciones = inject(EN_APP) ? DESCRIPCIONES_APP : DESCRIPCIONES;
+  protected readonly enApp = inject(EN_APP);
+  private readonly descripciones = this.enApp ? DESCRIPCIONES_APP : DESCRIPCIONES;
 
   // Derivado de la cuenta, no guardado aparte: cambia solo si cambia ella.
   readonly accesos = computed(() => {
