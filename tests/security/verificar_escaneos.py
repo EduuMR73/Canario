@@ -55,7 +55,7 @@ Qué prueba:
      el control de "ninguna HIGH o CRITICAL con arreglo sin declarar" de cada
      imagen se elige por esa tabla, no por lo que diga Trivy, y es el del
      sistema de esa familia y versión (un rootfs sintético con zlib 1.2.12 y
-     CVE-2022-37434: Alpine 3.23, Alpine 3.24 y Debian 13) más el de Jinja2.
+     CVE-2022-37434: Alpine 3.23, 3.24 y 3.25 y Debian 13) más el de Jinja2.
      Esos controles pasan por la misma función de escaneo y los mismos flags
      que las imágenes, VEX real incluido; lo único que cambia es "rootfs"
      frente a "image --input". Residual: las capas, los whiteouts y la
@@ -521,8 +521,8 @@ PAQUETES_SIN_CURL = ("curl", "libcurl", "brotli-libs")
 # Bases de redis y mailpit (redis_imagen/Dockerfile y mailpit/Dockerfile desde el plan
 # C4; antes se usaban tal cual desde docker-compose.yml).
 IMG_REDIS_BASE = "redis:8.10.2-alpine@sha256:9f8d2d789b9a1d1e3f283f979aa9cbf393373806472e1ccd460e2f9c869b833b"
-IMG_MAILPIT_BASE = ("axllent/mailpit:v1.34.0"
-                    "@sha256:23a2ef85bc50853ab3093645d1d64679afd8887e89da5e48a88940c172591a4e")
+IMG_MAILPIT_BASE = ("axllent/mailpit:v1.35.1"
+                    "@sha256:1f1a10999bb1ff72519f4d2693b1e08d878dd90f3beeb6abb5ecf1889f960721")
 # Usuarios que declaran sus Dockerfile, numéricos (plan C4). redis: el usuario
 # redis de la imagen oficial, con la línea de /etc/passwd que lo define
 # (adduser -u 999 y addgroup -g 1000 en el Dockerfile de alpine de
@@ -572,11 +572,11 @@ MANIFIESTOS_AMD64 = {
     # 2026-10-22T00:06:42Z; el índice se re-publicó el 26 de octubre solo para
     # añadir riscv64. Desde el plan C4 redis se construye (redis_imagen/Dockerfile).
     "redis": (IMG_REDIS_BASE, "sha256:16b124a2d3eacd620d917ead6fd26cbf1f1d7117fa94122398971931cfe2d403"),
-    # Docker Hub (API v2 de la etiqueta v1.34.0), comprobado el 15 de
+    # Docker Hub (API v2 de la etiqueta v1.35.1), comprobado el 29 de
     # diciembre de 2026: el manifiesto amd64 se subió el
-    # 2026-11-17T07:07:16Z. Desde el plan C4 mailpit se construye
-    # (mailpit/Dockerfile) y su espera ya no se comprueba a mano.
-    "mailpit": (IMG_MAILPIT_BASE, "sha256:5040a9c533087d25dcb8f2ac748f45c9be5f7bc1d9fe5b860afb9597a2471d57"),
+    # 2026-12-13T07:30:54Z (14 días cumplidos el 27 de diciembre). Desde el
+    # plan C4 mailpit se construye (mailpit/Dockerfile).
+    "mailpit": (IMG_MAILPIT_BASE, "sha256:c77114b22db59fa1ce39612a85f000fd078fc518d8f75283310b7b08a54ade77"),
     # Docker Hub (etiqueta 1.27.5-alpine3.24), comprobado el 27 de diciembre de
     # 2026: el manifiesto amd64 se subió el 2026-12-08T18:26:03Z (14 días
     # cumplidos el 22 de diciembre). No es la base de ninguna imagen, pero de
@@ -733,7 +733,7 @@ BUILDINFO_ILEGIBLES = (
     "/b/x: go1.2.3\n\tpath\tejemplo\n\tdep\ta.test/uno\tv1.0.0\th1:uno=\n",
     BUILDINFO_CONTROL + "\totra\tcosa\n", BUILDINFO_CONTROL + "\tdep\ta.test/uno\tv1.0.0\th1:uno=\n")
 
-# h), SBOM de caddy: nuestro binario, por name y version, con la forma del
+# h), SBOM de los binarios de Go, por name y version. caddy: el nuestro, con la forma del
 # caddy.cdx.json real de Trivy 0.74.0 (run 52006444382): el módulo entero en
 # name, sin group, y la versión con su "v", también la de stdlib.
 COMPONENTES_CADDY = (
@@ -748,6 +748,12 @@ COMPONENTES_CADDY_BASE = ({"name": "golang.org/x/net", "version": "v0.60.0"}, {"
 COMPONENTES_CADDY_NUEVOS = (
     {"name": "golang.org/x/net", "version": "v0.64.0"},
     {"name": "github.com/klauspost/compress", "version": "v1.20.2"},
+    {"name": "stdlib", "version": "v1.27.5"},
+)
+# mailpit: el binario de la imagen de upstream, que no compilamos. Que Trivy no
+# dé ninguna HIGH dice que hoy no hay avisos; esto dice con qué está hecho.
+COMPONENTES_MAILPIT = (
+    {"name": "golang.org/x/net", "version": "v0.65.0"},
     {"name": "stdlib", "version": "v1.27.5"},
 )
 
@@ -769,13 +775,13 @@ SO_ESPERADO = {
     "caddy": ("alpine", "3.24"),
     "postgres": ("alpine", "3.24"),
     "redis": ("alpine", "3.23"),
-    "mailpit": ("alpine", "3.24"),
+    "mailpit": ("alpine", "3.25"),
 }
 # Controles sintéticos de sistema operativo: un rootfs mínimo por (familia,
 # versión) con zlib 1.2.12 (antes de su arreglo), que Trivy tiene que
 # informar como CVE-2022-37434 (CRITICAL, arreglada en la 1.2.12-r2 de Alpine
-# 3.23 y 3.24 según su secdb y en 1:1.2.11.dfsg-4.1 de Debian, y trixie figura
-# como arreglada). Oráculo literal, no derivado de las imágenes.
+# 3.23, 3.24 y 3.25 según su secdb y en 1:1.2.11.dfsg-4.1 de Debian, y trixie
+# figura como arreglada). Oráculo literal, no derivado de las imágenes.
 CVE_CONTROL_SO = "CVE-2022-37434"
 APK_ZLIB_CONTROL = ("P:zlib\n"
                     "V:1.2.12-r1\n"
@@ -798,6 +804,7 @@ DPKG_ZLIB_CONTROL = ("Package: zlib1g\n"
 CONTROLES_SO = {
     ("alpine", "3.23"): {"etc/alpine-release": "3.23.0\n", "lib/apk/db/installed": APK_ZLIB_CONTROL},
     ("alpine", "3.24"): {"etc/alpine-release": "3.24.0\n", "lib/apk/db/installed": APK_ZLIB_CONTROL},
+    ("alpine", "3.25"): {"etc/alpine-release": "3.25.0\n", "lib/apk/db/installed": APK_ZLIB_CONTROL},
     ("debian", "13"): {"etc/os-release": OS_RELEASE_DEBIAN_13, "etc/debian_version": "13.0\n",
                        "var/lib/dpkg/status": DPKG_ZLIB_CONTROL},
 }
@@ -928,21 +935,15 @@ VERSIONES_EXACTAS = {
         "libssl3": ("3.5.10-r0", "2026-12-01T15:32:57Z", None),
     },
     "mailpit": {
-        # Alpine 3.24, como caddy.
-        "busybox": (
-            "1.37.0-r35", "2026-12-17T16:15:48Z",
-            ("CVE-2026-124747, HIGH segun el CNA (Red Hat). No se conoce via de explotacion en Canario: no se usa "
-             "wget con FTP. Excepcion por la regla de PD.")),
-        "busybox-binsh": (
-            "1.37.0-r35", "2026-12-17T16:15:48Z",
-            ("CVE-2026-124747, HIGH segun el CNA (Red Hat). No se conoce via de explotacion en Canario: no se usa "
-             "wget con FTP. Excepcion por la regla de PD.")),
-        "ssl_client": (
-            "1.37.0-r35", "2026-12-17T16:15:48Z",
-            ("CVE-2026-124747, HIGH segun el CNA (Red Hat). No se conoce via de explotacion en Canario: no se usa "
-             "wget con FTP. Excepcion por la regla de PD.")),
-        "libcrypto3": ("3.5.10-r0", "2026-12-01T15:27:55Z", None),
-        "libssl3": ("3.5.10-r0", "2026-12-01T15:27:55Z", None),
+        # Alpine 3.25, leído el 29 de diciembre de 2026 en su APKINDEX. busybox
+        # va sin excepción a propósito: Mailpit es solo de desarrollo y puede
+        # esperar a los 14 días, que cumple el 31 de diciembre a las 16:06:55
+        # UTC. Antes de esa hora, sus tres filas dan FALLA.
+        "busybox": ("1.38.0-r13", "2026-12-17T16:06:55Z", None),
+        "busybox-binsh": ("1.38.0-r13", "2026-12-17T16:06:55Z", None),
+        "ssl_client": ("1.38.0-r13", "2026-12-17T16:06:55Z", None),
+        "libcrypto3": ("3.5.10-r0", "2026-12-01T15:26:36Z", None),
+        "libssl3": ("3.5.10-r0", "2026-12-01T15:26:36Z", None),
     },
 }
 # Control (b) de la tabla: las mismas imágenes base SIN actualizar, fijadas por
@@ -3044,9 +3045,10 @@ COMPOSE_CONTROL_MAILPIT = """services:
 """
 # Lo único que mailpit puede llevar en environment: la configuración de TLS de
 # SERVIDOR (el cartero le entrega el correo por TLS). Literal, no derivado de
-# docker-compose.yml. En Mailpit 1.34.0, ConfigureTLS (internal/smtpd/smtpd.go)
-# solo fija Certificates en el tls.Config del servidor: no pide ni verifica
-# certificados de cliente, así que no verifica cadenas ajenas.
+# docker-compose.yml. En Mailpit 1.35.1, ConfigureTLS (internal/smtpd/smtpd.go)
+# solo fija Certificates y SessionTicketsDisabled en el tls.Config del
+# servidor: no pide ni verifica certificados de cliente, así que no verifica
+# cadenas ajenas.
 ENTORNO_MAILPIT = {
     "MP_SMTP_TLS_CERT": "/run/secrets/mailpit_certificado",
     "MP_SMTP_TLS_KEY": "/run/secrets/mailpit_clave",
@@ -3937,12 +3939,12 @@ def sbom_imagen(nombre, volumen):
     return r.rc, texto, json_de_texto(texto)
 
 
-def comprobar_componentes_caddy(sbom, volumen):
+def comprobar_componentes_go(sboms, volumen):
     """h) El SBOM de caddy describe nuestro binario: lleva COMPONENTES_CADDY y
     ninguno de COMPONENTES_CADDY_BASE, que son los del oficial tapado debajo.
-    Control: el de la imagen oficial, hecho igual, lleva los suyos y ninguno de
-    los nuevos; si no, SIN CONCLUSION. El de control no se guarda ni se
-    publica."""
+    El de mailpit lleva COMPONENTES_MAILPIT. Control de los dos: el de la imagen
+    oficial de Caddy, hecho igual, lleva los suyos y ninguno de los nuevos; si
+    no, SIN CONCLUSION. El de control no se guarda ni se publica."""
     rc, _, oficial = sbom_imagen(CONTROL_GO, volumen)
     de_control = (oficial or {}).get("components") or []
 
@@ -3950,17 +3952,19 @@ def comprobar_componentes_caddy(sbom, volumen):
         return any(coincide_componente(c, literal) for c in componentes)
 
     control = (rc == 0 and all(lleva(de_control, x) for x in COMPONENTES_CADDY_BASE)
-               and not any(lleva(de_control, x) for x in COMPONENTES_CADDY_NUEVOS))
+               and not any(lleva(de_control, x) for x in (*COMPONENTES_CADDY_NUEVOS, *COMPONENTES_MAILPIT)))
     texto = ("h) control: el SBOM de la imagen oficial de Caddy lleva x/net v0.60.0 y stdlib v1.27.3 y no las "
-             "versiones de nuestro binario")
+             "versiones de nuestro binario ni las de mailpit")
     if control:
         pasa(True, texto)
     else:
         sinc(texto + " (no es asi)")
-    componentes = (sbom or {}).get("components") or []
-    for literal in COMPONENTES_CADDY:
-        negativo(f"h) caddy: el SBOM contiene {literal['name']} {literal['version']}", lleva(componentes, literal),
-                 control)
+    for nombre, literales in (("caddy", COMPONENTES_CADDY), ("mailpit", COMPONENTES_MAILPIT)):
+        componentes = (sboms[nombre] or {}).get("components") or []
+        for literal in literales:
+            negativo(f"h) {nombre}: el SBOM contiene {literal['name']} {literal['version']}",
+                     lleva(componentes, literal), control)
+    componentes = (sboms["caddy"] or {}).get("components") or []
     for literal in COMPONENTES_CADDY_BASE:
         # Con componentes: de un SBOM vacío también se podría decir que no lo lleva.
         negativo(f"h) caddy: el SBOM no contiene {literal['name']} {literal['version']}, el del binario oficial",
@@ -3999,7 +4003,7 @@ def seccion_h():
     control_atadura = ids_tar["api"] is not None and id_imagen_sbom(sboms["api"]) == ids_tar["api"]
     negativo("h) el ImageID del SBOM de api no cuadra con el Config del tar de redis",
              ids_tar["redis"] is not None and id_imagen_sbom(sboms["api"]) != ids_tar["redis"], control_atadura)
-    comprobar_componentes_caddy(sboms["caddy"], volumen)
+    comprobar_componentes_go(sboms, volumen)
     seccion_h_spa(volumen)
     p(f"   SBOM guardados en {DIR_SBOM}")
 

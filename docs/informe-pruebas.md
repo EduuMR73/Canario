@@ -1215,7 +1215,7 @@ Selenium sigue siendo la referencia histórica y el estándar W3C (WebDriver). A
 - Conexiones lentas contra el Traefik compartido en producción.
 - El login con cuentas reales en producción.
 - IPv6 en producción: un atacante con un /48 tendría 65 536 contadores /64. Se anota si producción atiende por IPv6.
-- Accesibilidad automática, móvil e integración continua.
+- Accesibilidad automática y móvil. La integración continua sí existe desde la Actividad 2: ver el README, "Qué se automatiza".
 - Los fallos esperados de WebKit, con su motivo, si los hay.
 
 ## 6. Evidencia

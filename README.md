@@ -1,5 +1,7 @@
 # Canario
 
+[![CI](https://github.com/EduuMR73/Canario/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/EduuMR73/Canario/actions/workflows/ci.yml?query=branch%3Amain)
+
 Canal de denuncias anónimo para varias empresas, pensado para cumplir la Ley 2/2023, de 20 de febrero, reguladora de la protección de las personas que informen sobre infracciones normativas y de lucha contra la corrupción.
 
 Quien denuncia no se registra ni da su nombre: escribe la denuncia y recibe un código para seguirla. El personal de la empresa la gestiona desde una aplicación con tres roles.
@@ -43,8 +45,45 @@ El enunciado recomienda React o Vue. Se usa Angular porque trae de serie lo que 
 | Proxy y TLS | Caddy 2.11.9 compilado aquí con Go 1.27.5, con su propia autoridad de certificación |
 | Criptografía | Argon2id (argon2-cffi), JWT (PyJWT), AES-GCM para el contenido de las denuncias (cryptography) |
 | Correo | Un servicio propio (el cartero) que entrega por TLS: a Mailjet en producción, a Mailpit en desarrollo |
-| Pruebas | Baterías propias en Python, unittest, Vitest, Playwright con Chromium, ruff, bandit, pip-audit, gitleaks y Trivy |
+| Pruebas | Baterías propias en Python, unittest, coverage, Vitest, Playwright (Chromium, Firefox y WebKit), ruff, bandit, pip-audit, npm audit, gitleaks y Trivy |
 | Despliegue | Docker Compose. Imágenes fijadas por versión y digest, contenedores de solo lectura, sin capacidades y sin root |
+
+## Qué se automatiza
+
+`ci.yml` corre en cada pull request, en cada push a `main`, una vez por semana y a mano. `vigilancia.yml` repite cada día los escaneos y las dos auditorías de dependencias, porque una vulnerabilidad puede publicarse sin que cambie el código.
+
+| Qué | Job | Herramienta | Artefacto |
+|---|---|---|---|
+| Unitarias del backend, con cobertura y mutantes | `unitarios` | unittest y coverage | `junit-unitarios`, `cobertura` |
+| Unitarias del frontend | `vitest` | Vitest | Ninguno, solo log |
+| Funcionales de extremo a extremo, en tres navegadores | `funcionales` | pytest y Playwright | `junit-funcionales` |
+| La SPA en un navegador real | `spa` | Playwright con Chromium | `junit-spa` |
+| Proxy, red y endurecimiento de los contenedores | `esqueleto` | Batería propia | `junit-esqueleto` |
+| Páginas del denunciante | `web` | Batería propia | `junit-web` |
+| Arranque verificado de la API | `arranque` | Batería propia | `junit-arranque` |
+| Esquema, permisos y aislamiento entre empresas | `esquema` | Batería propia | `junit-esquema` |
+| Denuncia anónima, cifrado y supresión | `denuncia` | Batería propia | `junit-denuncia` |
+| Identidad, roles y auditoría del personal | `personal` | Batería propia | `junit-personal` |
+| Sesión del personal con cookies, con la batería en el papel del navegador | `sesion` | Batería propia | `junit-sesion` |
+| Inyección SQL y validación de la entrada | `inyeccion` | Batería propia | `junit-inyeccion` |
+| Registro del personal y correo | `registro` | Batería propia | `junit-registro` |
+| Canje del login con Google | `externo` | Batería propia | `junit-externo` |
+| Login con Google de punta a punta | `login_externo` | Batería propia | `junit-login_externo` |
+| Despliegue de producción detrás de Traefik | `despliegue` | Batería propia | `junit-despliegue` |
+| Copias de seguridad cifradas y su restauración | `copias` | Batería propia | `junit-copias` |
+| Dependencias de Python | `pip_audit` | pip-audit | `junit-pip_audit` |
+| Dependencias de JavaScript | `npm_audit` | npm audit | `junit-npm_audit` |
+| Imágenes, secretos, análisis estático de seguridad y SBOM | `escaneos` | Trivy, gitleaks y bandit | `junit-escaneos`, `sbom` |
+| Análisis estático de Python | `ruff` | ruff | Ninguno, solo log |
+| El propio CI, con 513 mutantes | `workflows` | Batería propia | Ninguno, solo log |
+| Permisos de los ficheros en las imágenes | `c5` | Batería propia | Ninguno, solo log |
+| Resultado final: verde solo si los otros 23 lo están | `veredicto` | Orden de shell en `ci.yml` | Ninguno, solo log |
+
+- **Cobertura:** el 75,7 % de las líneas de `app/` con las pruebas unitarias (3208 de 4236, medida del 27/12/2026), sin excluir ningún fichero. No incluye lo que ejercitan las baterías contra contenedores, que no se instrumentan para probar la misma imagen que se despliega. Por eso `gestion.py`, `broker.py` y `comprobar_salud.py` salen a 0 %.
+- **SBOM:** qué describe, cómo descargarlo y cómo verificarlo, en [sbom.md](docs/sbom.md).
+- **Por qué Trivy y no Grype:** una sola herramienta, fijada por versión y digest, cubre las imágenes, la configuración de los Dockerfiles, el lock de npm y el SBOM en CycloneDX, con un único VEX. Grype añadiría otra base de datos y otra revisión de los mismos hallazgos. El límite: lo que falte en la base de Trivy no lo ve nadie más en los paquetes del sistema. En Python y en npm sí contrastan pip-audit y npm audit.
+- **Dependabot** propone versiones nuevas de pip, npm, Docker, Go (solo Caddy, la dependencia directa) y las acciones de GitHub, con 14 días de espera; en Docker no es una garantía: si el registro no da la fecha, propone la versión igual. Propone, no decide: muchas de sus PR salen en rojo a propósito, porque las versiones están selladas en las baterías y se cambian a mano ([modelo de amenazas](docs/threat-model.md), 6.17).
+- **Las pruebas de estrés y las de producción no corren en el CI:** se lanzan a mano ([informe de pruebas](docs/informe-pruebas.md)).
 
 ## Puesta en marcha
 
@@ -181,6 +220,7 @@ Errores reconocidos que no se han corregido antes de la entrega:
 - **Avisos que un lector de pantalla puede no anunciar.** Algunos mensajes de la SPA (por ejemplo "Copiado" en Cuentas o la confirmación del registro) se crean a la vez que su región viva. No se ha comprobado con un lector de pantalla real.
 - **La redacción no tiene pantalla.** Tachar una parte de una denuncia (art. 32.2) solo se puede hacer por la API.
 - **L2 falla con el mamparo del login (A2).** En la prueba de estrés L2 del 04/12/2026, las medianas de los p95 de las víctimas (293, 263 y 249 ms) quedan por debajo de sus SLO, pero la prueba da FALLA por el criterio de degradación B1 y porque denuncia y `web_seguimiento` tienen la mediana de errores en 1,00 %, que no es "menos del 1 %". La amenaza "Agotar los hilos de la API con logins" sigue ABIERTA, con severidad ALTA. Detalle en el [informe de pruebas, sección 8](docs/informe-pruebas.md#8-resultados-del-bloque-1-del-04-al-07122026).
+- **La web publicada tiene el fallo anterior y sigue encendida.** Producción (`e2bd349`) está expuesta a "Agotar los hilos de la API con logins" (severidad ALTA, abierta). El riesgo está aceptado hasta el 29/01/2027, con condiciones, en la [sección 8 del modelo de amenazas](docs/threat-model.md#8-límites-asumidos). No hay en ella ninguna empresa ni denuncia real (comprobado el 29/12/2026).
 - **`verificar_ci.py` no es determinista si `codigo_malo_ok` recibe una clave que no es texto.** Defecto previo a la aceleración de `verificar_ci.py` (ya estaba en 3f536e0), hallado en la revisión de seguridad del 20/12/2026. En `_reglas_spa_marcas`, las claves que exige `codigo_malo_ok` se guardan aunque la constante no sea una cadena, y se juntan en un conjunto con las de `en_reposo`. Cada marca se busca en ese conjunto con `any(e.startswith(...))`, que para en el primer acierto, y el orden de un conjunto de cadenas cambia de un proceso a otro (`PYTHONHASHSEED`). Con una constante que no sea una cadena como clave (un número, unos bytes, None...), la misma entrada daría unas veces el resultado correcto y otras una excepción que sale de `revisar()` y deja el CI en rojo: nunca un PASA falso, pero sí un resultado que cambia entre ejecuciones. Hoy no ocurre: las tres llamadas de `verificar_spa.py` usan cadenas y ningún mutante las toca. Se arregla fuera del bloque de la aceleración, porque el arreglo cambia la salida de `verificar_ci.py`.
 - **El hueco de multiplicidad de `_valor_unico` solo lo vigila su autoprueba.** El índice por contenido de `_valor_unico` solo aporta cuántas veces se liga cada nombre (el valor sale solo si hay una ligadura). Quitarle la multiplicidad no cambia nada en el diferencial contra 3f536e0: ningún mutante de hoy añade a un nombre que lea `_valor_unico` una ligadura que no sea una asignación del nivel del módulo (un `+=`, un `for` o una asignación dentro de una función). El hueco es previo a la aceleración. Lo cubre `control_ligaduras` en cada ejecución del CI, con módulos literales que tienen esas tres formas. Los mutantes que lo cierran son de un bloque posterior; hasta entonces, cualquier cambio en un nombre que lea `_valor_unico` (por ejemplo, `REGISTRO_NPM`, `OPCIONES_PIP_AUDIT` o `DIR_SBOM`, no son los únicos) se revisa a mano.
 - **Lo que el diferencial de la aceleración no ve.** El diferencial compara `revisar()` con el de 3f536e0 en 480 casos (el árbol real, los 473 mutantes y los 6 de YAML) y vale el día que se ejecuta. En el índice de `_reglas_spa_marcas`, tres sabotajes no tienen poder en él: los nombres de las marcas sin multiplicidad, una constante sellada guardada en el índice y las navegaciones calculadas fuera de la guarda del inventario. Los detecta `control_indice_spa` en cada ejecución (los dos primeros dan FALLA y el tercero SIN CONCLUSION). Además, ese índice calcula siempre extracciones que antes iban detrás de un "or", y `ast.unparse` lanza `RecursionError` con una expresión muy anidada que `ast.parse` sí acepta: un `verificar_spa.py` así, fuera de los 480 casos, pasaría de dar un motivo a lanzar la excepción. Es un fallo cerrado (el CI en rojo, nunca un PASA), y el umbral depende de la pila y de la versión de Python.
@@ -190,28 +230,18 @@ Errores reconocidos que no se han corregido antes de la entrega:
 
 ### Rojos abiertos del CI
 
-El CI no se debilita para dejarlos pasar: `veredicto` sigue en rojo mientras haya uno. Cada uno tiene su causa y su arreglo previsto. Las líneas completas están en la lista de debajo de la tabla; el seguimiento, en el issue de cada fila cuando lo tiene.
+El CI no se debilita para dejarlos pasar: `veredicto` sigue en rojo mientras haya uno. Cada uno tiene su causa y su arreglo previsto; el seguimiento, en el issue de cada fila.
 
 | Job | Línea literal del log | Run | Causa | Arreglo previsto | Fecha límite |
 |---|---|---|---|---|---|
-| `escaneos` (mailpit) | `FALLA e) mailpit: CVE-2026-97044 golang.org/x/net v0.62.0 -> 0.64.0`; las de `stdlib v1.27.4 -> 1.26.12, 1.27.5` (CVE-2026-97044, CVE-2026-97048, CVE-2026-97049 y CVE-2026-97053); `FALLA e) mailpit: CVE-2026-97050 stdlib v1.27.4 -> 1.27.5`; y el resumen de la imagen | [51680313413](https://github.com/EduuMR73/Canario/actions/runs/51680313413) | [H] El binario de la imagen de upstream de Mailpit (solo desarrollo) lleva Go 1.27.4 y `golang.org/x/net` 0.62.0, y la base de Trivy da en los dos vulnerabilidades HIGH con arreglo. La 1.35.1, del 13/12/2026, ya pide x/net 0.65.0 y cumple los 14 días el 27/12; falta comprobar con qué Go está compilada. | Primer commit del bloque Q17: subir a la 1.35.1 o posterior si está compilada con Go 1.27.5 o posterior, que se mira el 27/12/2026 (la 1.26.12 no arregla CVE-2026-97050). Si no lo está, no se sube y se pone una fecha nueva. [Issue #3](https://github.com/EduuMR73/Canario/issues/3) | 17/01/2027 (revisión: 12/01/2027). Cuenta ese commit en `main` con su run leído y sin las líneas `FALLA e) mailpit:` de x/net y stdlib |
 | `funcionales` (webkit) | `SIN CONCLUSION el humo de webkit no concluye: webkit falla sin ignore_https_errors, pero no con el error de certificado fijado`, `SIN CONCLUSION webkit: 2 prueba(s) SIN CONCLUSION: un control positivo fallo`, `FALLA webkit: pasan las 2 pruebas esperadas (0 de 2)` y `FALLA webkit: pytest termina con codigo 0 (1, 1)`. Desde el arreglo de esta fila, la primera termina en `(categoria: <x>)` | [49628790456](https://github.com/EduuMR73/Canario/actions/runs/49628790456) y [51791208802](https://github.com/EduuMR73/Canario/actions/runs/51791208802) | Desconocida. Es intermitente: salió el 15/12/2026 y el 25/12/2026, y no se reprodujo en 5 ejecuciones en local. Falla el control negativo de TLS: webkit no carga el 8444 sin la excepción, como debe, pero con un error distinto del fijado, que el log no publicaba | Publicar la categoría del error, nunca su texto crudo, y arreglarlo según la que salga cuando se repita. Un run en verde no lo cierra. Esta fila declara el defecto, no lo admite: con webkit en SIN CONCLUSION no se fusiona ninguna PR. Única excepción: la PR de diagnóstico, la de la rama `fix/webkit-categoria`, con las condiciones de su plan. [Issue #20](https://github.com/EduuMR73/Canario/issues/20) | 27/01/2027 |
 
-Las 7 líneas FALLA de la batería `escaneos`, copiadas literalmente del log del run 51680313413, del 24/12/2026. El lanzador del CI añade otras dos por el mismo fallo (`FALLA escaneos: codigo de salida 1` y `FALLA escaneos: la ultima linea no es RESULTADO GLOBAL: OK`): 9 en total. La de "ninguna vulnerabilidad HIGH,CRITICAL" es el resumen de la imagen y se cierra con sus CVE. Son las únicas admitidas, hasta la fecha límite de su fila; pasada la fecha, se arregla o se vuelve a decidir por escrito. Cualquier otra línea, una de estas que falte, o un SIN CONCLUSION, se para y se estudia antes de fusionar.
+`escaneos` no tiene ninguna línea admitida: cualquier FALLA o SIN CONCLUSION suya se para y se estudia antes de fusionar. Las últimas que hubo, por CVE de Go en dos binarios, se cerraron así ([issue #3](https://github.com/EduuMR73/Canario/issues/3)):
 
-```text
-FALLA e) mailpit: ninguna vulnerabilidad HIGH,CRITICAL con arreglo sin declarar en el VEX
-FALLA e) mailpit: CVE-2026-97044 golang.org/x/net v0.62.0 -> 0.64.0
-FALLA e) mailpit: CVE-2026-97044 stdlib v1.27.4 -> 1.26.12, 1.27.5
-FALLA e) mailpit: CVE-2026-97048 stdlib v1.27.4 -> 1.26.12, 1.27.5
-FALLA e) mailpit: CVE-2026-97049 stdlib v1.27.4 -> 1.26.12, 1.27.5
-FALLA e) mailpit: CVE-2026-97050 stdlib v1.27.4 -> 1.27.5
-FALLA e) mailpit: CVE-2026-97053 stdlib v1.27.4 -> 1.26.12, 1.27.5
-```
+- **caddy:** `proxy/Dockerfile` compila Caddy con Go 1.27.5 y `golang.org/x/net` 0.64.0. Es un cambio del CI y de lo que se construye, no de producción, que sigue con la imagen oficial de Caddy 2.11.9 hasta el despliegue que lleve la nueva ([modelo de amenazas](docs/threat-model.md), 6.17 y 8).
+- **mailpit** (solo desarrollo): sube a la 1.35.1, compilada con Go 1.27.5 y `golang.org/x/net` 0.65.0.
 
-Ese run tenía otras 7 líneas, las de caddy (el resumen y sus CVE de `golang.org/x/net` v0.60.0 y de `stdlib` v1.27.3). Salen de la lista porque `proxy/Dockerfile` pasa a compilar Caddy con Go 1.27.5 y x/net 0.64.0. Que el binario de la imagen lleve esas versiones y que Trivy no dé ahí ninguna HIGH con arreglo lo comprueba `verificar_escaneos.py`, e), en cada pasada: si vuelve a salir una, se para y se estudia. Es un cambio del CI y de lo que se construye, no de producción, que sigue con la imagen oficial de Caddy 2.11.9 hasta el despliegue que lleve la nueva ([modelo de amenazas](docs/threat-model.md), 6.17 y 8).
-
-Respecto a la lista de antes (run 51045291024, del 22/12/2026) desaparecen 15 líneas: las 12 de busybox, busybox-binsh y ssl_client, y las 3 de postgres (CVE-2026-137717, CVE-2026-144713 y su resumen). Las cierra el bloque PD, que instala `krb5-libs` 1.22.5-r0 y busybox 1.37.0-r35 (1.37.0-r34 en redis) con la excepción de seguridad de los 14 días; el motivo, en el [modelo de amenazas](docs/threat-model.md), 6.17. Las cuatro líneas de CVE-2026-97047 no salen desde el 21/12/2026, sin que hayan cambiado las versiones de x/net ni de Go: no se da por arreglada, y si vuelve, se para y se estudia.
+Que los dos binarios lleven esas versiones y que Trivy no dé en ellos ninguna HIGH con arreglo lo comprueba `verificar_escaneos.py`, e) y h), en cada pasada.
 
 ## Límites aceptados
 
@@ -224,7 +254,7 @@ Decisiones tomadas a sabiendas, con su motivo en la [sección 8 del modelo de am
 - **La supresión legal no se ejecuta sola:** hay que programarla cada hora ([operacion.md](docs/operacion.md)).
 - **Las copias de seguridad guardan lo suprimido o tachado ~31 días.** Van cifradas a un bucket con Object Lock en modo compliance que nadie puede vaciar antes. Quien tenga root en el VPS puede parar, envenenar, falsificar u ocultar las copias (no borrarlas), y solo se ve desde fuera (los latidos, con el registro de lo subido, y el simulacro mensual); la restauración y la reaplicación de eventos son manuales ([operacion.md](docs/operacion.md), copias de seguridad).
 - **No se puede cambiar el nombre de una empresa.**
-- **Probado solo en Chromium.** Trusted Types y las pruebas del navegador no se ejecutan en Firefox ni Safari.
+- **La SPA se prueba a fondo solo en Chromium.** Firefox recorre el circuito completo entre el denunciante y el personal, y WebKit, el motor de Safari, solo las páginas del denunciante. Trusted Types y la batería de la SPA no se ejecutan en ninguno de los dos.
 - **Sin adjuntos y sin avisos al personal de una denuncia nueva:** diseñados, no implementados (modelo de amenazas, 6.6 y 10).
 
 ## Mejoras futuras
@@ -246,6 +276,8 @@ Decisiones tomadas a sabiendas, con su motivo en la [sección 8 del modelo de am
 | [docs/operacion.md](docs/operacion.md) | Puesta en marcha completa, producción en el VPS, correo con Mailjet, `gestion`, supresión legal programada, copias de seguridad cifradas (y restaurarlas), log y reaplicación de eventos |
 | [docs/estudio-costes.md](docs/estudio-costes.md) | Coste de explotar Canario en OVHcloud, Render, AWS, Azure y Google Cloud, con su versión en [PDF](docs/estudio-costes.pdf) |
 | [docs/pruebas.md](docs/pruebas.md) | Las baterías de seguridad, las pruebas unitarias y ruff, y cómo ejecutarlas |
+| [docs/informe-pruebas.md](docs/informe-pruebas.md) | Pruebas funcionales, de estrés y de producción: criterios, resultados y erratas |
+| [docs/sbom.md](docs/sbom.md) | Qué describe el SBOM, cómo obtenerlo y cómo verificarlo |
 | [docs/threat-model.md](docs/threat-model.md) | Modelo de amenazas: decisiones de diseño, tabla de amenazas y límites |
 
 ## Estructura del repositorio
@@ -257,5 +289,5 @@ Decisiones tomadas a sabiendas, con su motivo en la [sección 8 del modelo de am
 | `proxy/` | Imagen y `Caddyfile` del proxy, el único punto de entrada, y los módulos de Go con los que se compila Caddy (`caddy/`) |
 | `spa/` | La SPA del personal, que la imagen del proxy compila y sirve |
 | `scripts/` | `generar_secretos.py`, `generar_tls_desarrollo.py` (el TLS del correo de desarrollo) y `buzon.py` (los correos de Mailpit) |
-| `tests/` | Baterías de seguridad (`security/`) y pruebas unitarias (`unit/`) |
+| `tests/` | Baterías de seguridad (`security/`), pruebas unitarias (`unit/`), funcionales (`funcionales/`), de estrés (`estres/`) y de producción (`produccion/`) |
 | `docs/` | La documentación de la tabla anterior |
